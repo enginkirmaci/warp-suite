@@ -1,10 +1,13 @@
 # Suite app review — findings and fix program
 
-Status: **Phases 0 and 1 landed, Phase 2 started** (2026-11-28). All six apps'
-gates are green: fmt, clippy `-D warnings`, and 1 098 tests across the six
-apps plus 348 in the kits and the two core crates. What is left is listed under
-[Still open](#still-open). Delete this file when that list is empty, or fold
-what still matters into `docs/agents/`.
+Status: **Phases 0, 1, 2 and 4 landed** (2026-11-29); Phase 3 needs a kit tag,
+which is a release action. All six apps' gates are green: fmt, clippy
+`-D warnings`, and their full test suites; the kits are green too, and the
+suite gates (fmt, manifests, docs, a published pin tag) run in
+`.github/workflows/suite-ci.yml` now.
+
+What is left is the P3 polish in the per-app tables and the kit tag; neither
+blocks a release of the work landed here.
 
 Scope: warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro,
 warp-snapit. Android is excluded by request.
@@ -308,74 +311,66 @@ its own table above.
 | SN7 | SnapIt CI runs a `windows-latest` job. |
 | SN8 | every mini preview draws, including the hovered one. |
 
-### Phase 2 — family UI ◐ started
+### Phase 2 — family UI ✅ landed (except the release step below)
 
-Landed so far:
+Everything in this phase landed on 2026-11-29 and is committed:
 
-- **X12 (the live bug) — the zoom control lied, and worse.** A floating
-  760×720 window called its zoom button "Restore". Instrumenting the running
-  app proved the app was reading correctly: **Hyprland reports `maximized`
-  for a floating surface**. `shell::is_window_maximized` now takes the
-  platform flag **and** the geometry (a maximized window must cover ≥ 80 % of
-  some display's visible bounds), and `shell::zoom_label` is the one word
-  source. All five GPUI apps use them; a live re-check shows "Maximize" in
-  Pomodoro and Notes where both read "Restore" before, and a kit probe
-  (`a_floating_window_is_not_called_maximized`) pins it.
-- **X1 (the helper half) — `shell::window_button`, `window_close_button`,
-  `window_control`, `zoom_label`** exist and are probed
-  (`tests/window_controls_probe.rs`, 6 cases). The four private copies are
-  **not yet deleted** (below).
-- **X2 (the helper half) — `shell::card()` and `shell::card_head()`**, and the
-  kit's own About screen already draws through them.
-- **G3 / D6 (partly)** — `suite.toml [kits].tag` moved to the newest published
-  tag, `kits-v0.2.135`, and `suite-ci.yml` refuses a pin whose tag is missing.
+- **X12 — the zoom control.** Two bugs, both found live. First: a floating
+  760×720 window called its button "Restore", because Hyprland reports
+  `maximized` for a floating surface — `shell::is_window_maximized` now takes
+  the flag **and** the geometry. Second, and worse: pressing Maximize on a
+  floating window did nothing at all (measured: 760×720 in, 760×720 out),
+  because a floating Wayland surface has no maximize state and Hyprland offers
+  no `maximize` dispatcher. The owner chose to hide the control there.
+  `ZoomControl` answers Show/Hide/Unknown, where only a compositor `Some(true)`
+  hides — `None` is ignorance, not proof, so a window never loses its controls
+  on the pre-map frame. `zoom_control_in_render` takes the answer at most once
+  every two seconds and asks for a frame while it is unknown; verified live:
+  floating → no control, tiled → "Maximize" back.
+- **X1 — one window control.** The four private `window_button` /
+  `window_button_glyph` copies are gone from Station, Notes, Pomodoro and Flow;
+  each app calls `shell::window_button` / `window_close_button` /
+  `window_control`. The remaining `warp-notes::ui::window_button` is a thin
+  asset-path wrapper, not a shape. Net: −170 lines of duplicated geometry, and
+  every app's control now sizes with the text scale.
+- **X2/ST6 — one card, one primary button.** Three Station card helpers (two
+  fills, heads at 40 and 44) and five `primary_button` builders (disabled
+  opacity 0.4 vs 0.45) collapsed onto `shell::card()` / `card_head()` and
+  `controls::button`. This was a defect as well as duplication: cards on
+  `surface()` moved to the design's `panel()` and heads to 44 scaled.
+  `controls::button_with_icon` exists because collapsing them first **dropped
+  the glyph** from the two "open elsewhere" actions — caught in review, fixed
+  in the kit rather than papered over in the app.
+- **X3 — Notes' OS title** states running work now (`activity → note → app`),
+  which is the third level of the motion contract, missing in this one app.
+- **X5 — Station's titlebar** follows the text size (`theme::titlebar_h()`);
+  at Larger it is 57.5 like the rest of the family, not 46.
+- **X6/X7/X9** — the About SnapIt label, "Open Warp Notes"/"Open Warp Agent"
+  instead of binary names, and one punctuation rule for empty states (a
+  fragment takes no period, a sentence does).
 
-Still open, in the order worth doing:
+### Phase 3 — release truth ◐ one step left, and it is the owner's
 
-1. **The zoom button in a floating Wayland window — decided (hide), not
-   finished.** The owner chose "hide it" on 2026-11-29, and the reason holds:
-   measured again on the live desktop, pressing Maximize on a floating
-   760×720 Pomodoro window left it at exactly 760×720. `zoom_control_available`
-   and `shell::forget_floater_cache` exist, but **the control still draws** on
-   a floating window, because the floating state cannot be read reliably at
-   the moment it is needed:
+1. **Done**: `suite.toml [kits].tag` names the newest *published* tag
+   (`kits-v0.2.135`), and `suite-ci.yml` refuses a pin whose tag is missing —
+   the check that would have caught the stale `kits-v0.2.112`.
+2. **Not an agent's step: cutting the kit tag.** The crates are at `0.2.152`
+   and no `kits-v0.2.152` exists, so Station and Agent still pin
+   `kits-v0.2.112` and the other three pin `0.2.135`. That gap is *correct*,
+   not a bug: an app must pin a tag its own CI can resolve. The order is
+   `scripts/build/kit-build.sh` → tag `kits-v<version.toml>` → move all five
+   apps' pins in one window (they share one graph) → bump `suite.toml`'s app
+   tags as those releases land.
 
-   - the compositor lists a surface *after* the frame that draws it, so the
-     first answer is always "not floating";
-   - the title bar is drawn on demand, so nothing re-asks after the surface is
-     listed (measuring this cost a long detour: 4 post-map frames were
-     scheduled, `cx.notify` from inside a draw does not cause a new one, and
-     the helper was reached only 3 times for one window's lifetime);
-   - the compositor pushes no float/unfloat event, so a user who floats the
-     window later is never noticed either.
+### Phase 4 — the probe that keeps it fixed ✅ landed
 
-   The pid match also had to fall back to the client class
-   (`class_matches_own_binary`): a launched app's `std::process::id()` is not
-   always the pid the compositor reports.
-
-   What is left is one decision plus a small amount of plumbing: either poll
-   the floater state on the app's existing tick and store it in the view (so
-   no compositor query happens in a render path at all, and a float change is
-   seen within a tick), or drop the hide and accept that the button is
-   present-but-inert there. The first is the recommended finish and is small;
-   the reason it was not done in this pass is that it changes five apps'
-   render paths rather than the one helper.
-2. **Finish X1**: migrate Station, Notes, Pomodoro and Flow to
-   `shell::window_button`/`window_control` and delete their four copies;
-   Agent's hand-rolled `toggle-sidebar`/`close-window` too. Each app keeps its
-   own hover colour (`raised()` vs `hover_bg()`).
-3. **X2/ST6**: move Station's three card helpers and five `primary_button`
-   builders onto `shell::card()`/`controls::button`; Flow's two card helpers.
-4. **X3 / D1**: Notes' OS title should state running work.
-5. **X5 / D2**: Station's titlebar is 46 px at every text size (6 sites use
-   `px(theme::TITLEBAR_H)`); the kit's bar scales.
-6. **X4 / D3, X6–X11**: icon naming, the About SnapIt label, Station's
-   "Open warp-notes" product names, the four list-toggle labels, empty-state
-   punctuation, Station's icon prefix, SnapIt's `--version` product name.
-7. **PM6, PM9–PM14, ST7, ST9–ST14, AG7–AG12, FL6–FL8, FL10, FL11, NT8–NT12,
-   SN9–SN14**: the remaining P3s.
-8. **ST6/X1's probes**: a source scan in the style of `palette_follows_probe`
-   so a fifth copy of a family shape fails the suite.
+`tests/family_shapes_probe.rs` exists in all five GPUI apps. It reads the
+app's own sources (`include_str!`, so a compile-time dependency rather than a
+path guess) and fails on a hand-rolled window control — the 36 px box beside
+the bar's height — or on a local `fn card_head(` / `fn primary_button(`.
+Negative-tested: adding a `fn window_control` to Notes fails it with the file
+and line; removing it passes. A thin wrapper that only resolves an asset path
+is allowed on purpose.
 
 ## Not verified
 
