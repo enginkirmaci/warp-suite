@@ -172,11 +172,17 @@ fn the_body_keeps_one_code_column_and_scrolls_long_lines(cx: &mut TestAppContext
     let long_patch = format!("--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n fn a() {{}}\n{long}\n");
     let short_patch = "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n fn a() {}\n+fn b() {}\n";
     let long_height = with_host(cx, long_patch, |vcx| {
-        let body = bounds(vcx, "diff-body");
+        // The pinned gutter keeps the body inside the pane; the code column is
+        // what overflows, inside the horizontal viewport wrapped around it.
+        let code = bounds(vcx, "diff-code-column");
         assert!(
-            body.size.width > px(600.),
-            "the long line overflows the 600px pane: {:?}",
-            body.size.width
+            code.size.width > px(600.),
+            "the long line overflows the viewport: {code:?}"
+        );
+        assert!(
+            bounds(vcx, "diff-body").size.width <= px(601.),
+            "the body itself stays the pane width: {:?}",
+            bounds(vcx, "diff-body")
         );
         bounds(vcx, "diff-text").size.height
     });

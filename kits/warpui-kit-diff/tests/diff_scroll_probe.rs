@@ -91,6 +91,11 @@ fn center(vcx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Po
     bounds.center()
 }
 
+fn bounds(vcx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
+    vcx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} was not drawn"))
+}
+
 fn near_top(vcx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Point<Pixels> {
     let bounds = vcx
         .debug_bounds(selector)
@@ -282,6 +287,101 @@ fn a_wrapped_body_draws_only_rows_near_its_viewport(cx: &mut TestAppContext) {
             assert!(
                 vcx.debug_bounds("diff-wrap-code-399-u").is_none(),
                 "the body still does not build every row"
+            );
+        },
+    );
+}
+
+/// The line numbers are the one thing a person needs while panning a long
+/// line, so they must not pan with it. The gutter is a sibling of the
+/// horizontal viewport: a wheel step over the code moves the code and leaves
+/// the numbers where they are.
+#[gpui_kit::gpui::test]
+fn a_horizontal_wheel_pins_the_unified_gutter(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(apply_theme);
+
+    with_host(
+        cx,
+        tall_wide_patch(),
+        DiffMode::Unified,
+        false,
+        |vcx, host| {
+            let gutter_before = bounds(vcx, "diff-gutter");
+            let text_before = bounds(vcx, "diff-text");
+            let at = near_top(vcx, "diff-text");
+            wheel(vcx, at, ScrollDelta::Pixels(point(px(-120.), px(0.))));
+
+            let scroll = vcx.update(|_, cx| host.read(cx).scroll.clone());
+            assert!(
+                scroll.unified.offset().x < px(0.),
+                "the code column did scroll: {:?}",
+                scroll.unified.offset()
+            );
+            let gutter_after = bounds(vcx, "diff-gutter");
+            let text_after = bounds(vcx, "diff-text");
+            assert_eq!(
+                gutter_after.origin, gutter_before.origin,
+                "the gutter stayed pinned while the code moved: {gutter_after:?} vs {gutter_before:?}"
+            );
+            assert_eq!(
+                gutter_after.size, gutter_before.size,
+                "the pinned gutter did not resize: {gutter_after:?} vs {gutter_before:?}"
+            );
+            assert!(
+                text_after.origin.x < text_before.origin.x,
+                "the code moved under the gutter: {text_after:?} vs {text_before:?}"
+            );
+            assert_eq!(
+                text_after.origin.y, text_before.origin.y,
+                "the code did not move vertically"
+            );
+        },
+    );
+}
+
+/// Split has one gutter per side, each pinned to its own side of the pane.
+#[gpui_kit::gpui::test]
+fn a_horizontal_wheel_pins_both_split_gutters(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(apply_theme);
+
+    with_host(
+        cx,
+        tall_wide_patch(),
+        DiffMode::Split,
+        false,
+        |vcx, host| {
+            let left_before = bounds(vcx, "diff-left-gutter");
+            let right_before = bounds(vcx, "diff-right-gutter");
+            let left_text_before = bounds(vcx, "diff-left-text");
+            let right_text_before = bounds(vcx, "diff-right-text");
+            let at = near_top(vcx, "diff-left-text");
+            wheel(vcx, at, ScrollDelta::Pixels(point(px(-120.), px(0.))));
+
+            let scroll = vcx.update(|_, cx| host.read(cx).scroll.clone());
+            assert!(
+                scroll.left.offset().x < px(0.),
+                "the left column scrolled: {:?}",
+                scroll.left.offset()
+            );
+            let left_after = bounds(vcx, "diff-left-gutter");
+            let right_after = bounds(vcx, "diff-right-gutter");
+            assert_eq!(
+                left_after.origin, left_before.origin,
+                "the left gutter stayed pinned: {left_after:?} vs {left_before:?}"
+            );
+            assert_eq!(
+                right_after.origin, right_before.origin,
+                "the right gutter stayed pinned: {right_after:?} vs {right_before:?}"
+            );
+            assert!(
+                bounds(vcx, "diff-left-text").origin.x < left_text_before.origin.x,
+                "the left code moved"
+            );
+            assert!(
+                bounds(vcx, "diff-right-text").origin.x < right_text_before.origin.x,
+                "the right code moved with it"
             );
         },
     );

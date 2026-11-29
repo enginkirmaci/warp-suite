@@ -189,8 +189,13 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
    `render_diff`; the app-side document and the row list are what is left.
    Keep the parsed document in `ChangesView`; render rows through
    `uniform_list` with the header outside it. Rows need one common height for
-   that. Target: a 2k-line patch scrolls without rebuilding the tree, and the
-   number column can be pinned.
+   that. Target: a 2k-line patch scrolls without rebuilding the tree.
+
+   **Pinned number column — landed, ahead of the virtualised list.** The
+   reasoned constraint ("the gutter pin waits for `uniform_list`") was wrong:
+   it only needed the gutter as a sibling of the horizontal viewport instead of
+   a child of it, which the row-per-canvas renderer already supports. Unified
+   and each split column pin their own gutter; `diff_scroll_probe` holds it.
 3. **Header and navigation — landed except `n`/`p`.** The head states the
    hunk count and `+a −d` from the kit's own `DiffDocument` (the cache the
    body draws through, so the two cannot disagree) and copies the path. The
@@ -269,8 +274,10 @@ default is still unified.
 
 D2. **Long lines — settled: horizontal scroll by default, word wrap by
 toggle.** The default preserves code shape and regular rows; wrap is for a
-narrow pane and for reading a long line without scrolling. The gutter pin
-follows with the virtualized list.
+narrow pane and for reading a long line without scrolling. The gutter is
+pinned beside the horizontal viewport, so the numbers stay put while the code
+pans (landed; the old "it waits for the virtualised list" was wrong — it only
+needed the gutter as a sibling of the viewport).
 
 D3. **Diff size — settled: `font_control` (14).** Reading code beats matching
 the path/hash step; the shared text size still scales it.

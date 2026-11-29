@@ -321,10 +321,18 @@ fn a_long_line_does_not_wrap_in_split(cx: &mut TestAppContext) {
             bounds(vcx, "diff-split").size.width <= px(1001.),
             "the split body stays the pane width"
         );
+        // The gutter is pinned outside the viewport, so the *code* column is
+        // what overflows its own viewport; the body stays inside the pane.
         assert!(
-            bounds(vcx, "diff-right-body").size.width
+            bounds(vcx, "diff-right-code-column").size.width
                 > bounds(vcx, "diff-right-viewport").size.width,
             "the long line overflows its own viewport, not the other column"
+        );
+        assert!(
+            bounds(vcx, "diff-right-body").size.width
+                <= bounds(vcx, "diff-right-viewport").size.width
+                    + bounds(vcx, "diff-right-gutter").size.width,
+            "the long line never widens the column body past gutter + viewport"
         );
         bounds(vcx, "diff-right-text").size.height
     });
@@ -374,7 +382,7 @@ fn a_narrow_pane_keeps_both_viewports_and_scrolls_each_side(cx: &mut TestAppCont
         let right = bounds(vcx, "diff-right-viewport");
         assert_eq!(left.size.width, right.size.width, "equal columns");
         assert!(
-            bounds(vcx, "diff-right-body").size.width > right.size.width,
+            bounds(vcx, "diff-right-code-column").size.width > right.size.width,
             "the long side scrolls inside its own viewport"
         );
     });

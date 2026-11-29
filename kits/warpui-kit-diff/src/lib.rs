@@ -20,11 +20,14 @@
 //! By default rows never wrap: one row is one line, and the body scrolls
 //! horizontally so a long line keeps its shape. Split puts its two columns in
 //! separate viewports, so a long line on one side never pushes the other side
-//! off screen. Both viewports share one content width, and the scrolled pane
-//! mirrors their offsets, so the two sides pan together and stay aligned; the
-//! shorter side does not stop at its own last line. (A plain
-//! [`render_diff_with`] block keeps the two viewports independent, since it
-//! has no handles to hold one offset across frames.) `DiffOptions::wrap`
+//! off screen. The number column is a sibling of the horizontal viewport, not a
+//! child of it, so a wheel step pans the code under the gutter and leaves the
+//! numbers pinned; unified and both split columns each pin their own gutter.
+//! Both viewports share one content width, and the scrolled pane mirrors their
+//! offsets, so the two sides pan together and stay aligned; the shorter side
+//! does not stop at its own last line. (A plain [`render_diff_with`] block
+//! keeps the two viewports independent, since it has no handles to hold one
+//! offset across frames.) `DiffOptions::wrap`
 //! switches to a row-per-line body where the code wraps inside its column and
 //! the number stays on the first visual line; in split a row takes the taller
 //! side's height so both columns stay aligned.
@@ -104,10 +107,10 @@ use warpui_kit_core::palette;
 /// rhythm at every text-size step the caller passes.
 const DIFF_LINE_HEIGHT: f32 = 21.0 / 13.0;
 
-/// Slack on the widest shaped line before it becomes both columns' minimum
-/// code width: the code cell's own leading, plus a little for a token run or
-/// a fallback glyph shaping slightly wider than the plain line measurement.
-const SPLIT_WIDTH_SLACK: f32 = 24.0;
+/// Slack on the widest shaped line before it becomes the code cell's minimum
+/// width: the code cell's own leading, plus a little for a token run or a
+/// fallback glyph shaping slightly wider than the plain line measurement.
+const CODE_WIDTH_SLACK: f32 = 24.0;
 
 thread_local! {
     /// Parsed patches, keyed by (text hash, length). Parsing includes the word
@@ -370,14 +373,22 @@ fn render_unified(
         line_height,
         font_detail,
         &ColumnIds::UNIFIED,
-        ColumnWidth::Full,
         None,
         None,
     );
-    let body = diff_scroller(
-        column.into_any_element(),
+    let body = column_body(
+        &ColumnIds::UNIFIED,
+        ColumnWidth::Full,
+        column,
         font_detail,
-        scroll.map(|scroll| &scroll.unified),
+        |code| {
+            diff_scroller(
+                code.into_any_element(),
+                font_detail,
+                scroll.map(|scroll| &scroll.unified),
+            )
+            .into_any_element()
+        },
     );
     match scroll {
         Some(scroll) => {
@@ -424,14 +435,13 @@ fn render_split(
     // the long one and the two would no longer pan together.
     let content_width =
         widest_line(window, &paint.style, &left).max(widest_line(window, &paint.style, &right))
-            + px(SPLIT_WIDTH_SLACK);
+            + px(CODE_WIDTH_SLACK);
     let left = render_column(
         left,
         &paint,
         line_height,
         font_detail,
         &ColumnIds::LEFT,
-        ColumnWidth::Split,
         Some(fill_hatch),
         Some(content_width),
     );
@@ -441,7 +451,6 @@ fn render_split(
         line_height,
         font_detail,
         &ColumnIds::RIGHT,
-        ColumnWidth::Split,
         Some(fill_hatch),
         Some(content_width),
     );
@@ -451,16 +460,26 @@ fn render_split(
         .flex()
         .flex_row()
         .items_stretch()
-        .child(column_viewport(
+        .child(column_body(
             &ColumnIds::LEFT,
+            ColumnWidth::Split,
             left,
-            scroll.map(|scroll| &scroll.left),
+            font_detail,
+            |code| {
+                column_viewport(&ColumnIds::LEFT, code, scroll.map(|scroll| &scroll.left))
+                    .into_any_element()
+            },
         ))
         .child(div().flex_shrink_0().w(px(1.)).bg(palette::hairline()))
-        .child(column_viewport(
+        .child(column_body(
             &ColumnIds::RIGHT,
+            ColumnWidth::Split,
             right,
-            scroll.map(|scroll| &scroll.right),
+            font_detail,
+            |code| {
+                column_viewport(&ColumnIds::RIGHT, code, scroll.map(|scroll| &scroll.right))
+                    .into_any_element()
+            },
         ));
     let body = split_frame(body.into_any_element(), font_detail);
     match scroll {
@@ -1000,22 +1019,21 @@ fn visual_cells(text: &str) -> usize {
 }
 
 /// One column of a diff body: the gutter, the selectable code text, and the
-/// canvas that paints every row's wash. Unified has one; split has two. Split
-/// also passes the `hatch` it lays under an unpaired row's whole side.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one column carries the paint, geometry, ids and split width inputs"
-)]
+/// canvas that paints every row's wash. Unified has one; split has two.
+///
+/// The gutter and the code come back as two pieces so [`column_body`] can put
+/// the gutter beside the horizontal viewport instead of inside it: a wheel step
+/// then pans the code under the pointer and leaves the numbers where they are.
+/// Split also passes the `hatch` it lays under an unpaired row's whole side.
 fn render_column(
     lines: Vec<Line>,
     paint: &RowPaint,
     line_height: Pixels,
     font_detail: f32,
     ids: &'static ColumnIds,
-    width: ColumnWidth,
     hatch: Option<Background>,
     code_min_width: Option<Pixels>,
-) -> Div {
+) -> ColumnParts {
     // One buffer for the whole column: selection and copy work across lines
     // only when the text is one laid-out run.
     let mut text = String::new();
@@ -1142,23 +1160,14 @@ fn render_column(
         layout_key,
     );
 
-    let body = div()
-        .debug_selector(move || ids.body.into())
-        .relative()
-        .flex()
-        .flex_row();
-    let mut body = match width {
-        ColumnWidth::Full => body.flex_shrink_0().min_w_full(),
-        ColumnWidth::Split => body.flex_shrink_0().min_w_full(),
-    };
-
     // A row with no line on this side is filler, and the whole side reads as
     // deliberately empty only when the hatch runs unbroken across the run.
-    // One element per run, behind the two text cells.
+    // One element per run, positioned against the column body, so a hatch band
+    // still covers the gutter and the code together.
+    let mut fills = Vec::new();
     if let Some(hatch) = hatch {
-        let runs = fill_runs(&lines);
-        for (index, run) in runs.iter().enumerate() {
-            body = body.child(
+        for (index, run) in fill_runs(&lines).iter().enumerate() {
+            fills.push(
                 div()
                     .debug_selector(move || format!("{}-{index}", ids.fill))
                     .absolute()
@@ -1171,8 +1180,16 @@ fn render_column(
         }
     }
 
-    // The code column holds the one selectable text; the canvases sit behind
-    // it and behind the gutter.
+    // The gutter is its own box, so the column body can keep it out of the
+    // scrolling viewport. Its canvas sits behind its text, as the code's does.
+    let gutter = div()
+        .debug_selector(move || ids.gutter.into())
+        .relative()
+        .flex_shrink_0()
+        .child(gutter_canvas)
+        .child(div().pl(px(11.)).pr_2().child(gutter_styled));
+
+    // The code column holds the one selectable text; its canvas sits behind it.
     let mut code = div()
         .debug_selector(move || ids.code.into())
         .flex_1()
@@ -1181,22 +1198,64 @@ fn render_column(
     if let Some(min_width) = code_min_width {
         code = code.min_w(min_width);
     }
-    body.child(
+    let code = code.child(
         div()
-            .debug_selector(move || ids.gutter.into())
-            .relative()
-            .flex_shrink_0()
-            .child(gutter_canvas)
-            .child(div().pl(px(11.)).pr_2().child(gutter_styled)),
-    )
-    .child(
-        code.child(
-            div()
-                .debug_selector(move || ids.text.into())
-                .pl_2()
-                .child(selectable),
-        ),
-    )
+            .debug_selector(move || ids.text.into())
+            .pl_2()
+            .child(selectable),
+    );
+    ColumnParts {
+        gutter,
+        code,
+        fills,
+    }
+}
+
+/// One column's finished pieces: the pinned gutter, the scrolling code, and the
+/// filler hatches, which are positioned against the body so they still cover
+/// the whole row.
+struct ColumnParts {
+    gutter: Div,
+    code: Div,
+    fills: Vec<Div>,
+}
+
+/// Assemble a column: the gutter is a sibling of the horizontal viewport, so
+/// scrolling the code leaves the numbers pinned. `viewport` wraps the code row
+/// (the unified scroller or a split column's viewport) and is also where the
+/// scroll handle is tracked.
+fn column_body(
+    ids: &'static ColumnIds,
+    width: ColumnWidth,
+    parts: ColumnParts,
+    font_detail: f32,
+    viewport: impl FnOnce(Div) -> AnyElement,
+) -> Div {
+    // A short row still paints its wash across the visible column, so the code
+    // row keeps the viewport's width; a long one grows past it and scrolls.
+    let code_row = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .min_w_full()
+        .child(parts.code);
+    let body = div()
+        .debug_selector(move || ids.body.into())
+        .relative()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .font_family(fonts::code_font())
+        .text_size(px(font_detail))
+        .line_height(relative(DIFF_LINE_HEIGHT))
+        .whitespace_nowrap()
+        .children(parts.fills);
+    let body = match width {
+        ColumnWidth::Full => body.w_full(),
+        // The split frame divides its width between the two column bodies.
+        ColumnWidth::Split => body.flex_1().min_w_0(),
+    };
+    body.child(parts.gutter).child(viewport(code_row))
 }
 
 fn diff_scroller(
@@ -1207,7 +1266,10 @@ fn diff_scroller(
     let frame = div()
         .id("diff-x-scroll")
         .debug_selector(|| "diff-x-scroll".into())
-        .w_full()
+        // The body's other child is the pinned gutter: take the rest of the
+        // width rather than asking for the whole body's.
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_row()
         .overflow_x_scroll()
