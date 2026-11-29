@@ -1,9 +1,14 @@
 # Worktree names: generated at send, never duplicated
 
-Status: naming moved into the send path (done). The composer no longer asks for
-or shows a branch name; the first send derives it from the prompt's first line.
-The kit already resolves sequential collisions with `-N` suffixes. Open: close
-the concurrent-create race, and pick a suffix policy past the current cap.
+Status: **closed** (2026-11-30). Naming moved into the send path, the
+concurrent-create race is closed in the kit with a bounded retry, and the cap
+policy is decided (`-99`, then a sentence — a readable name beats an unbounded
+one for a state one repository with one slug reaches only at 99 simultaneous
+chats). Both are recorded in `kits/warpui-kit-worktree/README.md`, which is
+where the rules belong now; the probe is
+`concurrent_same_name_creates_all_land_on_their_own_name` in
+`kits/warpui-kit-worktree/tests/repository.rs`. Delete this file when the next
+plan touches worktree naming.
 
 ## Where the name comes from
 
@@ -62,16 +67,29 @@ name authority.
 Rejected: random suffix on every create. It makes the common case unreadable
 (`agent/fix-login-x7f2`) to solve a race that serialization fixes.
 
-## Decisions to settle
+## Decisions — settled
 
-- Retry count in the kit, and whether an exhausted retry reports the last git
-  error or the naming error.
-- Cap behavior: keep `-99` + error, or fall back to a hash suffix.
-- Whether the sidebar branch header should append the chat count or stay the
-  bare branch name when several chats ever share a checkout (they currently
-  do not: one chat per worktree).
+- **Retry count: 10.** An exhausted retry reports the naming error, not the
+  last git one: the git error names a branch the caller never chose, and by
+  then ten names have been tried.
+- **Cap: `-99`, then a sentence.** No hash suffix. A repository would need 99
+  chats on one slug to see it, and the sentence says exactly what happened.
+- **Branch header: the bare branch name.** One chat per worktree, so there is
+  nothing to count.
+
+Still not addressed, and fine: gap 2 (suffix order is not chat order) and gap 4
+(long titles fold to one prefix and lean on suffixes) are both acceptable
+behaviour, not defects.
 
 ## Acceptance
+
+Closed: the kit probe `concurrent_same_name_creates_all_land_on_their_own_name`
+runs four real threads in one repository, three rounds, and requires four
+distinct names with the winner keeping the wanted one. Negative-tested against
+the previous `create`, where it fails with git's ref-lock message. The app half
+needs no change: `on_worktree_created` already stores the branch the kit
+returned, so the sidebar, the restore path and the send agree without
+re-deriving anything.
 
 - Probe: two drafts in one repository, same prompt, both sends before either
   `WorktreeCreated` lands — both end with distinct branches and folders, and
