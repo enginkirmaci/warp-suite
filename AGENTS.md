@@ -94,7 +94,8 @@ cargo fmt --all
 ```
 
 One package selector links every test target that package owns (Warp Station
-has 23 probes): iterate with `--test <probe>`, and read
+has 28 probes, plus 3 in `warp-station-core`): iterate with `--test <probe>`,
+and read
 [`docs/agents/build-times.md`](docs/agents/build-times.md) before treating a
 slow build as normal.
 

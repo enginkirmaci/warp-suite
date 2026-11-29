@@ -208,7 +208,10 @@ together. When one changes, update the other side in the **same** commit.
   `settings.json`, `history.json` and the live `state.json` snapshot, and while
   it runs it publishes the family's token-authenticated door (`ipc.port` +
   `ipc.token`) with `ping`, `status`, `start`, `pause`, `reset`, `skip` and
-  `focus`. Warp Station's rail page is the only client: it polls `status` once
+  `focus`. Its `ping` answers `protocol: 1`, deliberately not the family door's
+  `3`: the framing is shared and the two command vocabularies are not, so a
+  client that reads one number for both must fail rather than mis-route a
+  command. Warp Station's rail page is the only client: it polls `status` once
   a second while it is on screen, falls back to `state.json` when the app is
   closed, starts a session by launching `warp-pomodoro --start`, and never
   toasts over a closed app. A second launch forwards `focus` and exits. The
