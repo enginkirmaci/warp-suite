@@ -74,14 +74,15 @@ DIFFERENT = {
 
 
 def svg_files() -> list[pathlib.Path]:
-    """Every icon an app ships, for the palette rule."""
+    """Every icon in the tree, for the palette rule."""
     files: list[pathlib.Path] = []
     for directory in ICON_DIRS:
         files.extend(sorted(directory.glob("*.svg")))
+    for directory in (FAMILY_DIR, MARKS_DIR):
+        if directory.is_dir():
+            files.extend(sorted(directory.glob("*.svg")))
     for directory in sorted(ROOT.glob(PACKAGING_GLOB)):
         files.extend(sorted(directory.glob("*.svg")))
-    if MARKS_DIR.is_dir():
-        files.extend(sorted(MARKS_DIR.glob("*.svg")))
     return files
 
 
@@ -139,8 +140,14 @@ def main() -> int:
                     "the icon is tinted by its caller"
                 )
         # A packaging icon is the app's logo, one per app and named after it:
-        # the same basename there is already a collision of program names.
-        if "/packaging/" in path.as_posix() or is_brand_mark(path):
+        # the same basename there is already a collision of program names. The
+        # family's own glyphs are the reference the "one home" rule compares
+        # against, so they are not entries themselves.
+        if (
+            "/packaging/" in path.as_posix()
+            or is_brand_mark(path)
+            or path.parent == FAMILY_DIR
+        ):
             continue
         by_name.setdefault(name, []).append((app_of(path), digest, path))
 
