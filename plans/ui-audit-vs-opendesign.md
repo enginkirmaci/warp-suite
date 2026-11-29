@@ -200,11 +200,13 @@ three findings do not survive it:
   now all stroke 1.9 — the filled set that remains is four glyphs whose meaning
   *is* solid (`icon-star-filled`, the panel toggles, pomodoro's media buttons),
   which is a vocabulary, not drift.
-- **I5 (three overlapping sets) is real and is now enforced.** 249 files for 128
-  glyphs, 114 of them copies, and 10 names that two apps draw differently.
-  `scripts/meta/check-icons.py` runs in `suite-ci.yml`: a shared name must carry
-  identical bytes, the ten sanctioned differences are listed with the reason,
-  and an entry that stops being true fails the check. The remaining work is the
-  durable fix — moving the shared glyphs into one asset crate with one loader —
-  and it is deliberately not started: it touches five repositories' asset paths
-  for a saving of bytes, not behaviour.
+- **I5 (three overlapping sets) is closed, both halves.** The note below was
+  enforced first and fixed second. `scripts/meta/check-icons.py` runs in
+  `suite-ci.yml`: a shared name must carry identical bytes, the ten sanctioned
+  differences are listed with the reason, and an entry that stops being true
+  fails the check. Then the durable fix landed: the 45 glyphs the family
+  actually shared moved into `kits/warpui-kit-platform/assets/icons/`, between
+  an app's own set and gpui-kit's catalog, so no call site moved — 135 files
+  deleted from five repositories, 249 → 108 files and 128 → 95 glyphs. Station
+  was the one app that had rebuilt `AssetSource` by hand instead of using the
+  kit's; it chains the family layer now.
