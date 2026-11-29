@@ -144,3 +144,27 @@ fn a_floating_window_is_not_called_maximized(cx: &mut TestAppContext) {
         "a window this much smaller than its display is not maximized"
     );
 }
+
+/// The zoom control is hidden exactly where the compositor proved the surface
+/// floats, and stays for the "not known yet" case so a window is never
+/// missing its controls on the frame before the compositor lists it.
+#[gpui_kit::gpui::test]
+fn the_zoom_control_hides_only_on_a_proven_float(_cx: &mut TestAppContext) {
+    use warpui_kit_core::shell::{ZoomControl, zoom_control};
+
+    assert_eq!(zoom_control(None), ZoomControl::Unknown);
+    assert!(
+        zoom_control(None).visible(),
+        "an unknown answer keeps the control: it is not proof it cannot act"
+    );
+    assert_eq!(zoom_control(Some(false)), ZoomControl::Show);
+    assert!(
+        zoom_control(Some(false)).visible(),
+        "a tiled window maximizes"
+    );
+    assert_eq!(zoom_control(Some(true)), ZoomControl::Hide);
+    assert!(
+        !zoom_control(Some(true)).visible(),
+        "a floating Wayland surface has no maximize, so it has no control"
+    );
+}

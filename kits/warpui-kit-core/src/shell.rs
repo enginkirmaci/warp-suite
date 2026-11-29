@@ -590,67 +590,124 @@ const MAXIMIZED_COVERAGE: f32 = 0.8;
 ///
 /// Everything else keeps its control: a tiled window (a compositor that
 /// manages the layout), X11, and Windows all honour the request.
-pub fn zoom_control_available(window: &gpui::Window) -> bool {
-    if let Some(answer) = cached_floater() {
-        return !answer;
+/// What to do about the zoom control in a title bar.
+///
+/// The control cannot act on a floating Wayland surface (measured: pressing
+/// Maximize left a floating 760x720 card at exactly 760x720), so it is not
+/// drawn there. Reading that state costs a `hyprctl` child (~3 ms here) and
+/// depends on the compositor having listed the surface, which happens a beat
+/// after the frame that draws it — so this answers with three cases rather
+/// than a bool, and the caller retries on [`Self::Unknown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomControl {
+    /// Draw it: the window is tiled, or this is not Wayland.
+    Show,
+    /// Hide it: the compositor proved the surface floats.
+    Hide,
+    /// Not known yet (the surface is not listed). Draw it for now and call
+    /// [`window.refresh`](gpui::Window::refresh) after a short delay so the
+    /// question is asked again — nothing else will redraw an idle window.
+    Unknown,
+}
+
+impl ZoomControl {
+    /// Whether the control should be drawn.
+    pub fn visible(self) -> bool {
+        !matches!(self, Self::Hide)
     }
-    #[cfg(target_os = "linux")]
-    let floating = wayland_floating(window);
-    #[cfg(not(target_os = "linux"))]
-    let floating = {
-        let _ = window;
-        false
+}
+
+/// Resolves [`ZoomControl`] from the state a tick stored, for a render path.
+pub fn zoom_control(floating: Option<bool>) -> ZoomControl {
+    match floating {
+        Some(true) => ZoomControl::Hide,
+        Some(false) => ZoomControl::Show,
+        None => ZoomControl::Unknown,
+    }
+}
+
+/// Resolves [`ZoomControl`] for a render path, scheduling one retry while the
+/// answer is still unknown.
+///
+/// A title bar is drawn before the compositor lists the surface, and an idle
+/// window is not redrawn, so the "not listed yet" answer would otherwise
+/// stand for the window's whole life. When the answer is
+/// [`ZoomControl::Unknown`] this asks for a frame shortly after, so the next
+/// draw reads a real answer. It is at most a few extra frames at startup: once
+/// the compositor has listed the window the answer is `Show` or `Hide` and
+/// nothing more is scheduled.
+///
+/// Call it from the render path (it draws nothing itself); it is the
+/// convenience form of [`zoom_control`] plus that one retry.
+pub fn zoom_control_in_render(window: &mut gpui::Window, retry_pending: &mut bool) -> bool {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// How often the answer may be re-taken from the compositor. A title bar
+    /// draws in bursts, so this is what keeps one `hyprctl` (~3 ms) per two
+    /// seconds instead of one per frame — while still noticing a window the
+    /// user floats or tiles later. Apps with a tick read the state themselves
+    /// (warp-pomodoro does); this is for the ones that do not.
+    const REPOLL: Duration = Duration::from_secs(2);
+
+    /// The instant the answer was taken, and the answer itself.
+    type Polled = (Instant, Option<bool>);
+    static CACHE: OnceLock<Mutex<Option<Polled>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+
+    let fresh = cache.lock().ok().and_then(|slot| {
+        let (at, answer) = (*slot)?;
+        (at.elapsed() < REPOLL).then_some(answer)
+    });
+    let floating = match fresh {
+        Some(answer) => answer,
+        None => {
+            let answer = probe_window_floating();
+            if let Ok(mut slot) = cache.lock() {
+                // keep the last real answer when this poll could not read one:
+                // a transient failure must not turn the control back on
+                let previous = slot.and_then(|(_, answer)| answer);
+                *slot = Some((Instant::now(), answer.or(previous)));
+            }
+            answer.or_else(|| cache.lock().ok().and_then(|s| s.and_then(|(_, a)| a)))
+        }
     };
-    store_floater(floating);
-    !floating
+
+    let control = zoom_control(floating);
+    if control == ZoomControl::Unknown && !*retry_pending {
+        // nothing has been listed yet: ask for one more frame soon, so the
+        // answer arrives even though an idle window draws nothing
+        *retry_pending = true;
+        window.refresh();
+    }
+    if control != ZoomControl::Unknown {
+        *retry_pending = false;
+    }
+    control.visible()
 }
 
-/// The memoised floater answer while it is fresh.
+/// Asks the compositor whether this window is floating, for [`zoom_control`].
 ///
-/// A window is drawn on demand, so the memo cannot be "until invalidated":
-/// nothing here is told when the user floats or tiles the window, and the
-/// compositor pushes no such event. A short window bounds the child spawn to a
-/// few a second in a repaint burst while still picking a float change up on
-/// the next draw; the app additionally invalidates on its own mode switches.
-fn cached_floater() -> Option<bool> {
-    /// Short: the title bar repaints in bursts, and one child per burst is
-    /// cheap, while a float change must show up on the next draw. Nothing
-    /// notifies this module when the user floats or tiles the window.
-    const TTL: std::time::Duration = std::time::Duration::from_millis(250);
-
-    let cache = FLOATER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let slot = cache.lock().ok()?;
-    let (at, floating) = (*slot)?;
-    (at.elapsed() < TTL).then_some(floating)
-}
-
-fn store_floater(floating: bool) {
-    let cache = FLOATER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut slot) = cache.lock() {
-        *slot = Some((std::time::Instant::now(), floating));
+/// **Call this from a timer or a state change, never from a render path**: it
+/// spawns `hyprctl` (~3 ms measured here), and a title bar draws far more often
+/// than the answer changes.
+///
+/// `None` means the window is not listed yet (the compositor learns about a
+/// surface after the frame that draws it), the session is not Hyprland, or the
+/// answer could not be read. The distinction matters: `Some(false)` is proof a
+/// tiled window can be maximized, while `None` is merely ignorance — and a
+/// caller that keeps the last `Some` value treats a `None` as "no news".
+pub fn probe_window_floating() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        wayland_floating()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
-
-/// Forgets the memoised answer so the next [`zoom_control_available`] asks the
-/// compositor again.
-///
-/// A window is drawn once before the compositor has listed it, and that
-/// frame's answer ("not floating") is wrong — and would otherwise stand for
-/// the memo's whole interval. The one frame after the surface is mapped calls
-/// this first, so the control's visibility comes from a real answer.
-pub fn forget_floater_cache() {
-    let cache = FLOATER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut slot) = cache.lock() {
-        *slot = None;
-    }
-}
-
-/// What the compositor last said about this process's window, and when.
-///
-/// One cache for the process: every app renders one window, and a compositor
-/// that floats one surface floats the other the same way.
-static FLOATER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> =
-    std::sync::OnceLock::new();
 
 /// Whether a compositor client class is this process's own window.
 ///
@@ -677,26 +734,19 @@ fn class_matches_own_binary(class: &str) -> bool {
 /// session without it — a stock Wayland compositor, X11 — simply answers
 /// "not floating" and keeps the control.
 #[cfg(target_os = "linux")]
-fn wayland_floating(window: &gpui::Window) -> bool {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return false;
-    }
-    let _ = window;
+fn wayland_floating() -> Option<bool> {
+    std::env::var_os("WAYLAND_DISPLAY")?;
     use std::process::Command;
 
-    let output = match Command::new("hyprctl").args(["-j", "clients"]).output() {
-        Ok(output) => output,
-        Err(_) => return false,
-    };
+    let output = Command::new("hyprctl")
+        .args(["-j", "clients"])
+        .output()
+        .ok()?;
     if !output.status.success() {
-        return false;
+        return None;
     }
-    let Ok(json) = String::from_utf8(output.stdout) else {
-        return false;
-    };
-    let Ok(clients) = serde_json::from_str::<serde_json::Value>(&json) else {
-        return false;
-    };
+    let json = String::from_utf8(output.stdout).ok()?;
+    let clients = serde_json::from_str::<serde_json::Value>(&json).ok()?;
     let pid = i64::from(std::process::id());
     // Match on the pid **or** the app id. The pid alone is not reliable: a
     // sandboxed launch reports a pid the compositor does not use, and the very
@@ -720,14 +770,11 @@ fn wayland_floating(window: &gpui::Window) -> bool {
                 })
         })
         .cloned();
-    let found = own_class.as_ref();
-    let Some(client) = found else {
-        return false;
-    };
-    client
-        .get("floating")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+    // Not listed yet: ignorance, not "not floating". The compositor learns
+    // about a surface a beat after the frame that drew it, and conflating the
+    // two was what hid nothing and drew a dead control.
+    let client = own_class.as_ref()?;
+    client.get("floating").and_then(serde_json::Value::as_bool)
 }
 
 /// The card a pane repeats: the design's `panel()` surface behind a hairline
