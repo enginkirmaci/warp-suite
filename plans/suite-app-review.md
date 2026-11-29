@@ -6,9 +6,10 @@ gates are green — fmt, clippy `-D warnings` and its full test suite. The
 kits are green too, and the suite's own gates (fmt, manifests, docs, a
 published pin tag) run in `.github/workflows/suite-ci.yml`.
 
-What is left is the P3 polish listed in the per-app tables: none of it is a
-defect, and none blocks a release. `suite.toml`'s app tags are unchanged
-because this pass moved sources, not releases.
+**Every row in the tables below is now closed**, P3 polish included. What
+remains is release bookkeeping only: `suite.toml`'s app tags still name the
+last published app releases, and move when those releases are cut. This file
+can be deleted when the next suite release lands.
 
 Scope: warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro,
 warp-snapit. Android is excluded by request.
