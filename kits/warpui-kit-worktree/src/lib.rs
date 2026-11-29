@@ -44,6 +44,12 @@ pub const WORKTREES_DIR: &str = ".worktrees";
 /// The exclude entry the crate keeps in the repository's local exclude file.
 pub const EXCLUDE_ENTRY: &str = ".worktrees/";
 
+/// How many names [`create`] tries before it gives up. The gap between picking
+/// a name and `git worktree add` claiming it is a race — a second process can
+/// take the same name in between — so a collision means "pick another", not
+/// "fail". Only a repository whose 99 suffixes are all taken exhausts this.
+const NAME_ATTEMPTS: usize = 10;
+
 /// One worktree of a repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -150,6 +156,12 @@ pub fn unique_branch(repo: &Path, wanted: &str) -> Result<String> {
 ///
 /// A repository with no commit yet is refused: git would silently create an
 /// orphan branch, and a chat started there would have nothing to diff against.
+///
+/// A name that the picker saw free but git then refuses as taken is retried
+/// under the next free name: two chats sending at once both pick `agent/x`, and
+/// only one of them can have it. Retrying keeps the loser a created worktree
+/// instead of a creation error, which is the difference between a chat that
+/// starts and one that has to ask again.
 pub fn create(repo: &Path, wanted: &str) -> Result<Worktree> {
     let root = toplevel(repo)?;
     if !git::run(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])?.ok {
@@ -158,38 +170,49 @@ pub fn create(repo: &Path, wanted: &str) -> Result<Worktree> {
             root.display()
         ));
     }
-    let branch = unique_branch(&root, wanted)?;
-    let path = path_for(&root, &branch);
     ensure_excluded(&root)?;
-    let run = git::run_os(
-        &root,
-        &[
-            OsStr::new("worktree"),
-            OsStr::new("add"),
-            OsStr::new("-b"),
-            OsStr::new(&branch),
-            path.as_os_str(),
-        ],
-    )
-    .with_context(|| format!("could not run git in {}", root.display()))?;
-    if !run.ok {
-        return Err(anyhow!("could not create the worktree: {}", run.message()));
+    for _ in 0..NAME_ATTEMPTS {
+        let branch = unique_branch(&root, wanted)?;
+        let path = path_for(&root, &branch);
+        let run = git::run_os(
+            &root,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new(&branch),
+                path.as_os_str(),
+            ],
+        )
+        .with_context(|| format!("could not run git in {}", root.display()))?;
+        if !run.ok {
+            // Retrying is only safe for the one failure the race produces.
+            // Anything else (a broken repository, a full disk, a dirty parent)
+            // would fail the same way under every name.
+            if !name_taken(&run) {
+                return Err(anyhow!("could not create the worktree: {}", run.message()));
+            }
+            continue;
+        }
+        return Ok(list(&root)
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .find(|entry| paths_equal(&entry.path, &path))
+            })
+            .unwrap_or(Worktree {
+                path,
+                branch: Some(branch),
+                head: None,
+                main: false,
+                locked: false,
+                prunable: false,
+            }));
     }
-    Ok(list(&root)
-        .ok()
-        .and_then(|entries| {
-            entries
-                .into_iter()
-                .find(|entry| paths_equal(&entry.path, &path))
-        })
-        .unwrap_or(Worktree {
-            path,
-            branch: Some(branch),
-            head: None,
-            main: false,
-            locked: false,
-            prunable: false,
-        }))
+    Err(anyhow!(
+        "no free worktree name for {wanted} after {NAME_ATTEMPTS} attempts"
+    ))
 }
 
 /// Re-attaches an existing branch at `path`: the repair path for a checkout
@@ -327,6 +350,22 @@ fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
         ],
     )?;
     Ok(run.ok)
+}
+
+/// Whether git refused the add because the name it was handed is taken.
+///
+/// Three shapes, all from the same two-process window: `fatal: cannot lock ref
+/// 'refs/heads/x': reference already exists` and `fatal: a branch named 'x'
+/// already exists` (the ref appeared after [`unique_branch`] looked), and
+/// `fatal: 'x' is already checked out at …` (another worktree took the folder).
+/// A permission error, a bad path or a dirty index is not, and retrying those
+/// would only multiply the log.
+fn name_taken(run: &git::Run) -> bool {
+    if run.timed_out {
+        return false;
+    }
+    let said = format!("{}{}", run.stderr, run.stdout).to_lowercase();
+    said.contains("already exists") || said.contains("is already checked out")
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {

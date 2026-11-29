@@ -70,6 +70,57 @@ fn a_taken_name_gets_the_next_free_number() {
     assert!(second.path.is_dir());
 }
 
+/// Two chats that send at the same moment both derive `agent/same` and both
+/// see it free. Only one can have the ref, so the loser must end up on the next
+/// free name rather than on a creation error: a chat that cannot make its
+/// worktree has to ask its owner what to do, and the answer is always "just
+/// pick another name".
+///
+/// Real threads, no injected seam: the window being raced is inside git, so a
+/// fake runner would test nothing. Four threads because two collide only
+/// reliably at larger counts — and one green run proves little, so the loop
+/// repeats it.
+#[test]
+fn concurrent_same_name_creates_all_land_on_their_own_name() {
+    for round in 0..3 {
+        let dir = repository();
+        let repo = dir.path();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| worktree::create(repo, "agent/same")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread joins"))
+                .collect()
+        });
+
+        let mut names: Vec<String> = Vec::new();
+        for (index, created) in results.iter().enumerate() {
+            let created = created
+                .as_ref()
+                .unwrap_or_else(|err| panic!("round {round}, thread {index}: {err:#}"));
+            assert!(
+                created.path.is_dir(),
+                "round {round}: {} exists",
+                created.path.display()
+            );
+            names.push(created.label());
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            4,
+            "round {round}: every thread got its own name, found {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "agent/same"),
+            "round {round}: the winner keeps the wanted name, found {names:?}"
+        );
+    }
+}
+
 #[test]
 fn the_parent_stays_clean_and_the_exclude_entry_is_written_once() {
     let dir = repository();
