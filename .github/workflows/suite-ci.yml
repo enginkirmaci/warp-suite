@@ -82,6 +82,12 @@ jobs:
       - name: Documentation pointers
         run: python3 scripts/meta/check-docs.py
 
+      - name: Icon names
+        # Each app ships its own icon set, so one file name is five apps'
+        # namespace and nothing fails when two of them drift apart. This is
+        # the check the audit that found 10 drifted names never had.
+        run: python3 scripts/meta/check-icons.py
+
       - name: cargo clippy
         run: |
           cargo clippy --all-targets \

@@ -128,6 +128,18 @@ just stops being true. An app reaches the suite's guides through
 `apps/<name>` alike; `../../AGENTS.md` resolved from neither. With no links the
 script checks the suite alone, which is what CI does.
 
+The icon names have the same kind of gate, for the same reason:
+
+```sh
+python3 scripts/meta/check-icons.py
+```
+
+Every app ships its own `assets/icons/`, so one file name is five apps'
+namespace and nothing fails when two of them draw the same name differently.
+The check requires identical bytes for a shared name, and the exceptions — ten
+names that two apps happen to want for different glyphs — are listed in the
+script with the reason. It also refuses a literal colour in a tinted glyph.
+
 Each app's own `ci.yml` runs that app's fmt, clippy and tests. After a kit
 change, `cargo test -p <app>` builds that linked app against the kit, which is
 what catches a moved public API; with the checkouts linked,
