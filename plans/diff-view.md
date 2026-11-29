@@ -6,9 +6,13 @@ viewport). Revision 4 added the pinned footer bars and the window-refresh
 selection repaint; revisions 0–3 added the document, the unified view, hunk
 rows removed, the split view, states, full drag selection, the single-icon
 layout toggle, the persisted word-wrap toggle and per-column viewports.
-Phase 2's unwrapped virtualization and pinned number column, phase 6
-(consumers) and the rest of phase 3 (counts, copy, `n`/`p`) are open.
-Decisions D1–D15 are recorded in §5; D15 covers scroll ownership.
+Phase 3's counts and copy landed 2026-11-30 (the head states "3 hunks",
+`+12 −3` and a Copy path button) and `n`/`p` was decided *out*, not deferred:
+with the `@@` rows gone there is no visible target to land on. Still open, and
+both are large: phase 2's unwrapped virtualization with the pinned number
+column, and phase 6 (the history detail and warp-agent's tile on the same
+document — agent's tile still calls plain `render_diff`). Decisions D1–D15 are
+recorded in §5; D15 covers scroll ownership.
 
 ## 1. The problem
 
@@ -187,10 +191,13 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
    `uniform_list` with the header outside it. Rows need one common height for
    that. Target: a 2k-line patch scrolls without rebuilding the tree, and the
    number column can be pinned.
-3. **Header and navigation.** Counts, copy path, next/prev, and the
-   empty/truncated states wired to the store.
-   A horizontal-scroll affordance belongs here too: the body scrolls, but
-   nothing on screen says so.
+3. **Header and navigation — landed except `n`/`p`.** The head states the
+   hunk count and `+a −d` from the kit's own `DiffDocument` (the cache the
+   body draws through, so the two cannot disagree) and copies the path. The
+   empty and truncated states are drawn. `n`/`p` is **decided out**: with the
+   `@@` rows removed (D7) there is no visible target, so a jump would move
+   the viewport to an unmarked line and read as a scroll that went wrong.
+   The horizontal-scroll affordance is the pinned bar (D14).
 4. **Split and the persisted toggle — landed.** Four steps, each independently
    testable:
    a. **Model.** `DiffMode { Unified, Split }` and `DiffOptions { mode }` in
@@ -242,8 +249,12 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
    a callback: the window selection's own projection walks every character of
    the run, which took ~800 ms per paint on a 900-line patch. The same drag
    now paints in ~10 ms in the debug probe.
-6. **Consumers.** Point the history detail and warp-agent's tile at the same
-   document and renderer; the tile keeps single numbers and no header.
+6. **Consumers — open.** The history detail already renders through
+   `render_diff_with_scroll` with the persisted mode and wrap. warp-agent's
+   tile still calls plain `render_diff` (unified, unwrapped, no scroll
+   handles), which is correct for a tile that keeps single numbers and no
+   header — so this phase is "point it at the same document", not "give it
+   the app's chrome". Not started.
 
 ## 5. Decisions
 
