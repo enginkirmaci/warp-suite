@@ -38,7 +38,71 @@ pub fn button(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let label: SharedString = label.into();
+    button_inner(
+        id,
+        label.into(),
+        kind,
+        accent,
+        text_size,
+        enabled,
+        None,
+        on_click,
+    )
+}
+
+/// A button that carries a leading glyph, for a verb that opens something
+/// elsewhere ("Open on GitHub", "Open run").
+///
+/// The glyph arrives already coloured: a primary inks its label with
+/// `on_accent`, a quiet button with `text_dim`, and this helper cannot know
+/// which without guessing. It sits in the same slot the menu rows use, so a
+/// card's actions line up with the menus beside them.
+pub struct ButtonIcon(pub AnyElement);
+
+/// [`button`] with a leading glyph in [`ButtonIcon`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the same seven the plain button takes, plus the glyph; grouping \
+              them into a struct would only move the positional list to the \
+              caller"
+)]
+pub fn button_with_icon(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: BtnKind,
+    accent: gpui::Rgba,
+    text_size: f32,
+    enabled: bool,
+    icon: ButtonIcon,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    button_inner(
+        id,
+        label.into(),
+        kind,
+        accent,
+        text_size,
+        enabled,
+        Some(icon),
+        on_click,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the public button's seven parameters plus the optional glyph; \
+              the two public wrappers above are the ergonomic surface"
+)]
+fn button_inner(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    kind: BtnKind,
+    accent: gpui::Rgba,
+    text_size: f32,
+    enabled: bool,
+    leading: Option<ButtonIcon>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let mut el = div()
         .id(id.into())
         .role(Role::Button)
@@ -48,6 +112,7 @@ pub fn button(
         .px_3()
         .flex()
         .items_center()
+        .gap_1p5()
         .rounded(px(6.))
         .text_size(px(text_size))
         .cursor_pointer();
@@ -76,6 +141,9 @@ pub fn button(
     })
     .when(!enabled, |d| d.opacity(0.5))
     .on_click(on_click)
+    .when_some(leading, |d, glyph| {
+        d.child(div().flex_shrink_0().child(glyph.0))
+    })
     .child(label)
     .into_any_element()
 }
