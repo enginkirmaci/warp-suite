@@ -73,14 +73,28 @@ DIFFERENT = {
 
 
 def svg_files() -> list[pathlib.Path]:
+    """Every icon an app ships, for the palette rule."""
     files: list[pathlib.Path] = []
     for directory in ICON_DIRS:
         files.extend(sorted(directory.glob("*.svg")))
-    for pattern in (PACKAGING_GLOB,):
-        for directory in sorted(ROOT.glob(pattern)):
-            files.extend(sorted(directory.glob("*.svg")))
+    for directory in sorted(ROOT.glob(PACKAGING_GLOB)):
+        files.extend(sorted(directory.glob("*.svg")))
     if MARKS_DIR.is_dir():
         files.extend(sorted(MARKS_DIR.glob("*.svg")))
+    return files
+
+
+def app_icons() -> list[pathlib.Path]:
+    """Only the app icon sets: one name is a namespace several apps fill.
+
+    Kept apart from `svg_files` because the suite checkout has no `apps/`
+    links — CI runs exactly that way — and the collision rule compares apps.
+    Run against the kit marks alone it would report every sanctioned
+    difference as stale, which is what happened the first time it ran in CI.
+    """
+    files: list[pathlib.Path] = []
+    for directory in ICON_DIRS:
+        files.extend(sorted(directory.glob("*.svg")))
     return files
 
 
@@ -128,6 +142,19 @@ def main() -> int:
         if "/packaging/" in path.as_posix() or is_brand_mark(path):
             continue
         by_name.setdefault(name, []).append((app_of(path), digest, path))
+
+    # The name rule compares apps, so it needs at least one app checkout. With
+    # none — a fresh clone, which is exactly what CI checks out — the palette
+    # rule above is all there is to check, and saying "0 names in more than one
+    # app" is true rather than a failure.
+    if not ICON_DIRS:
+        if problems:
+            for problem in problems:
+                print(f"icon drift: {problem}")
+            print(f"\nicons FAILED ({len(problems)} finding(s), {len(files)} files)")
+            return 1
+        print(f"icons ok ({len(files)} files, no app checkouts linked: names not checked)")
+        return 0
 
     collisions = 0
     for name, entries in sorted(by_name.items()):
