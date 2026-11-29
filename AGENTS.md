@@ -134,11 +134,14 @@ The icon names have the same kind of gate, for the same reason:
 python3 scripts/meta/check-icons.py
 ```
 
-Every app ships its own `assets/icons/`, so one file name is five apps'
-namespace and nothing fails when two of them draw the same name differently.
-The check requires identical bytes for a shared name, and the exceptions — ten
-names that two apps happen to want for different glyphs — are listed in the
-script with the reason. It also refuses a literal colour in a tinted glyph.
+The family's shared 24-grid glyphs live once, in
+`kits/warpui-kit-platform/assets/icons/`, and every app's `KitBackedAssets`
+resolves them from there — an app's own file still wins, so a glyph an app
+needs *differently* keeps shipping. 45 names and 135 copies were removed by
+that move. The check enforces three things: a shared name must carry identical
+bytes, nothing the family ships may be copied back into an app, and a tinted
+glyph may not carry a literal colour. The exceptions — ten names that two apps
+happen to want for different glyphs — are listed in the script with the reason.
 
 Each app's own `ci.yml` runs that app's fmt, clippy and tests. After a kit
 change, `cargo test -p <app>` builds that linked app against the kit, which is

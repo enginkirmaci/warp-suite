@@ -40,6 +40,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ICON_DIRS = sorted((ROOT / "apps").glob("*/assets/icons"))
+FAMILY_DIR = ROOT / "kits" / "warpui-kit-platform" / "assets" / "icons"
 MARKS_DIR = ROOT / "kits" / "warpui-kit-core" / "assets" / "marks"
 PACKAGING_GLOB = "*/packaging/*/icons"
 
@@ -171,6 +172,18 @@ def main() -> int:
             f"{name}: {apps} disagree on the same name and it is not in DIFFERENT — "
             "make the bytes match, or say why they differ"
         )
+
+    # The one home rule: a glyph the family ships must not be copied back into
+    # an app. The duplicate is how the set drifted apart in the first place, and
+    # now that `warpui-kit-platform` is the fallback it is also dead weight.
+    family = {path.name for path in FAMILY_DIR.glob("*.svg")} if FAMILY_DIR.is_dir() else set()
+    for name, entries in sorted(by_name.items()):
+        if name in family:
+            apps = ", ".join(sorted(app for app, _, _ in entries))
+            problems.append(
+                f"{name}: shipped by the family and copied into {apps} — "
+                "delete the app copy; the kit-backed source resolves it"
+            )
 
     stale = sorted(set(DIFFERENT) - {name for name, entries in by_name.items() if len({d for _, d, _ in entries}) > 1})
     for name in stale:
