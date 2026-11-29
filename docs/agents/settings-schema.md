@@ -78,7 +78,9 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   absent = off), `merge_max_kb` (2048; the largest side or result the merge
   editor opens as a text merge, clamped to at least 64), `collapsed_groups` (null),
   `enable_code_search` (null), `code_search_executable` (null),
-  `max_scan_depth` (3), `branch_name_prefix`, `issue_sort` (null),
+  `max_scan_depth` (3; levels below each scan root, clamped to 1-8, used by
+  both the list scan and the Add-Repositories dialog), `branch_name_prefix`,
+  `issue_sort` (null),
   `repo_tabs` (null), `list_width` (null), `show_archived` (null),
   `selected_repo` (null), `open_tab` (null), `tab_views` (null),
   `home_view` (null).

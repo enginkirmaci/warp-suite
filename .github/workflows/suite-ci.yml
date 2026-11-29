@@ -1,0 +1,86 @@
+name: suite-ci
+
+# The suite's own gate. The kits carry the design system and every app links
+# them, but only the app repositories had a workflow: a kit that stopped
+# formatting, a manifest that stopped checking, or a stale pin table went
+# unnoticed until an app's CI failed against it. This job runs the gates
+# AGENTS.md lists for the suite itself, and nothing that needs an app checkout:
+# with no `apps/*` links present the workspace is kit-only, which is exactly
+# what a fresh clone of this repository is.
+#
+# The linked builds stay where they are: each app repository's own ci.yml runs
+# its fmt, clippy and tests, and the release workflow assembles the pins. This
+# file only answers "is the suite itself sound?".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: The pin table names a published kit tag
+        # `suite.toml [kits].tag` is what the assembler stamps into a release,
+        # and an app can only build against a tag that exists. A tag that is
+        # missing here means the release would fail hours later, in the
+        # download step, so it is checked first.
+        run: |
+          tag=$(python3 scripts/meta/manifest.py pin kits tag)
+          echo "kits pin: $tag"
+          test -n "$tag" || { echo "::error::suite.toml [kits].tag is empty"; exit 1; }
+          git fetch --tags --force --quiet origin 2>/dev/null || true
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null || {
+            echo "::error::suite.toml pins kits tag $tag, which this repository does not have"
+            exit 1
+          }
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: Manifests
+        run: python3 scripts/meta/check-manifests.py
+
+      - name: Documentation pointers
+        run: python3 scripts/meta/check-docs.py
+
+      - name: cargo clippy
+        run: |
+          cargo clippy --all-targets \
+            -p warpui-kit-core -p warpui-kit-diff -p warpui-kit-markdown \
+            -p warpui-kit-picker -p warpui-kit-platform -p warpui-kit-worktree \
+            -p warpui-kit-build \
+            -- -D warnings
+
+      - name: cargo test
+        run: |
+          cargo test \
+            -p warpui-kit-core -p warpui-kit-diff -p warpui-kit-markdown \
+            -p warpui-kit-picker -p warpui-kit-platform -p warpui-kit-worktree \
+            -p warpui-kit-build

@@ -850,7 +850,7 @@ fn hero(member: &Member, on_link: LinkFn) -> Div {
         links = links.child(link_row(link, on_link.clone()));
     }
 
-    card().child(
+    shell::card().child(
         div()
             .flex()
             .flex_row()
@@ -888,7 +888,7 @@ fn hero(member: &Member, on_link: LinkFn) -> Div {
 }
 
 fn build_card(member: &Member) -> Div {
-    card()
+    shell::card()
         .child(card_head(
             "Build",
             Some(format!("{} channel", member.channel)),
@@ -909,7 +909,7 @@ fn build_card(member: &Member) -> Div {
 }
 
 fn legal_card(on_link: LinkFn) -> Div {
-    card().child(card_head("Legal", None)).child(
+    shell::card().child(card_head("Legal", None)).child(
         div()
             .px_4()
             .pt_2()
@@ -930,16 +930,6 @@ fn legal_card(on_link: LinkFn) -> Div {
                     .child(link_row(Link::License, on_link)),
             ),
     )
-}
-
-fn card() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(palette::hairline())
-        .bg(palette::surface())
 }
 
 fn card_head(title: &'static str, aside: Option<String>) -> Div {

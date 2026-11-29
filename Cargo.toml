@@ -36,7 +36,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.149"
+version = "0.2.150"
 edition = "2024"
 # Apps inherit GPL-3.0; every kit overrides this with "MIT" in its own
 # manifest. The publishable kits inherit the suite URL the same way.
@@ -60,7 +60,9 @@ warpui-kit-core = { path = "kits/warpui-kit-core" }
 warpui-kit-build = { path = "kits/warpui-kit-build" }
 warpui-kit-diff = { path = "kits/warpui-kit-diff" }
 warpui-kit-platform = { path = "kits/warpui-kit-platform" }
-warpui-kit-worktree = { path = "kits/warpui-kit-worktree" }
+# `warpui-kit-worktree` is deliberately absent here: no kit links it, only
+# warp-agent does, and an app pins the kits by git tag. The member and the
+# `[patch]` entry below still carry it, so a linked build resolves it locally.
 
 # third-party crates shared by two or more members
 anyhow = "1"

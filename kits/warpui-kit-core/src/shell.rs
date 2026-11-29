@@ -438,6 +438,339 @@ pub fn control_height() -> gpui::Pixels {
     px(scaled(CONTROL_HEIGHT))
 }
 
+/// The titlebar's constant width a window button occupies. The height is the
+/// bar's own, so a button's hover block reaches the bar's edges.
+const WINDOW_BUTTON_WIDTH: f32 = 36.;
+
+/// One window control in the title bar: close, minimize, zoom, a list toggle.
+///
+/// Every app had grown its own copy of this shape, and they had drifted: the
+/// height did not follow the text size in one app, the hover wash differed,
+/// and the accessible name was sometimes a different word from the tooltip —
+/// a live window read "Restore" while it was not maximized. One helper makes
+/// all five windows draw the same control, at the same size, named once.
+///
+/// The bar underneath is a drag region. A control both occludes it from the
+/// Windows hit test and stops the press from reaching the drag handler, so a
+/// click stays a click.
+pub fn window_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    show_tooltip: bool,
+    glyph: AnyElement,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    window_control(
+        id,
+        label,
+        palette::raised().into(),
+        show_tooltip,
+        glyph,
+        on_click,
+    )
+}
+
+/// [`window_button`] for the close control: the same shape on the danger wash.
+pub fn window_close_button(
+    id: impl Into<ElementId>,
+    show_tooltip: bool,
+    glyph: AnyElement,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    window_control(
+        id,
+        "Close",
+        palette::tint(palette::DANGER),
+        show_tooltip,
+        glyph,
+        on_click,
+    )
+}
+
+/// The shape both public helpers share. `hover_bg` is the wash under the
+/// pointer: the raised step normally, the danger tint for close.
+pub fn window_control(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    hover_bg: gpui::Hsla,
+    show_tooltip: bool,
+    glyph: AnyElement,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let id = id.into();
+    let selector = selector_for(&id);
+    let tip = label.clone();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .a11y_button(label)
+        .cursor_pointer()
+        .occlude()
+        .flex_shrink_0()
+        .w(px(scaled(WINDOW_BUTTON_WIDTH)))
+        .h(px(scaled(TITLE_BAR_HEIGHT)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |d| d.bg(hover_bg))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .when(show_tooltip, |d| {
+            d.tooltip(crate::tooltip::tooltip_text(tip))
+        })
+        .child(glyph)
+}
+
+/// The zoom/restore control's word in one place: a window that is maximized
+/// offers "Restore". The accessible name, the tooltip and the glyph all read
+/// this, so they cannot disagree — a live window was caught naming a
+/// non-maximized window's zoom button "Restore".
+pub fn zoom_label(maximized: bool) -> &'static str {
+    if maximized { "Restore" } else { "Maximize" }
+}
+
+/// Whether the window is **actually** maximized, for the zoom control's word
+/// and glyph.
+///
+/// `Window::is_maximized` is the platform's answer, and on X11 and Windows it
+/// is the right one. On Wayland it is not: a compositor may report the
+/// maximized state for a window it has tiled or floated, and Hyprland does
+/// exactly that for a floating 760×720 surface, so the zoom control called
+/// itself "Restore" on a window that stayed 760×720 (reproduced on the live
+/// desktop in two apps). The state flag alone therefore cannot be the answer.
+///
+/// A window that is maximized fills a display's work area, so this takes the
+/// flag **and** the geometry: the window must cover nearly all of some
+/// display's visible bounds. Coverage is compared by area, so a compositor
+/// that leaves a gap for a bar or a dock still reads as maximized, and a
+/// floating card never does whatever the flag says.
+pub fn is_window_maximized(window: &gpui::Window, cx: &gpui::App) -> bool {
+    if !window.is_maximized() {
+        return false;
+    }
+    // The platform says maximized; check the pixels agree before trusting it.
+    let bounds = window.bounds();
+    cx.displays().iter().any(|display| {
+        let visible = display.visible_bounds();
+        let overlap_w = (bounds.origin.x + bounds.size.width)
+            .min(visible.origin.x + visible.size.width)
+            - bounds.origin.x.max(visible.origin.x);
+        let overlap_h = (bounds.origin.y + bounds.size.height)
+            .min(visible.origin.y + visible.size.height)
+            - bounds.origin.y.max(visible.origin.y);
+        if overlap_w <= gpui::px(0.) || overlap_h <= gpui::px(0.) {
+            return false;
+        }
+        let covered = f32::from(overlap_w) * f32::from(overlap_h);
+        let available = f32::from(visible.size.width) * f32::from(visible.size.height);
+        covered >= available * MAXIMIZED_COVERAGE
+    })
+}
+
+/// How much of a display's work area a maximized window must cover. A
+/// maximized window covers all of it (minus the compositor's own insets);
+/// four fifths leaves room for a resized-by-the-user window that a compositor
+/// still calls maximized, without accepting a card.
+const MAXIMIZED_COVERAGE: f32 = 0.8;
+
+/// Whether the zoom control should be drawn at all.
+///
+/// On Wayland a **floating** surface has no maximize state. Hyprland exposes
+/// no `maximize` dispatcher (only `fullscreen`, which is a different state: it
+/// covers the bar and reports `fullscreen`, not `maximized`), and
+/// `xdg_toplevel.set_maximized` on a floating surface is accepted and then
+/// ignored — measured on the live desktop: a floating 1500×960 window stayed
+/// exactly there through the press. A control that cannot act must not sit
+/// there pretending it can, so it is not drawn there.
+///
+/// The owner's call (2026-11-29) was to hide it rather than repurpose it as a
+/// fullscreen toggle, because a floating card has no chrome to maximize into
+/// and the visual change would be a different window, not a bigger one.
+///
+/// Everything else keeps its control: a tiled window (a compositor that
+/// manages the layout), X11, and Windows all honour the request.
+pub fn zoom_control_available(window: &gpui::Window) -> bool {
+    if let Some(answer) = cached_floater() {
+        return !answer;
+    }
+    #[cfg(target_os = "linux")]
+    let floating = wayland_floating(window);
+    #[cfg(not(target_os = "linux"))]
+    let floating = {
+        let _ = window;
+        false
+    };
+    store_floater(floating);
+    !floating
+}
+
+/// The memoised floater answer while it is fresh.
+///
+/// A window is drawn on demand, so the memo cannot be "until invalidated":
+/// nothing here is told when the user floats or tiles the window, and the
+/// compositor pushes no such event. A short window bounds the child spawn to a
+/// few a second in a repaint burst while still picking a float change up on
+/// the next draw; the app additionally invalidates on its own mode switches.
+fn cached_floater() -> Option<bool> {
+    /// Short: the title bar repaints in bursts, and one child per burst is
+    /// cheap, while a float change must show up on the next draw. Nothing
+    /// notifies this module when the user floats or tiles the window.
+    const TTL: std::time::Duration = std::time::Duration::from_millis(250);
+
+    let cache = FLOATER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let slot = cache.lock().ok()?;
+    let (at, floating) = (*slot)?;
+    (at.elapsed() < TTL).then_some(floating)
+}
+
+fn store_floater(floating: bool) {
+    let cache = FLOATER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut slot) = cache.lock() {
+        *slot = Some((std::time::Instant::now(), floating));
+    }
+}
+
+/// Forgets the memoised answer so the next [`zoom_control_available`] asks the
+/// compositor again.
+///
+/// A window is drawn once before the compositor has listed it, and that
+/// frame's answer ("not floating") is wrong — and would otherwise stand for
+/// the memo's whole interval. The one frame after the surface is mapped calls
+/// this first, so the control's visibility comes from a real answer.
+pub fn forget_floater_cache() {
+    let cache = FLOATER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut slot) = cache.lock() {
+        *slot = None;
+    }
+}
+
+/// What the compositor last said about this process's window, and when.
+///
+/// One cache for the process: every app renders one window, and a compositor
+/// that floats one surface floats the other the same way.
+static FLOATER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> =
+    std::sync::OnceLock::new();
+
+/// Whether a compositor client class is this process's own window.
+///
+/// Every suite app sets `app_id` to its binary stem (`warp-pomodoro`,
+/// `warp-notes`, …), which the compositor reports as the client class. A
+/// secondary marker lets an app whose class differs still match: the process
+/// name, when it is the same stem.
+#[cfg(target_os = "linux")]
+fn class_matches_own_binary(class: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(stem) = exe.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    class == stem
+}
+
+/// Whether this window is a floating Wayland surface, asked of the compositor.
+///
+/// There is no portable query for it: GPUI exposes the maximized flag and the
+/// bounds, not the floating state. Hyprland's own IPC is the family's existing
+/// route for that (warp-pomodoro already talks to it for the mini card), and a
+/// session without it — a stock Wayland compositor, X11 — simply answers
+/// "not floating" and keeps the control.
+#[cfg(target_os = "linux")]
+fn wayland_floating(window: &gpui::Window) -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
+    let _ = window;
+    use std::process::Command;
+
+    let output = match Command::new("hyprctl").args(["-j", "clients"]).output() {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(json) = String::from_utf8(output.stdout) else {
+        return false;
+    };
+    let Ok(clients) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return false;
+    };
+    let pid = i64::from(std::process::id());
+    // Match on the pid **or** the app id. The pid alone is not reliable: a
+    // sandboxed launch reports a pid the compositor does not use, and the very
+    // first frame runs before the surface is listed at all. The class is this
+    // process's own (the apps set `app_id` from their binary name), and a
+    // suite app runs one window, so a class match identifies this surface.
+    let own_class = clients
+        .as_array()
+        .and_then(|list| {
+            // the class is `<binary stem>` in every suite app; the pid match,
+            // when it lands, is exact and wins
+            list.iter()
+                .find(|client| client.get("pid").and_then(serde_json::Value::as_i64) == Some(pid))
+                .or_else(|| {
+                    list.iter().find(|client| {
+                        client
+                            .get("class")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(class_matches_own_binary)
+                    })
+                })
+        })
+        .cloned();
+    let found = own_class.as_ref();
+    let Some(client) = found else {
+        return false;
+    };
+    client
+        .get("floating")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The card a pane repeats: the design's `panel()` surface behind a hairline
+/// edge and an 8 px radius.
+///
+/// The apps had grown four private copies of this, with two different fills
+/// (`.bg(surface())` in three, the same shape on `card()` in a fourth) and two
+/// different head heights (40 and 44). One helper, one fill, so a Station pull
+/// request card and a Flow run card read as the same object.
+pub fn card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette::hairline())
+        .bg(palette::panel())
+}
+
+/// [`card`]'s head: the section word at the `name` step behind a rule, at the
+/// design's 44 px. The caller adds its trailing controls as children.
+pub fn card_head(title: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .min_h(px(scaled(44.)))
+        .px(px(scaled(16.)))
+        .border_b_1()
+        .border_color(palette::border_light())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(fonts::font_name()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text())
+                .child(title.into()),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

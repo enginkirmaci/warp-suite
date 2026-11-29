@@ -93,15 +93,7 @@ pub fn menu_row(
     text_size: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    menu_row_inner(
-        id,
-        label,
-        None,
-        keys,
-        destructive,
-        text_size,
-        on_click,
-    )
+    menu_row_inner(id, label, None, keys, destructive, text_size, on_click)
 }
 
 /// [`menu_row`] with the design's 16 px leading icon slot, for a menu whose
@@ -161,9 +153,7 @@ fn menu_row_inner(
         .when(destructive, |d| d.text_color(palette::DANGER))
         .when(!destructive, |d| d.text_color(palette::text()))
         .hover(|s| s.bg(palette::HOVER))
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation()
-        })
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .children(leading.map(|(glyph, ink)| {
             div()
