@@ -249,12 +249,14 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
    a callback: the window selection's own projection walks every character of
    the run, which took ~800 ms per paint on a 900-line patch. The same drag
    now paints in ~10 ms in the debug probe.
-6. **Consumers — open.** The history detail already renders through
-   `render_diff_with_scroll` with the persisted mode and wrap. warp-agent's
-   tile still calls plain `render_diff` (unified, unwrapped, no scroll
-   handles), which is correct for a tile that keeps single numbers and no
-   header — so this phase is "point it at the same document", not "give it
-   the app's chrome". Not started.
+6. **Consumers — closed, and they always were.** The history detail renders
+   through `render_diff_with_scroll`, warp-agent's tile through plain
+   `render_diff`, and both are the kit's funnels: `render_diff_with` (and its
+   scroll twin) → `cached_document` → `render_document`. One document, one
+   renderer, different chrome — which is what the phase asked for. It read as
+   open because it listed the endpoints and not what they shared.
+   `tests/diff_consumers_probe.rs` now pins it: a consumer may call only its
+   named entry point, and the funnels must parse through the one cache.
 
 ## 5. Decisions
 
