@@ -6,10 +6,17 @@ gates are green — fmt, clippy `-D warnings` and its full test suite. The
 kits are green too, and the suite's own gates (fmt, manifests, docs, a
 published pin tag) run in `.github/workflows/suite-ci.yml`.
 
-**Every row in the tables below is now closed**, P3 polish included. What
+**Every row in the tables below is now closed**, P3 polish included, and two
+row-level facts changed after the first pass — X4/I5 (the icon sets) and X10
+(Station's icon prefix) each carry a correction under their own heading. What
 remains is release bookkeeping only: `suite.toml`'s app tags still name the
 last published app releases, and move when those releases are cut. This file
 can be deleted when the next suite release lands.
+
+Three gates the first pass did not have now run in `suite-ci.yml`: a published
+kit tag, the docs pointers, and the icon names (`scripts/meta/check-icons.py`).
+The first two were already in `AGENTS.md` and had no workflow; the third is new
+and exists because the icon audit found drift nothing could catch.
 
 Scope: warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro,
 warp-snapit. Android is excluded by request.
@@ -116,13 +123,13 @@ on the live desktop.
 | X1 | P2 | `window_button`/`window_button_glyph` exist four times (station, notes, pomodoro, flow) and differ (Station's height is unscaled; Flow's builder is a different shape); Agent has none and hand-rolls its controls. | `warp-station/src/ui/window.rs:1666`, `warp-notes/src/ui/mod.rs:17`, `warp-pomodoro/src/ui/mod.rs:22`, `warp-flow/src/ui/chrome.rs:301` | One `shell::window_button` + `window_button_glyph` in the kit; apps pass only id, glyph, tooltip, action. |
 | X2 | P2 | No kit card: head heights are 40 (Station PR/Azure cards) vs 44 (Flow), and Station uses both in one file. | `warp-station/src/ui/pull_request.rs:2950`, `ui/azure_pull.rs:982,1096` vs `:891,1346`; `warp-flow/src/ui/screens/diff.rs:2416` | D4. |
 | X3 | P2 | Warp Notes' OS title never states running work, so the motion contract's third level is missing in one app. | `warp-notes/src/ui/notes.rs:941`; `activity::activity_title` in the other four | D1. |
-| X4 | P2 | The same icon set is stored under two naming conventions: Agent bare, the other four `icon-` prefixed; the bytes are identical for every shared concept. | `warp-agent/assets/icons/*.svg` vs `warp-station/assets/icons/icon-*.svg` | D3. |
+| X4 | P2 | The same icon set is stored under two naming conventions: Agent bare, the other four `icon-` prefixed; the bytes are identical for every shared concept. | `warp-agent/assets/icons/*.svg` vs `warp-station/assets/icons/icon-*.svg` | **Closed**: Agent's 48 icons carry the family's `icon-` prefix. The durable half (one asset crate, one loader — see I5) is not started, deliberately: it moves five repositories' asset paths for bytes, not behaviour. |
 | X5 | P3 | Station's titlebar does not follow the text size (46 px at every setting) while `shell::title_bar()` scales; at Larger the family's bar is 57.5. | `warp-station/src/theme.rs:30`; `warp-station/src/ui/window.rs:1929` (and 5 offset sites) | D2. |
 | X6 | P3 | The About screen's SnapIt primary reads "Open controls" in Station and "Open Station" in the other four (visible on Windows only). | `warp-station/src/ui/window.rs:2407` vs `warp-agent/src/ui/about.rs:57` and siblings | Pass one label from a kit constant. |
 | X7 | P3 | Station labels its sibling links with binary names — "Open warp-notes", "Open warp-agent" — while every other app says "Open Warp Station". | `warp-station/src/ui/window.rs:2016,2031` | Product names. |
 | X8 | P3 | The show/hide-list control has four names: "Hide sidebar" (Agent), "Hide the list (Ctrl+\\)" (Flow), "Hide list" (Notes), "Show or hide the repository list" (Station sheet). | `warp-agent/src/ui/window.rs:1425`; `warp-flow/src/ui/chrome.rs:177`; `warp-notes` tree label; `warp-station/src/shortcuts.rs:55` | One label + key hint, in the kit. |
 | X9 | P3 | Empty-state copy mixes sentence and fragment punctuation, including inside one app ("No task selected" and "No task selected." in Flow; Station 17 with a period vs 55 without). | counts over `src/**/*.rs` | One rule (quiet sentences take no period; full sentences do) and a pass over the strings. |
-| X10 | P3 | Linux icon basenames differ: `warp-station-16.png` vs `warpagent-16.png` (Station is the only hyphenated prefix). | `packaging/linux/icons/`; `app.toml` `icon_prefix` | Rename Station's set or document both. |
+| X10 | P3 | Linux icon basenames differ: `warp-station-16.png` vs `warpagent-16.png` (Station is the only hyphenated prefix). | `packaging/linux/icons/`; `app.toml` `icon_prefix` | **Documented, not renamed**: `icon_prefix` must equal `app_id`, which must equal the desktop entry's `Icon=` and `StartupWMClass`. Matching the ID beats matching the neighbours' spelling; the reason is in `warp-station/app.toml`. |
 | X11 | P3 | `--version` prints "warp-snapit 0.1.12 …" where the family prints "Warp Station 0.1.102 …". The About list parses either, but the copied support line differs in shape. | built binaries | Print the product name. |
 | X12 | P2 | Window controls are inconsistently accessible: on a live, non-maximized Pomodoro window (760×720) the zoom control was named **"Restore"**, and Notes' zoom/close did not appear in its AT-SPI tree at all. | live AT-SPI; `warp-pomodoro/src/ui/window.rs:895-910`; `warp-notes/src/ui/notes.rs:5823-5845` | Fix as part of X1: one helper, one label source, one a11y role, plus a probe. |
 

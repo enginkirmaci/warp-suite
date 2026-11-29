@@ -184,6 +184,27 @@ selected repository the list no longer showed. `ensure_row_selected` now checks
 the projection, the four filter setters reconcile the selection, and an empty
 projection shows the detail's empty state.
 
-Still open: I1/I3/I5 (the icon families, their stray strokes and the three
-overlapping sets — in progress), S7 (the Agent's summary line reads `0 open`
-with an empty store rather than the designed three-part shape).
+S7 is closed: the Agent's summary is a pure `summary_words`, it says "No
+chats yet" on an empty store, drops a zero part anywhere else, and separates
+with a dot only where a part follows (`ui/window.rs`, three unit tests).
+
+I1/I3/I5 were re-checked against the tree rather than trusted, and two of the
+three findings do not survive it:
+
+- **I3 (stray stroke weights) is not a finding.** Every 1.8 / 2.2 / 8 / 14 / 20
+  outlier is a brand mark — `icon-logo-mark` and the six `packaging`/`marks`
+  logos. A logo is drawn once at its own weight; the 24-grid rule beside text
+  does not apply to it. Normalising them would be changing art to satisfy a
+  rule that was never about it.
+- **I1 (three icon languages) is half true.** The ten "MDI solid" suspects are
+  now all stroke 1.9 — the filled set that remains is four glyphs whose meaning
+  *is* solid (`icon-star-filled`, the panel toggles, pomodoro's media buttons),
+  which is a vocabulary, not drift.
+- **I5 (three overlapping sets) is real and is now enforced.** 249 files for 128
+  glyphs, 114 of them copies, and 10 names that two apps draw differently.
+  `scripts/meta/check-icons.py` runs in `suite-ci.yml`: a shared name must carry
+  identical bytes, the ten sanctioned differences are listed with the reason,
+  and an entry that stops being true fails the check. The remaining work is the
+  durable fix — moving the shared glyphs into one asset crate with one loader —
+  and it is deliberately not started: it touches five repositories' asset paths
+  for a saving of bytes, not behaviour.
