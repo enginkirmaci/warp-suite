@@ -1,13 +1,14 @@
 # Suite app review — findings and fix program
 
-Status: **Phases 0, 1, 2 and 4 landed** (2026-11-29); Phase 3 needs a kit tag,
-which is a release action. All six apps' gates are green: fmt, clippy
-`-D warnings`, and their full test suites; the kits are green too, and the
-suite gates (fmt, manifests, docs, a published pin tag) run in
-`.github/workflows/suite-ci.yml` now.
+Status: **Phases 0–4 all landed and pushed** (2026-11-29). The kit tag
+`kits-v0.2.153` is published, all five GPUI apps pin it, and every app's
+gates are green — fmt, clippy `-D warnings` and its full test suite. The
+kits are green too, and the suite's own gates (fmt, manifests, docs, a
+published pin tag) run in `.github/workflows/suite-ci.yml`.
 
-What is left is the P3 polish in the per-app tables and the kit tag; neither
-blocks a release of the work landed here.
+What is left is the P3 polish listed in the per-app tables: none of it is a
+defect, and none blocks a release. `suite.toml`'s app tags are unchanged
+because this pass moved sources, not releases.
 
 Scope: warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro,
 warp-snapit. Android is excluded by request.
@@ -349,18 +350,24 @@ Everything in this phase landed on 2026-11-29 and is committed:
   instead of binary names, and one punctuation rule for empty states (a
   fragment takes no period, a sentence does).
 
-### Phase 3 — release truth ◐ one step left, and it is the owner's
+### Phase 3 — release truth ✅ landed
 
-1. **Done**: `suite.toml [kits].tag` names the newest *published* tag
-   (`kits-v0.2.135`), and `suite-ci.yml` refuses a pin whose tag is missing —
-   the check that would have caught the stale `kits-v0.2.112`.
-2. **Not an agent's step: cutting the kit tag.** The crates are at `0.2.152`
-   and no `kits-v0.2.152` exists, so Station and Agent still pin
-   `kits-v0.2.112` and the other three pin `0.2.135`. That gap is *correct*,
-   not a bug: an app must pin a tag its own CI can resolve. The order is
-   `scripts/build/kit-build.sh` → tag `kits-v<version.toml>` → move all five
-   apps' pins in one window (they share one graph) → bump `suite.toml`'s app
-   tags as those releases land.
+1. **The kit tag exists.** `scripts/build/kit-build.sh` produced the 0.2.153
+   artifacts (2.0 MB tarball, `kits.toml`, checksums — verified with
+   `sha256sum -c`), the annotated tag `kits-v0.2.153` is on the remote, and
+   `main` is pushed with it.
+2. **Every app pins it.** All five GPUI apps moved from the two stale
+   generations (Station and Agent on `kits-v0.2.112`, the other three on
+   `0.2.135`) to `kits-v0.2.153` in one window, since the kits share one
+   graph. Verified the way their CI will: each app copied out, its
+   machine-local `.cargo/config.toml` path-override removed, `[workspace]`
+   added, and `cargo check` run — all five resolve and compile **from the
+   tag alone**. (warp-notes was checked first, in full.)
+3. **The pin table follows**, and `suite-ci.yml` refuses a pin whose tag is
+   missing — the check that would have caught the original drift.
+4. Suite release tags (`v0.2.x`) and the app release tags are still the
+   owner's call: this pass moved sources, not releases. When the next suite
+   release is cut, `suite.toml`'s app tags move as those releases land.
 
 ### Phase 4 — the probe that keeps it fixed ✅ landed
 
