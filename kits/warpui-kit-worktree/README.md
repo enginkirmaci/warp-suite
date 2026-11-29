@@ -12,6 +12,14 @@ moving the checkout its owner is looking at.
 - The branch is the caller's choice; a chat derives it from its first prompt
   with `branch_name` at send time. A name that is taken gets `-2`, `-3`, …
   instead of attaching an existing branch.
+- A name that is free when it is picked but taken by the time `git worktree
+  add` claims it is re-picked and retried, so two chats starting in the same
+  repository at the same moment both get a worktree instead of one erroring.
+  Only a taken name retries: any other git failure is reported as it comes.
+- The suffixes stop at `-99`: past that `create` reports that it found no free
+  name rather than inventing a hash suffix. A readable name is worth more than
+  an unbounded one for a state nobody reaches — one repository, one slug, 99
+  simultaneous chats.
 - `worktrees/` goes into the repository's local `.git/info/exclude` once, so the
   parent's own changes stay clean without touching a tracked file.
 - Creation starts at the current HEAD. A repository with no commit yet is
