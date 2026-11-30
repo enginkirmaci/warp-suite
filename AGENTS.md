@@ -136,8 +136,9 @@ install time.
 ## Docs map
 
 Read the entry your change lands in; plans go to `plans/<topic>.md` in the
-repository the work belongs to (`plans/` here is suite-level). A new app starts
-at [`local-setup.md#adding-an-app`](docs/agents/local-setup.md#adding-an-app).
+repository the work belongs to (`plans/` here is suite-level) and are deleted
+when the work lands. A new app starts at
+[`local-setup.md#adding-an-app`](docs/agents/local-setup.md#adding-an-app).
 
 | Change | Guide |
 |---|---|
@@ -153,3 +154,4 @@ at [`local-setup.md#adding-an-app`](docs/agents/local-setup.md#adding-an-app).
 | Build, deploy, contracts | [`README.md`](README.md) |
 | Issues, triage, domain | [`issue-tracker.md`](docs/agents/issue-tracker.md), [`triage-labels.md`](docs/agents/triage-labels.md), [`domain.md`](docs/agents/domain.md), `GLOSSARY.md` |
 | The Android IME and bridge | [warp-android-scribe](https://github.com/enginkirmaci/warp-android-scribe) |
+
