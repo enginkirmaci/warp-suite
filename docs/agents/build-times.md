@@ -6,7 +6,7 @@ Measured 2026-11 on the owner's machine (20 cores, 62 GB RAM, zram swap).
 ## The shape of the cost
 
 - `cargo test -p <app>` builds **one binary per test target**. Warp Station has
-  23 probes plus the lib/unit tests, `warp-station-core` has 3: about 26 links
+  28 probes plus the lib/unit tests, `warp-station-core` has 3: about 31 links
   per run. Every probe statically links the app and its whole gpui graph, so
   each one is ~300 MB with `debug = "line-tables-only"` (release is ~40 MB).
 - Any change to an app's `src/` (or to a crate it links) recompiles that crate
@@ -48,13 +48,13 @@ Measured on the NVMe after the move:
 |---|---|
 | no-op `cargo test -p warp-station --no-run` | 0.2 s |
 | no-op `cargo build -p warp-station` | 0.2 s |
-| one `[workspace.package]` version bump, then the same command | 26 s (8 crates + 26 links) |
+| one `[workspace.package]` version bump, then the same command | 26 s (8 crates + 31 links) |
 | the full `cargo test -p warp-station -p warp-station-core`, warm | 17 s, ~600 tests |
 
 ## The rules
 
 - Build only what you are iterating on: `cargo test -p warp-station --test
-  changes_probe`. The package selector alone links all 23.
+  changes_probe`. The package selector alone links all 28.
 - The headless crate is cheap and display-free: `cargo test -p
   warp-station-core` (3 probes, no gpui).
 - `--no-run` separates compile+link from execution, and prints each built
