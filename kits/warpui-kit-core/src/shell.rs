@@ -61,6 +61,15 @@ pub fn clamp_list_width(width: f32) -> f32 {
 }
 
 /// The bar over everything: the app name, search and window controls.
+///
+/// The bar is inset **symmetrically**. That is what keeps a centred search
+/// field centred: the two flexible columns either side of it split the free
+/// space evenly, and equal padding is the only arrangement where that also
+/// puts the field on the window's centre line.
+///
+/// The right edge still reads flush because [`window_cluster`] pulls itself
+/// back out by the same inset. So the caption buttons meet the window edge
+/// while the field, the brand and every other child stay on the bar's grid.
 pub fn title_bar() -> Div {
     div()
         .flex()
@@ -69,9 +78,74 @@ pub fn title_bar() -> Div {
         .items_center()
         .gap_2()
         .h(px(scaled(TITLE_BAR_HEIGHT)))
+        .px(px(scaled(TITLE_BAR_INSET)))
         .bg(palette::window_chrome())
         .border_b_1()
         .border_color(palette::hairline())
+}
+
+/// The bar's left column: the app's mark and name, then the family row.
+///
+/// Flexible, with no inset of its own — the bar carries that. Two `flex_1`
+/// columns split the free space evenly, so a field between them lands on the
+/// window's centre line; padding on one column alone would widen it past its
+/// sibling and push the field half the difference off centre.
+pub fn title_bar_left() -> Div {
+    div().flex_1().min_w_0().flex().items_center().gap_2()
+}
+
+/// The bar's horizontal inset, applied on both sides by [`title_bar`] and
+/// cancelled on the right by [`window_cluster`].
+const TITLE_BAR_INSET: f32 = 14.;
+
+/// The app's name in the family's two voices: `warp` in the text ink, then the
+/// app's own word in the accent, as one lowercase token.
+///
+/// The word comes from [`AppId::key`] rather than a literal, so a title bar
+/// cannot drift from the app id, the binary stem or the compositor class. The
+/// gap is what keeps the two voices legible as two; it is the same 2px the
+/// family's own lockup has always carried.
+pub fn wordmark(id: crate::about::AppId) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .text_size(px(fonts::font_brand()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(div().text_color(palette::text()).child("warp"))
+        .child(div().text_color(palette::accent_ink()).child(id.key()))
+}
+
+/// One window button group: minimize, zoom and close, box to box.
+///
+/// There is deliberately no gap: each control is the same fixed width, so
+/// abutting them makes the group read as one caption strip.
+///
+/// The cluster also cancels the bar's right inset with a negative margin, so
+/// the close control's hover block reaches the window edge while the bar keeps
+/// the symmetric padding a centred field needs. Without the cancel, "close is
+/// flush right" and "the field is dead centre" cannot both hold — they differ
+/// by exactly one inset.
+pub fn window_cluster() -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .mr(px(-scaled(TITLE_BAR_INSET)))
+}
+
+/// A rule between the bar's groups: 1px wide, the bar's own short height.
+///
+/// Spacing comes from the bar's `gap_2`, so a caller does not add margins and
+/// the three rules keep one rhythm.
+pub fn bar_separator() -> Div {
+    div()
+        .flex_shrink_0()
+        .w(px(1.))
+        .h(px(scaled(20.)))
+        .bg(palette::hairline())
 }
 
 /// The titlebar's linked apps: the sibling windows this app can open, right
@@ -79,19 +153,15 @@ pub fn title_bar() -> Div {
 /// a 28px tile carrying the other app's own mark; the caller adds the ids,
 /// listeners and tooltips.
 ///
+/// The group carries no margin or edge of its own: the bar's rule before it is
+/// [`bar_separator`], so every rule in the bar is one shape drawn by one
+/// helper instead of a border plus a rule that drifted apart.
+///
 /// ```text
 /// [mark] [name] │ [notes] [agent]        … search, activity, window controls
 /// ```
 pub fn app_links() -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap_0p5()
-        .ml_1()
-        .pl_2()
-        .border_l_1()
-        .border_color(palette::hairline())
+    div().flex_shrink_0().flex().items_center().gap_0p5()
 }
 
 /// The debug selector a caller's element id stands for.
@@ -626,6 +696,76 @@ pub fn zoom_control(floating: Option<bool>) -> ZoomControl {
     }
 }
 
+/// Whether this process is running under the Hyprland compositor.
+///
+/// This is the **session** question, not a per-window one, so it is resolved
+/// once per process and never asks the compositor: `hyprctl` costs a child
+/// process and the answer cannot change while the app runs. It is
+/// deliberately not the [`probe_window_floating`] road — that one answers a
+/// question that differs per surface and needs the `Unknown`/retry dance;
+/// this one has no third answer.
+///
+/// Three sources, in order:
+///
+/// 1. `WARP_HYPRLAND`, the **test seam**. `1` and `0` state the answer
+///    outright. Without it a probe's expectations would change with the
+///    machine it runs on: a Station probe asserting the minimize control
+///    would pass an agent's shell and fail the owner's terminal, for a reason
+///    that has nothing to do with the code under test.
+/// 2. `HYPRLAND_INSTANCE_SIGNATURE`, which a process started from the desktop
+///    session inherits.
+/// 3. A signature directory under `XDG_RUNTIME_DIR` (or `/run/user/<uid>`),
+///    named `hypr/`. Measured on the owner's machine: the variable is **unset**
+///    in an agent shell while Hyprland runs, so the variable alone would call a
+///    live Hyprland session "not Hyprland" for anything started outside a
+///    login shell — a service, a probe, an agent.
+pub fn is_hyprland() -> bool {
+    use std::sync::OnceLock;
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        is_hyprland_with(
+            |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()),
+            |path| path.is_dir(),
+        )
+    })
+}
+
+/// [`is_hyprland`] with its environment and filesystem reachable, so a test
+/// states both answers without touching the real session.
+fn is_hyprland_with(
+    var: impl Fn(&str) -> Option<String>,
+    is_dir: impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    match var("WARP_HYPRLAND").as_deref() {
+        Some("1") => return true,
+        Some("0") => return false,
+        _ => {}
+    }
+    if var("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    // The variable is missing outside a login shell; the runtime directory the
+    // compositor creates is not. `XDG_RUNTIME_DIR` is how a Wayland session is
+    // meant to name it, and `/run/user/<uid>` is where most sessions put it.
+    let runtime = var("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let uid = var("UID")?;
+            Some(format!("/run/user/{uid}"))
+        });
+    runtime.is_some_and(|dir| is_dir(&std::path::Path::new(&dir).join("hypr")))
+}
+
+/// Whether the title bar should draw a minimize control.
+///
+/// It is not drawn on Hyprland, where the compositor owns window state and a
+/// minimize press has nothing to do: Hyprland has no minimize, so a button
+/// that cannot act is not drawn — the same rule [`zoom_control`] follows for a
+/// floating surface. Everywhere else the control stays.
+pub fn minimize_control_visible() -> bool {
+    !is_hyprland()
+}
+
 /// Resolves [`ZoomControl`] for a render path, scheduling one retry while the
 /// answer is still unknown.
 ///
@@ -833,5 +973,113 @@ mod tests {
         assert_eq!(clamp_list_width(10.), at(LIST_MIN_WIDTH));
         assert_eq!(clamp_list_width(5000.), at(LIST_MAX_WIDTH));
         assert_eq!(clamp_list_width(LIST_WIDTH), at(LIST_WIDTH));
+    }
+
+    /// The seam answers in both directions, whatever the machine is doing.
+    ///
+    /// This is the assertion `06`'s probes depend on: without it, a probe
+    /// asserting "the minimize control is drawn" would pass on a developer's
+    /// X11 box and fail in the owner's Hyprland session for a reason that has
+    /// nothing to do with the code under test.
+    #[test]
+    fn the_test_seam_states_the_answer_it_is_given() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let nothing = |_p: &std::path::Path| false;
+
+        assert!(
+            is_hyprland_with(vars(&[("WARP_HYPRLAND", "1")]), nothing),
+            "the seam turns Hyprland on"
+        );
+        assert!(
+            !is_hyprland_with(vars(&[("WARP_HYPRLAND", "0")]), nothing),
+            "the seam turns Hyprland off"
+        );
+        // the seam outranks the real session's variables
+        assert!(
+            !is_hyprland_with(
+                vars(&[
+                    ("WARP_HYPRLAND", "0"),
+                    ("HYPRLAND_INSTANCE_SIGNATURE", "abc_123_456"),
+                ]),
+                |_| true,
+            ),
+            "an explicit off is not overridden by the session"
+        );
+    }
+
+    /// The session variable is enough on its own, and an empty one is not a
+    /// signature: an exported-but-blank variable must not claim Hyprland.
+    #[test]
+    fn the_signature_variable_proves_hyprland() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert!(is_hyprland_with(
+            vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "abc_1796045678_579030353")]),
+            |_| false,
+        ));
+        assert!(
+            !is_hyprland_with(vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "")]), |_| false),
+            "an empty signature is no signature"
+        );
+    }
+
+    /// The runtime-directory fallback: this is the one that runs in an agent
+    /// shell, where the variable is measurably absent while Hyprland is live.
+    #[test]
+    fn the_runtime_directory_answers_when_the_variable_does_not() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let hypr = |p: &std::path::Path| p == std::path::Path::new("/run/user/1000/hypr");
+        assert!(
+            is_hyprland_with(vars(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), hypr),
+            "a runtime directory with a hypr/ is a Hyprland session"
+        );
+        assert!(
+            !is_hyprland_with(vars(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), |_| false),
+            "a runtime directory without one is not"
+        );
+        // and it still defers to an explicit off
+        assert!(!is_hyprland_with(
+            vars(&[
+                ("WARP_HYPRLAND", "0"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ]),
+            hypr,
+        ));
+    }
+
+    /// The minimize control is exactly the inverse, so the two cannot drift.
+    #[test]
+    fn minimize_follows_the_session() {
+        assert_eq!(minimize_control_visible(), !is_hyprland());
+    }
+
+    /// Resolving twice is stable: the answer is cached for the process, and a
+    /// bar redraws far more often than a session changes.
+    #[test]
+    fn the_session_answer_is_stable_across_calls() {
+        let first = is_hyprland();
+        for _ in 0..8 {
+            assert_eq!(is_hyprland(), first);
+        }
     }
 }

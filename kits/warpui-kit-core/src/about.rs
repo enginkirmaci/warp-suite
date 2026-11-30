@@ -404,6 +404,33 @@ pub fn brand_tile(id: AppId, box_size: f32, glyph: f32) -> Div {
         .child(mark(id, glyph))
 }
 
+/// The app's mark alone, tinted one colour: what a title bar draws.
+///
+/// This is [`mark`]'s two-tone drawing collapsed to a single voice — the
+/// leading shape at full strength and the second at 45%, both in `color` — so
+/// a title bar carries the same glyph the About screen does without the
+/// graphite [`brand_tile`] ground behind it. The About screen keeps its tiled
+/// mark; only the bar is bare.
+///
+/// The shape is the family's own, not a redrawing: each file in
+/// `assets/glyphs/` is that app's `marks/<id>.svg` plus its `-second.svg`
+/// merged, so a mark edited in one place is edited in both. `include_bytes`
+/// keeps the kit free of a runtime asset lookup.
+pub fn glyph(id: AppId, size: gpui::Pixels, color: impl Into<gpui::Hsla>) -> gpui::Svg {
+    crate::icon::icon_data(glyph_bytes(id), size, color)
+}
+
+fn glyph_bytes(id: AppId) -> &'static [u8] {
+    match id {
+        AppId::Station => include_bytes!("../assets/glyphs/station.svg"),
+        AppId::Agent => include_bytes!("../assets/glyphs/agent.svg"),
+        AppId::Notes => include_bytes!("../assets/glyphs/notes.svg"),
+        AppId::Flow => include_bytes!("../assets/glyphs/flow.svg"),
+        AppId::Snapit => include_bytes!("../assets/glyphs/snapit.svg"),
+        AppId::Pomodoro => include_bytes!("../assets/glyphs/pomodoro.svg"),
+    }
+}
+
 fn mark_bytes(id: AppId) -> &'static [u8] {
     match id {
         AppId::Station => include_bytes!("../assets/marks/station.svg"),
@@ -1073,6 +1100,68 @@ mod tests {
             version: version.into(),
             commit: commit.into(),
             channel: channel.into(),
+        }
+    }
+
+    /// Every app has a titlebar glyph, and none of them carries a literal
+    /// colour: `icon_data` paints a whole document in one tint, so a literal
+    /// `#rrggbb` inside the file would survive the tint and break it. The
+    /// icon audit checks the shipped files too; this asserts the same rule
+    /// where the bytes are chosen, so a new arm that points at the wrong file
+    /// fails here rather than in a script.
+    #[test]
+    fn every_app_mark_has_a_single_tint_glyph() {
+        for id in [
+            AppId::Station,
+            AppId::Agent,
+            AppId::Notes,
+            AppId::Flow,
+            AppId::Snapit,
+            AppId::Pomodoro,
+        ] {
+            let bytes = glyph_bytes(id);
+            assert!(!bytes.is_empty(), "{id:?} ships a glyph");
+            let text = std::str::from_utf8(bytes).expect("a glyph is utf-8");
+            assert!(text.contains("<svg"), "{id:?}'s glyph is an svg document");
+            assert!(
+                text.contains("currentColor"),
+                "{id:?}'s glyph is tinted by the caller"
+            );
+            assert!(
+                !text.contains('#'),
+                "{id:?}'s glyph carries no literal colour, or the tint breaks"
+            );
+        }
+    }
+
+    /// The glyph is the mark's own drawing, not a redrawing: a single-tint
+    /// file and the two-tone pair share their lead shapes' path data. Checked
+    /// by bytes because a shape that drifted by a control point is invisible
+    /// at 20px and permanent once five apps draw it.
+    #[test]
+    fn a_glyph_is_derived_from_the_apps_own_mark() {
+        for id in [
+            AppId::Station,
+            AppId::Agent,
+            AppId::Notes,
+            AppId::Flow,
+            AppId::Pomodoro,
+        ] {
+            let glyph = std::str::from_utf8(glyph_bytes(id)).expect("utf-8");
+            let lead = std::str::from_utf8(mark_bytes(id)).expect("utf-8");
+            // the lead mark's first path or rect is the glyph's own first shape
+            let shape_of = |svg: &str| {
+                let start = svg.find("<path").or_else(|| svg.find("<rect"))?;
+                let rest = &svg[start..];
+                // `d=` for a path, the x/y/width/height run for a rect
+                let end = rest.find("/>").or_else(|| rest.find('>'))?;
+                Some(rest[..end].to_owned())
+            };
+            assert_eq!(
+                shape_of(glyph),
+                shape_of(lead),
+                "{id:?}'s glyph leads with its mark's own first shape"
+            );
         }
     }
 

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- the bars: the whole mark, single tone -->
+  <g transform="translate(12 12) scale(0.1831) translate(-64 -64)" fill="currentColor">
+    <rect x="9.5" y="21" width="17" height="86" rx="6"/>
+    <rect x="43.5" y="21" width="25" height="86" rx="6"/>
+    <rect x="85.5" y="21" width="33" height="86" rx="6"/>
+  </g>
+</svg>

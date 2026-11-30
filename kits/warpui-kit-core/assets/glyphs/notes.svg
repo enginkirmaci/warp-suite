@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- the page -->
+  <g transform="translate(12 12) scale(0.1831) translate(-64 -64) translate(64 64) scale(1.8167) translate(-64 -64)" fill="currentColor">
+    <path d="M40 40a6 6 0 0 1 6-6h30l12 12v42a6 6 0 0 1-6 6H46a6 6 0 0 1-6-6Z"/>
+  </g>
+  <!-- the two rules, in the mark's second voice -->
+  <g opacity=".45" transform="translate(12 12) scale(0.1831) translate(-64 -64) translate(64 64) scale(1.8167) translate(-64 -64)" fill="currentColor">
+    <rect x="52.5" y="60" width="21" height="5" rx="2.5"/>
+    <rect x="52.5" y="71" width="13" height="5" rx="2.5"/>
+  </g>
+</svg>

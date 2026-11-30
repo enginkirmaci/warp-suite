@@ -438,6 +438,49 @@ mockup, and use the shared helper where one exists.
   working, and the trigger closes the menu by hitting the catcher instead of
   toggling it straight back open. Warp Station's pull-request head menus
   (`ui::pull_request::menu_layer`) are this one.
+- **Title bar:** one shape in all five windows, assembled from the kit's
+  shapes rather than by hand. `[glyph] [wordmark] │ [siblings] … [icons] │
+  [minimize] [zoom] [close]`, and the cluster ends at the window edge.
+  1. **Lockup.** `about::glyph(id, icon_large(), accent_ink())` — the app's
+     mark bare, with **no** `brand_ground()` tile — then
+     `shell::wordmark(id)`: `warp` in `text()` and the app's word in
+     `accent_ink()`, one lowercase token with no hyphen (`warpstation`,
+     `warpflow`, `warppomodoro`). The word comes from `AppId::key()`, never a
+     literal, so a bar cannot name an app it is not. The About screen keeps
+     its two-tone tiled marks; only the bar is bare.
+  2. **Family row.** `shell::app_links()` holding the siblings this window can
+     open, always in suite order (`station`, `agent`, `notes`, `flow`,
+     `pomodoro`), so the row reads the same everywhere. An app draws only what
+     it can actually launch — no window gains a link it cannot serve.
+  3. **Rules.** Three `shell::bar_separator()`s: after the wordmark, before the
+     right-hand icons, and between the icons and the window cluster.
+  4. **Flush cluster.** `shell::window_cluster()`, box to box with no gap, and
+     cancelling the bar's right inset so the close control's hover block
+     reaches the window edge. The bar keeps **symmetric** 14 padding: two
+     `flex_1` columns split the free space evenly, so a field between them lands
+     on the window's centre line, and equal padding is the only inset that
+     preserves that. An asymmetric inset leaves the field off centre by half the
+     difference, and padding on one column instead of the bar widens it past its
+     sibling — both measured, both fail `search_probe`'s 2px assertion. The
+     cluster's negative margin is what lets "close is flush right" and "the
+     field is dead centre" hold at once; they differ by exactly one inset.
+  5. **No shortcuts control.** The keyboard sheet opens on `?` and `Ctrl+/`;
+     the bar does not carry a button for it. The panel toggle stays.
+
+  Two facts that look like bugs and are not:
+
+  - **The OS title keeps Title Case.** The bar reads `warpstation` while the
+    taskbar and compositor title read `Warp Station` (`activity::activity_title`).
+    The wordmark is a lockup; the OS title is a sentence read in a window list.
+  - **A control that cannot act is not drawn.** `zoom` is absent on a floating
+    Wayland surface (a floating surface has no maximize state — see
+    `shell::zoom_control`), and `minimize` is absent on Hyprland, where the
+    compositor owns window state and the press has nothing to do
+    (`shell::minimize_control_visible`). Hyprland detection reads
+    `HYPRLAND_INSTANCE_SIGNATURE`, falls back to a `hypr/` signature directory
+    under the runtime dir — the variable is absent outside a login shell — and
+    honours a `WARP_HYPRLAND=1|0` seam so a probe states its session instead of
+    inheriting the machine's.
 - **Flow strip:** the branch's `Create PR → Merge → Pipeline → Result` path,
   as the detail pane's **first band, above the repo name**, so every tab reads
   the same branch state; it used to sit inside Changes, below the tabs and the
