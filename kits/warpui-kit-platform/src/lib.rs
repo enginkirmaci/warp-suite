@@ -11,6 +11,7 @@
 //! io/logging halves.
 
 pub mod config;
+pub mod desktop_notify;
 pub mod door;
 pub mod io;
 pub mod logging;

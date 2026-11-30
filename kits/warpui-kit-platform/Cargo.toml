@@ -27,6 +27,14 @@ tracing = { workspace = true, default-features = false, features = ["std"] }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# WinRT toasts on Windows (Action Center): the crate wraps
+# Windows.UI.Notifications and falls back to PowerShell's whitelisted
+# AppUserModelID, so a toast appears without a Start-menu registration.
+# Linux uses the `notify-send` spawner in `desktop_notify`, so the dependency
+# stays behind cfg(windows).
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7"
+
 [dev-dependencies]
 # the layout migrations are exercised against throwaway home directories
 tempfile = { workspace = true }
