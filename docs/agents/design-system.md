@@ -226,8 +226,15 @@ warp-agent's tool tiles. The rules:
   vertical viewport; the app does not wrap it in another scroller. Both the
   vertical frame and each horizontal viewport are axis-restricted, so a
   horizontal wheel step moves the code column under the pointer and never
-  the shared body. The plain `render_diff_with` stays in flow for an embedded
-  block (a history detail, an agent tile) and has no vertical viewport.
+  the shared body. Every surface that shows a patch to scroll uses it — the
+  Changes pane, the history detail, and warp-agent's tool and permission
+  folds. The plain `render_diff_with` stays in flow for a block that has no
+  viewport of its own, and is not a scrolling surface.
+- **A diff inside a transcript is bounded.** warp-agent's folds carry the
+  patch in the family's fold body (`max_h` 260) and give
+  `render_diff_with_scroll` the height it does not size for, with a pinned
+  horizontal bar under it. The transcript list is the outer scroller; a fold
+  is a nested one and consumes its own wheel step until it reaches an edge.
 - **Word wrap is a toggle.** On, each source row is an element: the code wraps
   inside its column, the number stays on the first visual line, and a split
   row takes the taller side's height so the next row starts together. Wrap
@@ -401,6 +408,16 @@ mockup, and use the shared helper where one exists.
   read-only menus, a host's own rows), where `gpui-component` only prints a
   key for action-bound items. warp-agent uses the helpers; Warp Station still
   draws its own menu chrome.
+- **A menu that can only say "no" is not a menu.** A picker whose list is
+  empty opens on an explanation of the empty state (a quiet title and a
+  `font_meta` line naming what would put something in it), not on its own
+  deselect row. The deselect row stays only while it has something to let go
+  of, so a list with content reads as before and an empty one never offers a
+  row that can do nothing. Warp Station's tag menu is the first user.
+- **A menu groups by what it ranks.** When a picker carries the design's modes
+  plus the app's own, the design's run comes first and the app's run follows a
+  `hairline()` rule inside the 4 padding. The separator is the whole mechanism:
+  no submenu, no second heading, no mode hidden.
 - **Dialog:** the scrim card every app draws for a blocking surface —
   `popup()`, `line_strong()` edge, 10px radius, one shadow. The header is 44
   high with the title at `font_brand` 15/600 and a quiet close; the footer

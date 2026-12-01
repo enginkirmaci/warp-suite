@@ -8,11 +8,35 @@ rows removed, the split view, states, full drag selection, the single-icon
 layout toggle, the persisted word-wrap toggle and per-column viewports.
 Phase 3's counts and copy landed 2026-11-30 (the head states "3 hunks",
 `+12 −3` and a Copy path button) and `n`/`p` was decided *out*, not deferred:
-with the `@@` rows gone there is no visible target to land on. Still open, and
-both are large: phase 2's unwrapped virtualization with the pinned number
-column, and phase 6 (the history detail and warp-agent's tile on the same
-document — agent's tile still calls plain `render_diff`). Decisions D1–D15 are
-recorded in §5; D15 covers scroll ownership.
+with the `@@` rows gone there is no visible target to land on.
+
+**Phase 2 measured, and its premise did not hold (2026-12-02).** The phase
+asked for "unwrapped virtualization with the pinned number column". The pin
+landed on its own (D2). Virtualization does not earn its complexity: an app
+reads a patch through its own truncation cap — Warp Station's
+`FILE_PATCH_READ_CAP` is 64 KB — so a few thousand rows is the ceiling, and
+`diff_large_probe` measures one draw of a 2000-row body at single-digit
+milliseconds in release with the scroll step the same order. The body is
+already one shaped text plus one wash canvas per column, which is *why* it is
+cheap and why the whole-patch drag selection works; a row-per-element body
+would have to give that up. The probe now pins the envelope, so a change that
+turns it back into a row-per-div tree fails there instead of in a window.
+
+**Phase 6 closed, both halves.** The history detail and warp-agent's tile
+always shared one document and one renderer; the phase read as open because it
+described endpoints rather than what they shared, and `diff_consumers_probe`
+pins that (2026-11-30). The last endpoint landed 2026-12-02: the agent's tool
+and permission diff folds now call `render_diff_with_scroll` too, so each has
+its own vertical viewport and a pinned horizontal bar under it, and
+`tests/diff_fold_probe.rs` in warp-agent fails if either drifts back to the
+in-flow entry. Both consumers now reach the kit through a scrolling entry
+point, which is what the phase asked for.
+
+The one risk this plan named that was real — "selection under scroll" — is
+verified closed: `diff_selection_scroll_probe` scrolls the body, drags, and
+asserts the copy comes from the row under the pointer.
+
+Decisions D1–D15 are recorded in §5; D15 covers scroll ownership.
 
 ## 1. The problem
 
@@ -185,11 +209,19 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
    `diff_size_probe` (four rows → three), and add a probe that the body height
    is exactly the code rows. Change the design doc's "hunk headers are quiet
    strips" rule to "hunk headers are not rows".
-2. **Cache + virtualize.** The kit already caches the parsed document inside
-   `render_diff`; the app-side document and the row list are what is left.
-   Keep the parsed document in `ChangesView`; render rows through
-   `uniform_list` with the header outside it. Rows need one common height for
-   that. Target: a 2k-line patch scrolls without rebuilding the tree.
+2. **Cache + virtualize — measured, and virtualization is *not* the answer.**
+   The parse half is done: the kit caches the document inside `render_diff`, and
+   the history head reads its counts through that same cache so the numbers and
+   the rows cannot disagree. The row half does not pay for itself. A patch
+   reaches the renderer through an app-level read cap — 64 KB in Warp Station —
+   so a few thousand rows is the ceiling; `diff_large_probe` draws 2000 rows in
+   single-digit milliseconds (release) and one wheel step in the same order,
+   because the body is one shaped text plus one wash canvas per column and the
+   scroll only moves that layout. Virtualizing would replace the one
+   whole-patch selection participant with one per row (D6), so the target
+   "2k-line patch scrolls without rebuilding the tree" is met by the renderer
+   it already has. The probe pins the envelope against a regression to a
+   row-per-div tree.
 
    **Pinned number column — landed, ahead of the virtualised list.** The
    reasoned constraint ("the gutter pin waits for `uniform_list`") was wrong:

@@ -1,11 +1,12 @@
 //! The diff's consumers agree on how a patch becomes pixels.
 //!
 //! `plans/diff-view.md` phase 6 is "point the history detail and warp-agent's
-//! tile at the same document and renderer". They always were: Warp Station's
-//! Changes pane goes through `render_diff_with_scroll` and warp-agent's tile
-//! through `render_diff`, and both funnels are `render_diff_with` →
-//! `cached_document` → `render_document`. The plan read as "open" for a while
-//! because it described the endpoints rather than what they shared.
+//! tile at the same document and renderer". They always were: both funnels are
+//! `render_diff_with` → `cached_document` → `render_document`. The plan read as
+//! "open" for a while because it described the endpoints rather than what they
+//! shared. Since 2026-12-02 both consumers reach it through the scrolling
+//! entry, so each owns its viewport; warp-agent's `diff_fold_probe` is the
+//! drawn-window half of that claim.
 //!
 //! What matters now is that it stays that way. A second renderer is not a
 //! compile error and not a visible bug: one consumer would simply stop picking
@@ -23,7 +24,13 @@ const CONSUMERS: [(&str, &[&str]); 2] = [
         "warp-station/src/ui/changes.rs",
         &["render_diff_with_scroll"],
     ),
-    ("warp-agent/src/ui/tile.rs", &["render_diff", "render_code"]),
+    // The tile's patch folds scroll: both of them go through the scrolling
+    // entry, which is the endpoint phase 6 asked for. `render_code` stays
+    // because a tool's plain output is not a patch.
+    (
+        "warp-agent/src/ui/tile.rs",
+        &["render_diff_with_scroll", "render_code"],
+    ),
 ];
 
 /// Where the app checkouts live beside this one, if they are linked.
