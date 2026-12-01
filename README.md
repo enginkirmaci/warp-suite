@@ -43,6 +43,35 @@ The job downloads the app releases pinned in `suite.toml`, verifies their
 repositories are public, so `GITHUB_TOKEN` is enough; the job never rebuilds an
 app.
 
+## The suite
+
+Every warp app installs the same way, in one bundle:
+
+- **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
+  [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
+  it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
+  and icons to `~/.local/share`; everything is per-user, no root needed.
+- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
+  and run `install.cmd`. It installs under
+  `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
+  is portable: run the executables under `apps\` without installing.
+
+Each app also ships on its own, from its repository's releases: the Linux
+tarball, the Windows portable zip and, where the app has one, the Inno Setup
+installer. An app repository's `release` workflow packages that repository
+alone — it stages the binary, the desktop entry and the hicolor icons into a
+tarball on Linux, and writes the portable zip (and the installer) on Windows,
+from the assets under its `packaging/`.
+
+| App | What it adds |
+| --- | --- |
+| [warp-station](https://github.com/enginkirmaci/warp-station) | the repository workbench: repos, changes, pull requests, pipelines |
+| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the chat client, and the harness every warp-flow step runs on |
+| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine that drives a request to merged code |
+| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
+| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
+| [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper (not in the Linux bundle) |
+
 ## Install on a Linux machine
 
 ```sh
