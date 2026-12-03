@@ -1,7 +1,10 @@
 # UI audit against the OpenDesign warp-suite-v3 design
 
-Status: first fix pass landed 2026-11-11 (see Resolution); the remaining
-items are listed at the end.
+Status: first fix pass landed 2026-11-11 (see Resolution); the menu items
+landed 2026-12-02 (M1, M7 — see the Resolution table's last rows). M8 is
+withdrawn with its card neighbour: the prototype draws both surfaces. Anything
+left in the findings tables is either recorded as closed in the Resolution or
+was withdrawn; the tables are the audit's record, not a to-do list.
 Scope: warp-station, warp-agent, warp-notes (desktop GPUI apps), checked against
 `warp-suite-v3/DESIGN.md`, `source/warp.css`, `source/icons.js` and `app.html`
 in OpenDesign.
@@ -178,6 +181,18 @@ Landed in this pass, with the full gate green (`cargo fmt --all --check`, clippy
 Two audit entries were withdrawn after checking the prototype: the launcher
 dropdown repeating the "Open in" card (the prototype has both) and the tag
 menu's anchor (the prototype opens its menus at the same offset).
+
+The last two menu findings closed on 2026-12-02:
+
+| Finding | What changed | Where |
+|---|---|---|
+| M1 | the sort menu keeps the design's three modes as their own run and puts the app's three data-shaped orders (Changes, GitHub, Branch) below a `hairline()` rule, instead of mixing six modes in one list | `ui/repos.rs`, `docs/agents/design-system.md` |
+| M7 | a store with no user tags opens the menu on an empty-state explanation ("No tags yet" / "A repository's tags show up here.") rather than a lone inert `Any` row; `Any` stays only while a filter is still on, because then it is how you let go | `ui/repos.rs`, `docs/agents/design-system.md` |
+
+M8 stays withdrawn rather than fixed: the split button's menu and the "Open in"
+card are two surfaces the prototype draws together, so "repeats the card" is
+not a defect. The card is the labelled grid; the menu is the same list under
+the caret that opened it.
 
 Found and fixed during verification: with an exclusive filter the rail kept a
 selected repository the list no longer showed. `ensure_row_selected` now checks

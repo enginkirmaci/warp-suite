@@ -206,9 +206,15 @@ disk but out of the pickers.
 
 `schema_version`, `list_width`, `reduce_motion`, `list_visible`, `section`,
 `settings_section`, `open_note`, `expanded`, `recent`, `pinned`, `store_path`,
-`notes_scope`. The note paths are relative to the notes store root; `recent`
-is newest-first, `pinned` is the quick-open/tree pin list, and `store_path` is
-the standalone launch's chosen store (`--store` wins).
+`notes_scope`, `window_box`. The note paths are relative to the notes store
+root; `recent` is newest-first, `pinned` is the quick-open/tree pin list, and
+`store_path` is the standalone launch's chosen store (`--store` wins).
+`window_box` is `null` or `{x, y, w, h}` in window pixels (the shape
+warp-pomodoro's `bounds_*` uses): a side under 640×480 is dropped on load —
+the same floor is the live window's `window_min_size` — a side above 16384 is
+clamped, and a box no display still overlaps opens centred at 1500×960
+instead. Every window samples its own rect on the store poll and writes it
+only when it moved, so two windows sharing the file are last-writer-wins.
 
 ## warp-pomodoro settings
 
