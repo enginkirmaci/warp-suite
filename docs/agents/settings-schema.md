@@ -59,7 +59,7 @@ compatibility rules that must not drift.
 Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
 `snapit`, `keep_awake`, `opencode`, `deepseek`, `warp_agent`, `warp_notes`,
 `pomodoro`, `general`, `changes`, `files`, `workflow`, `notifications`,
-`layout`.
+`palette`, `layout`.
 
 - `nuget_local`: `enable_nuget` (true), `watch_folder` (null),
   `nuget_package_filter` (`*.nupkg`), `file_copy_delay_ms` (2000),
@@ -90,6 +90,9 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
 - `clipboard_password`: `encrypted_password` (null),
   `enable_clipboard_password` (false).
 - `snapit`: `auto_start` (false), `executable` ("").
+- `palette`: `recent` ([]; the ids of the commands the palette ran, newest
+  first, capped at 10). Ids are the rows' own stable strings, never their
+  labels, so renaming a command keeps its place.
 - `keep_awake`: `enabled` (false).
 - `opencode`: `enable_opencode` (false), `default_model` ("").
 - `deepseek`: `enable_deepseek` (false).
