@@ -129,7 +129,7 @@ pub enum DiffMode {
 }
 
 /// Options for [`render_diff_with`]. `Default` is the unified, unwrapped view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffOptions {
     pub mode: DiffMode,
     /// Wrap long rows instead of scrolling horizontally. A wrapped row keeps
@@ -137,6 +137,11 @@ pub struct DiffOptions {
     /// rows are a virtualised list, so only the visible rows are built; the
     /// plain [`render_diff_with`] still draws one element per row.
     pub wrap: bool,
+    /// A find term to mark in every code row, case-insensitively. The body
+    /// paints every hit, not one at a time: the app's counter says which hit
+    /// is current, and a row that showed only that one would leave a reader
+    /// unable to scan the rest.
+    pub search: Option<SharedString>,
 }
 
 /// Scroll handles the app keeps across frames so it can draw pinned
@@ -167,6 +172,25 @@ pub struct DiffScrollHandles {
 struct WrapList {
     key: u64,
     state: ListState,
+}
+
+impl DiffScrollHandles {
+    /// Brings one row of the wrapped body into view. The wrapped list owns its
+    /// offset privately, so a caller that knows only a row index (a find that
+    /// stepped to a match, say) has no other way to move it. A body drawn
+    /// unwrapped, or one whose list has not been built yet, has nothing to
+    /// move and answers `false`.
+    pub fn scroll_wrapped_to(&self, row: usize) -> bool {
+        let slot = self.wrap_list.borrow();
+        let Some(wrap) = slot.as_ref() else {
+            return false;
+        };
+        if row >= wrap.state.item_count() {
+            return false;
+        }
+        wrap.state.scroll_to_reveal_item(row);
+        true
+    }
 }
 
 /// The two split offsets as the last render left them. A side that moved
@@ -303,6 +327,7 @@ fn render_document(
                 font_detail,
                 scroll,
                 fill_hatch,
+                options.search.as_deref(),
             );
         }
         return render_split(
@@ -316,6 +341,7 @@ fn render_document(
             scroll,
             fill_hatch,
             window,
+            options.search.as_deref(),
         );
     }
     if options.wrap {
@@ -327,6 +353,7 @@ fn render_document(
             number_style,
             font_detail,
             scroll,
+            options.search.as_deref(),
         );
     }
     render_unified(
@@ -338,6 +365,7 @@ fn render_document(
         line_height,
         font_detail,
         scroll,
+        options.search.as_deref(),
     )
 }
 
@@ -356,6 +384,7 @@ fn render_unified(
     line_height: Pixels,
     font_detail: f32,
     scroll: Option<&DiffScrollHandles>,
+    search: Option<&str>,
 ) -> AnyElement {
     let gutter_width = doc.max_number().to_string().len().max(4);
     let paint = RowPaint {
@@ -363,7 +392,7 @@ fn render_unified(
         number_style,
         gutter_width,
     };
-    let lines = unified_lines(doc, path_hint, hl_theme);
+    let lines = unified_lines(doc, path_hint, hl_theme, search);
     if lines.is_empty() {
         return div().into_any_element();
     }
@@ -416,6 +445,7 @@ fn render_split(
     scroll: Option<&DiffScrollHandles>,
     fill_hatch: Background,
     window: &Window,
+    search: Option<&str>,
 ) -> AnyElement {
     let gutter_width = split_gutter_width(file);
     let paint = RowPaint {
@@ -423,7 +453,7 @@ fn render_split(
         number_style,
         gutter_width,
     };
-    let (left, right) = split_lines(file, path_hint, hl_theme);
+    let (left, right) = split_lines(file, path_hint, hl_theme, search);
     if left.is_empty() {
         return div().into_any_element();
     }
@@ -505,6 +535,7 @@ fn unified_lines(
     doc: &DiffDocument,
     path_hint: Option<&str>,
     hl_theme: &Arc<gpui_kit::component::highlighter::HighlightTheme>,
+    search: Option<&str>,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
     for file in &doc.files {
@@ -527,7 +558,11 @@ fn unified_lines(
                     RowKind::Del => tokens.old[index].clone(),
                     RowKind::Context | RowKind::Add => tokens.new[index].clone(),
                 };
-                lines.push(Line::code(row, runs));
+                let mut line = Line::code(row, runs);
+                if let Some(term) = search {
+                    mark_matches(&mut line, term);
+                }
+                lines.push(line);
             }
         }
         if file.truncated {
@@ -542,6 +577,7 @@ fn split_lines(
     file: &DiffFile,
     path_hint: Option<&str>,
     hl_theme: &Arc<gpui_kit::component::highlighter::HighlightTheme>,
+    search: Option<&str>,
 ) -> (Vec<Line>, Vec<Line>) {
     let mut left = Vec::new();
     let mut right = Vec::new();
@@ -549,23 +585,37 @@ fn split_lines(
     for hunk in &file.hunks {
         let tokens = highlight_hunk(hunk, language, hl_theme);
         for pair in hunk.split_rows() {
-            left.push(match pair.left {
-                Some(index) => {
-                    let row = &hunk.rows[index];
-                    Line::cell(row, row.old, tokens.old[index].clone())
-                }
-                None => Line::fill(),
-            });
-            right.push(match pair.right {
-                Some(index) => {
-                    let row = &hunk.rows[index];
-                    Line::cell(row, row.new, tokens.new[index].clone())
-                }
-                None => Line::fill(),
-            });
+            left.push(mark_one(
+                match pair.left {
+                    Some(index) => {
+                        let row = &hunk.rows[index];
+                        Line::cell(row, row.old, tokens.old[index].clone())
+                    }
+                    None => Line::fill(),
+                },
+                search,
+            ));
+            right.push(mark_one(
+                match pair.right {
+                    Some(index) => {
+                        let row = &hunk.rows[index];
+                        Line::cell(row, row.new, tokens.new[index].clone())
+                    }
+                    None => Line::fill(),
+                },
+                search,
+            ));
         }
     }
     (left, right)
+}
+
+/// [`mark_matches`] as an expression, for the builders that push a row.
+fn mark_one(mut line: Line, search: Option<&str>) -> Line {
+    if let Some(term) = search {
+        mark_matches(&mut line, term);
+    }
+    line
 }
 
 fn split_gutter_width(file: &DiffFile) -> usize {
@@ -588,6 +638,10 @@ fn split_gutter_width(file: &DiffFile) -> usize {
 
 /// The wrapped unified body. Each source row is an element so a long line
 /// wraps at the code column; the gutter number stays on its first visual line.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the render call carries the theme, paint and scroll inputs"
+)]
 fn render_unified_wrapped(
     doc: &DiffDocument,
     path_hint: Option<&str>,
@@ -596,8 +650,9 @@ fn render_unified_wrapped(
     number_style: HighlightStyle,
     font_detail: f32,
     scroll: Option<&DiffScrollHandles>,
+    search: Option<&str>,
 ) -> AnyElement {
-    let lines = unified_lines(doc, path_hint, hl_theme);
+    let lines = unified_lines(doc, path_hint, hl_theme, search);
     if lines.is_empty() {
         return div().into_any_element();
     }
@@ -636,8 +691,9 @@ fn render_split_wrapped(
     font_detail: f32,
     scroll: Option<&DiffScrollHandles>,
     fill_hatch: Background,
+    search: Option<&str>,
 ) -> AnyElement {
-    let (left, right) = split_lines(file, path_hint, hl_theme);
+    let (left, right) = split_lines(file, path_hint, hl_theme, search);
     if left.is_empty() {
         return div().into_any_element();
     }
@@ -1796,6 +1852,67 @@ pub(crate) fn slice_runs(
 
 /// Token colors plus the emphasis band, split so the two kinds of highlight
 /// never overlap (a `StyledText` run list is a partition, not a layer stack).
+/// Marks every case-insensitive hit of `term` in one code row. The row's runs
+/// are split at the hit boundaries and the pieces inside a hit get the find
+/// wash on top of whatever the syntax highlighter said, so a marked keyword
+/// still reads as a keyword.
+fn mark_matches(line: &mut Line, term: &str) {
+    if term.is_empty() || !matches!(line.kind, LineKind::Code(_)) {
+        return;
+    }
+    let haystack = line.text.to_lowercase();
+    let needle = term.to_lowercase();
+    let mut hits: Vec<Range<usize>> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = haystack[from..].find(&needle) {
+        let start = from + at;
+        // a lowercase fold can change a byte length (İ), so the end is taken
+        // from the needle's own length at the folded offset
+        let end = start + needle.len();
+        if end > line.text.len() {
+            break;
+        }
+        hits.push(start..end);
+        from = end;
+    }
+    if hits.is_empty() {
+        return;
+    }
+    if line.tokens.is_empty() {
+        line.tokens
+            .push((0..line.text.len(), HighlightStyle::default()));
+    }
+    let mut points: Vec<usize> = vec![0, line.text.len()];
+    for (range, _) in &line.tokens {
+        points.push(range.start);
+        points.push(range.end);
+    }
+    for hit in &hits {
+        points.push(hit.start);
+        points.push(hit.end);
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut marked: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for window in points.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if start >= end {
+            continue;
+        }
+        let mut style = line
+            .tokens
+            .iter()
+            .find(|(range, _)| range.start <= start && end <= range.end)
+            .map(|(_, style)| *style)
+            .unwrap_or_default();
+        if hits.iter().any(|hit| hit.start <= start && end <= hit.end) {
+            style.background_color = Some(palette::DIFF_FIND_MATCH);
+        }
+        marked.push((start..end, style));
+    }
+    line.tokens = marked;
+}
+
 pub(crate) fn merged_runs(
     text_len: usize,
     tokens: &[(Range<usize>, HighlightStyle)],
@@ -1955,6 +2072,73 @@ pub(crate) fn styled_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One code row with a syntax run already on it, so a mark has to split
+    /// that run rather than replace it.
+    fn marked(text: &str, term: &str) -> Line {
+        let mut line = Line {
+            text: text.to_string(),
+            kind: LineKind::Code(RowKind::Context),
+            number: Some(1),
+            tokens: vec![(
+                0..text.len(),
+                HighlightStyle {
+                    color: Some(gpui::red()),
+                    ..Default::default()
+                },
+            )],
+            emphasis: Vec::new(),
+            emphasis_bg: None,
+        };
+        mark_matches(&mut line, term);
+        line
+    }
+
+    /// A hit is case-folded, every hit is marked (not only the first), and the
+    /// syntax colour inside the hit survives: a marked keyword still reads as
+    /// a keyword.
+    #[test]
+    fn a_search_marks_every_hit_and_keeps_the_syntax_colour() {
+        let line = marked("let needle = NEEDLE;", "needle");
+        let hits: Vec<&(Range<usize>, HighlightStyle)> = line
+            .tokens
+            .iter()
+            .filter(|(_, style)| style.background_color == Some(palette::DIFF_FIND_MATCH))
+            .collect();
+        assert_eq!(hits.len(), 2, "both spellings are marked: {hits:?}");
+        assert_eq!(hits[0].0, 4..10, "the first hit is exactly the word");
+        for (_, style) in &line.tokens {
+            assert!(
+                style.color.is_some(),
+                "every run keeps the syntax colour it had"
+            );
+        }
+    }
+
+    #[test]
+    fn a_search_that_misses_leaves_the_row_alone() {
+        let before = marked("let value = 1;", "");
+        assert_eq!(before.tokens.len(), 1, "an empty term marks nothing");
+        assert!(
+            before
+                .tokens
+                .iter()
+                .all(|(_, style)| style.background_color.is_none())
+        );
+    }
+
+    /// A mark never covers a non-code row: a file header that happens to hold
+    /// the term is structure, not a hit the reader wants to scan.
+    #[test]
+    fn a_state_row_is_not_marked() {
+        let mut line = Line::state("Patch truncated at 64 KB");
+        mark_matches(&mut line, "truncated");
+        assert!(
+            line.tokens
+                .iter()
+                .all(|(_, style)| style.background_color.is_none())
+        );
+    }
 
     #[test]
     fn read_tool_prefixes_lift_into_gutter() {

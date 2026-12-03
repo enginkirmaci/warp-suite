@@ -77,6 +77,7 @@ impl Render for SplitHost {
                         DiffOptions {
                             mode: self.mode,
                             wrap: false,
+                            search: None,
                         },
                         13.,
                         window,

@@ -390,6 +390,10 @@ pub const DIFF_ADD_EMPHASIS: Hsla = hsla(0.388, 0.515, 0.669, 0.30);
 pub const DIFF_DEL_EMPHASIS: Hsla = hsla(0.009, 0.892, 0.749, 0.30);
 /// The hunk band: the muted text's warm hue, so it stays on the ramp.
 pub const DIFF_HUNK_BG: Hsla = hsla(0.08, 0.12, 0.6, 0.10);
+/// The wash behind a find hit in a diff row. It sits over the add/del wash the
+/// row already carries, so it is the one accent that has to read on both: a
+/// warm amber separates from the green and the red at this alpha.
+pub const DIFF_FIND_MATCH: Hsla = hsla(0.11, 0.72, 0.62, 0.38);
 
 // ---- syntax highlight theme ------------------------------------------------
 

@@ -36,6 +36,7 @@ impl Render for ScrollHost {
                         DiffOptions {
                             mode: self.mode,
                             wrap: self.wrap,
+                            search: None,
                         },
                         &self.scroll,
                         13.,

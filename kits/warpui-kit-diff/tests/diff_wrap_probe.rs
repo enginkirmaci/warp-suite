@@ -45,6 +45,7 @@ impl Render for WrapHost {
                         DiffOptions {
                             mode: self.mode,
                             wrap: true,
+                            search: None,
                         },
                         13.,
                         window,
