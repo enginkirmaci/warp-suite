@@ -14,7 +14,7 @@ version = "0.2.132"
 # The newest **published** kit tag, not the workspace version: an app pins a
 # tag that exists so its own CI can resolve it. The suite's `suite-ci.yml` job
 # resolves this tag and refuses the build when it is missing.
-tag = "kits-v0.2.173"
+tag = "kits-v0.2.187"
 
 [apps.warp-station]
 repo = "enginkirmaci/warp-station"
