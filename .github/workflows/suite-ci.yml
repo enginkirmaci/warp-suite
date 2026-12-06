@@ -73,6 +73,16 @@ jobs:
             exit 1
           }
 
+      - name: The pin table agrees with the app checkouts
+        # The step above answers "does the kit tag exist". Nothing answered
+        # whether the app pins are internally coherent: a half-applied kit
+        # bump inside one manifest, a typo'd app tag, or an app directory
+        # nobody added to the table all read as healthy, and the failure
+        # surfaced during a release instead. The check reports a pin that is
+        # older than its checkout — the normal state before a release — and
+        # fails only on the states that cannot be right.
+        run: python3 scripts/meta/check-pins.py
+
       - name: cargo fmt --check
         run: cargo fmt --all --check
 
