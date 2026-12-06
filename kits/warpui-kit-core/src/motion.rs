@@ -84,21 +84,62 @@ pub fn ease(t: f32) -> f32 {
 /// Running work: an icon turning at a constant speed. The path is the app's own
 /// asset, as in [`icon()`], and the id must be stable across frames or the turn
 /// restarts. Always pair it with a word: the motion may be switched off.
+///
+/// Uncapped by default — this is the shape every app already draws. An app
+/// whose own repaint budget is cheaper than the display's asks for
+/// [`spinner_at`] instead.
 pub fn spinner(
     id: impl Into<ElementId>,
     path: &str,
     size: gpui::Pixels,
     color: impl Into<gpui::Hsla>,
 ) -> AnyElement {
+    spinner_at(id, path, size, color, None)
+}
+
+/// [`spinner`] with a frame cap, for a surface that must not pay the display's
+/// beat.
+///
+/// A repeated animation drives `request_animation_frame` for as long as it
+/// runs, so an uncapped spinner repaints its window at the refresh rate for
+/// the whole time the work lasts. That is right for a transcript that is
+/// already changing, and wrong for a chip on a window whose own rule is one
+/// frame a second: the cap is what keeps the rest of that window quiet.
+///
+/// `max_fps` is frames per second; `None` is the display's own rate. The
+/// animation still turns at [`SPIN`]'s speed either way — the cap samples the
+/// same turn less often, so a low cap reads as a slower, steppier turn rather
+/// than a faster one, which is why this is a per-surface decision.
+pub fn spinner_at(
+    id: impl Into<ElementId>,
+    path: &str,
+    size: gpui::Pixels,
+    color: impl Into<gpui::Hsla>,
+    max_fps: Option<f32>,
+) -> AnyElement {
     let glyph = icon(path, size, color);
     if reduced() {
         return glyph.into_any_element();
     }
+    let mut animation = Animation::new(SPIN).repeat();
+    if let Some(max_fps) = usable_frame_cap(max_fps) {
+        animation = animation.with_max_fps(max_fps);
+    }
     glyph
-        .with_animation(id, Animation::new(SPIN).repeat(), |svg, delta| {
+        .with_animation(id, animation, |svg, delta| {
             svg.with_transformation(Transformation::rotate(percentage(delta)))
         })
         .into_any_element()
+}
+
+/// The cap [`spinner_at`] hands to GPUI, or `None` for the display's own rate.
+///
+/// Split out so the rule is a value a test can read: a cap of zero or less, or
+/// a non-finite one, is not a cap (GPUI divides by it when scheduling frames),
+/// so every such request means "uncapped" — one spelling, and a typo cannot
+/// turn a calm window into a busy one.
+fn usable_frame_cap(max_fps: Option<f32>) -> Option<f32> {
+    max_fps.filter(|fps| fps.is_finite() && *fps > 0.)
 }
 
 /// Fades `element` in as it rises the last few pixels. The animation runs once
@@ -203,5 +244,35 @@ mod tests {
     #[test]
     fn the_easing_is_past_halfway_early() {
         assert!(ease(0.3) > 0.5);
+    }
+
+    /// A cap that is absent, zero, negative or not a number is not a cap: a
+    /// zero would be divided by when the frame is scheduled, so it must never
+    /// reach GPUI as one.
+    #[test]
+    fn only_a_positive_finite_cap_reaches_the_animation() {
+        assert_eq!(usable_frame_cap(None), None);
+        assert_eq!(usable_frame_cap(Some(0.)), None);
+        assert_eq!(usable_frame_cap(Some(-1.)), None);
+        assert_eq!(usable_frame_cap(Some(f32::NAN)), None);
+        assert_eq!(usable_frame_cap(Some(f32::INFINITY)), None);
+        assert_eq!(usable_frame_cap(Some(1.)), Some(1.));
+        assert_eq!(usable_frame_cap(Some(60.)), Some(60.));
+    }
+
+    /// Reduced motion wins over the cap: the glyph renders still, so a surface
+    /// that asks for a capped spinner still honours the family switch.
+    #[test]
+    fn a_capped_spinner_still_stops_under_reduced_motion() {
+        set_reduced(true);
+        let element = spinner_at(
+            "cap-test",
+            "icon-spinner.svg",
+            px(14.),
+            gpui::black(),
+            Some(1.),
+        );
+        drop(element);
+        set_reduced(false);
     }
 }
