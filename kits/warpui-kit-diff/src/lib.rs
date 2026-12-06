@@ -177,9 +177,12 @@ struct WrapList {
 impl DiffScrollHandles {
     /// Brings one row of the wrapped body into view. The wrapped list owns its
     /// offset privately, so a caller that knows only a row index (a find that
-    /// stepped to a match, say) has no other way to move it. A body drawn
-    /// unwrapped, or one whose list has not been built yet, has nothing to
-    /// move and answers `false`.
+    /// stepped to a match, say) has no other way to move it.
+    ///
+    /// Answers whether the row was a row of this body — not whether the
+    /// viewport moved: a row already on screen is in range and answers `true`
+    /// while the offset stays put. A body drawn unwrapped, or one whose list
+    /// has not been built yet, has nothing to scroll and answers `false`.
     pub fn scroll_wrapped_to(&self, row: usize) -> bool {
         let slot = self.wrap_list.borrow();
         let Some(wrap) = slot.as_ref() else {
@@ -1446,7 +1449,11 @@ pub fn render_code(
         lines = stripped;
     }
 
-    let gutter_width = (first_number + lines.len()).to_string().len().max(2);
+    // The last number the gutter prints, not the one past it: a 99-line block
+    // from line 1 shows 1..99 and needs two digits, and `+ lines.len()` would
+    // reserve three for a row that does not exist.
+    let last_number = first_number + lines.len().saturating_sub(1);
+    let gutter_width = last_number.to_string().len().max(2);
     let hl_theme = gpui_kit::component::Theme::global(cx)
         .highlight_theme
         .clone();
@@ -1850,8 +1857,58 @@ pub(crate) fn slice_runs(
     out
 }
 
-/// Token colors plus the emphasis band, split so the two kinds of highlight
-/// never overlap (a `StyledText` run list is a partition, not a layer stack).
+/// Every non-overlapping, case-insensitive hit of the already-lowercased
+/// `needle` in `text`, as byte ranges **of `text`**.
+///
+/// The comparison folds one character at a time instead of lowercasing the
+/// whole line: a fold can change a character's byte length (Turkish `İ` is two
+/// bytes and folds to `i` + U+0307, three), and offsets taken from the folded
+/// string then point into the wrong place — or past the end of the buffer,
+/// which `StyledText` rejects.
+fn case_insensitive_hits(text: &str, needle: &str) -> Vec<Range<usize>> {
+    let mut hits = Vec::new();
+    let wanted: Vec<char> = needle.chars().collect();
+    if wanted.is_empty() {
+        return hits;
+    }
+    let mut at = 0;
+    while at < text.len() {
+        // how many needle chars the text from `at` spells out, folding each
+        // character on its own; the hit ends at the last one consumed
+        let mut step = 0;
+        let mut end = at;
+        for ch in text[at..].chars() {
+            if step >= wanted.len() {
+                break;
+            }
+            let folded: Vec<char> = ch.to_lowercase().collect();
+            // the character has to fold to exactly the needle it is compared
+            // against — a partial fold is a mismatch, as in `İ` against `i`
+            let fits = !folded.is_empty()
+                && wanted
+                    .get(step..step + folded.len())
+                    .is_some_and(|slice| slice == folded.as_slice());
+            if !fits {
+                step = 0;
+                end = at;
+                break;
+            }
+            step += folded.len();
+            end += ch.len_utf8();
+            if step >= wanted.len() {
+                break;
+            }
+        }
+        if step >= wanted.len() {
+            hits.push(at..end);
+            at = end;
+            continue;
+        }
+        at += text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    hits
+}
+
 /// Marks every case-insensitive hit of `term` in one code row. The row's runs
 /// are split at the hit boundaries and the pieces inside a hit get the find
 /// wash on top of whatever the syntax highlighter said, so a marked keyword
@@ -1860,21 +1917,8 @@ fn mark_matches(line: &mut Line, term: &str) {
     if term.is_empty() || !matches!(line.kind, LineKind::Code(_)) {
         return;
     }
-    let haystack = line.text.to_lowercase();
     let needle = term.to_lowercase();
-    let mut hits: Vec<Range<usize>> = Vec::new();
-    let mut from = 0;
-    while let Some(at) = haystack[from..].find(&needle) {
-        let start = from + at;
-        // a lowercase fold can change a byte length (İ), so the end is taken
-        // from the needle's own length at the folded offset
-        let end = start + needle.len();
-        if end > line.text.len() {
-            break;
-        }
-        hits.push(start..end);
-        from = end;
-    }
+    let hits = case_insensitive_hits(&line.text, &needle);
     if hits.is_empty() {
         return;
     }
@@ -2191,5 +2235,58 @@ mod tests {
         ];
         assert_eq!(fill_runs(&lines), vec![0..2, 3..4]);
         assert!(fill_runs(&[Line::state("all code")]).is_empty());
+    }
+    #[test]
+    fn a_search_hit_lands_on_the_real_bytes_when_a_fold_changes_length() {
+        // `İ` is two bytes and folds to two chars, so offsets taken from the
+        // folded string drift right of the real hit and can run past the end.
+        let mut line = Line {
+            text: "İ needle".into(),
+            kind: LineKind::Code(RowKind::Context),
+            number: None,
+            tokens: Vec::new(),
+            emphasis: Vec::new(),
+            emphasis_bg: None,
+        };
+        mark_matches(&mut line, "needle");
+        let marked: Vec<Range<usize>> = line
+            .tokens
+            .iter()
+            .filter(|(_, style)| style.background_color == Some(palette::DIFF_FIND_MATCH))
+            .map(|(range, _)| range.clone())
+            .collect();
+        assert_eq!(
+            marked,
+            vec![3..9],
+            "the wash covers `needle`, not a byte range past the end"
+        );
+    }
+
+    #[test]
+    fn every_search_hit_stays_inside_the_row() {
+        for text in [
+            "İşte a needle",
+            "naïve needle",
+            "Δ needle",
+            "needle İ",
+            "NEEDLE",
+        ] {
+            let mut line = Line {
+                text: text.into(),
+                kind: LineKind::Code(RowKind::Context),
+                number: None,
+                tokens: Vec::new(),
+                emphasis: Vec::new(),
+                emphasis_bg: None,
+            };
+            mark_matches(&mut line, "needle");
+            for (range, _) in &line.tokens {
+                assert!(
+                    range.end <= text.len(),
+                    "{text:?}: run {range:?} runs past the {} bytes",
+                    text.len()
+                );
+            }
+        }
     }
 }

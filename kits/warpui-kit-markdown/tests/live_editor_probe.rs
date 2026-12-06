@@ -361,6 +361,11 @@ impl Harness {
         self.cx.update(|window, cx| drop(window.draw(cx)));
     }
 
+    /// Whether the find bar is up with its replacement row showing.
+    fn replacing_is_shown(&mut self) -> bool {
+        self.cx.read(|cx| self.editor.read(cx).find_bar_replacing())
+    }
+
     fn act(&mut self, action: impl gpui::Action) {
         self.cx
             .update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
@@ -1445,4 +1450,40 @@ fn the_read_only_menu_prints_only_the_hosts_keys(tcx: &mut TestAppContext) {
             .and_then(|item| item.text())
             .unwrap_or_default();
     assert_eq!(copied, "alpha", "the keyed Copy row copies the selection");
+}
+
+/// The find bar's own fields own the keyboard while it is open, and their
+/// `Input` context binds `ctrl-h` to `Replace`. The bar has to answer it
+/// itself or the replacement row is unreachable from the keyboard.
+#[gpui::test]
+fn ctrl_h_reveals_the_replace_row_while_the_find_field_has_focus(tcx: &mut TestAppContext) {
+    let mut h = Harness::opened(tcx, "alpha beta alpha");
+    h.cx.simulate_keystrokes("ctrl-f");
+    h.settle();
+    h.typed("alpha");
+    assert!(!h.replacing_is_shown(), "ctrl-f opens the find row alone");
+    h.cx.simulate_keystrokes("ctrl-h");
+    h.settle();
+    assert!(
+        h.replacing_is_shown(),
+        "ctrl-h must show the replacement row on an open find bar"
+    );
+    // and the query field answers ctrl-f again after the caret left it
+    h.cx.simulate_keystrokes("ctrl-f");
+    h.settle();
+    assert!(
+        h.replacing_is_shown(),
+        "ctrl-f keeps the replacement row up"
+    );
+}
+
+#[gpui::test]
+fn ctrl_h_from_the_document_opens_replace(tcx: &mut TestAppContext) {
+    let mut h = Harness::opened(tcx, "alpha beta alpha");
+    h.cx.simulate_keystrokes("ctrl-h");
+    h.settle();
+    assert!(
+        h.replacing_is_shown(),
+        "ctrl-h in the note opens find-and-replace, as Obsidian's does"
+    );
 }

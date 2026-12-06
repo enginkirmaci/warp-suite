@@ -652,6 +652,15 @@ fn find_bar(state: &Entity<LiveEditorState>, cx: &App) -> impl IntoElement {
     let replacing = find.replacing;
     let theme = cx.theme();
     let dismiss = state.clone();
+    // The bar's own fields take the keyboard while it is open, and their
+    // `Input` context binds `ctrl-h` to gpui-base's `Replace` — which the
+    // filter field swallows before it can reach the document's replacement
+    // for `LiveEditorState::replace`. So the bar answers the two find keys
+    // itself: `ctrl-h` reveals the replacement row, `ctrl-f` returns the
+    // caret to the query field. Neither key can reach the note's text from
+    // here, so nothing else is stolen.
+    let hotkey = state.clone();
+    let query_focus = find.query.clone();
     div()
         .id("live-editor-find")
         .absolute()
@@ -668,9 +677,20 @@ fn find_bar(state: &Entity<LiveEditorState>, cx: &App) -> impl IntoElement {
         .bg(theme.popover)
         .text_color(theme.popover_foreground)
         .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" {
-                dismiss.update(cx, |state, cx| state.close_find(window, cx));
-                cx.stop_propagation();
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    dismiss.update(cx, |state, cx| state.close_find(window, cx));
+                    cx.stop_propagation();
+                }
+                "h" if event.keystroke.modifiers.control => {
+                    hotkey.update(cx, |state, cx| state.toggle_replace(cx));
+                    cx.stop_propagation();
+                }
+                "f" if event.keystroke.modifiers.control => {
+                    query_focus.update(cx, |field, cx| field.focus(window, cx));
+                    cx.stop_propagation();
+                }
+                _ => {}
             }
         })
         .child(

@@ -35,9 +35,34 @@ pub const PROJECTS_DIR: &str = "projects";
 
 /// One repository's notes folder: `<store_root>/projects/<sanitized repo name>`.
 pub fn repo_notes_root(store_root: &Path, repo_name: &str) -> PathBuf {
-    store_root
-        .join(PROJECTS_DIR)
-        .join(sanitize_entry_name(repo_name, false).unwrap_or_else(|| "notes".into()))
+    store_root.join(PROJECTS_DIR).join(folder_for(repo_name))
+}
+
+/// The one folder name a repository gets inside `projects/`.
+///
+/// The sanitised name is the folder for every repository that has one, so the
+/// folders users already have keep their names. A name the sanitiser turns
+/// into pure punctuation (`???` and `///` both become `---`) carries no
+/// identity, and two such repositories would share one folder; those get a
+/// stable hash of the original name instead. Nothing moves: a real repository
+/// name always keeps at least one alphanumeric character.
+fn folder_for(repo_name: &str) -> String {
+    match sanitize_entry_name(repo_name, false) {
+        Some(cleaned) if cleaned.chars().any(char::is_alphanumeric) => cleaned,
+        _ => format!("repo-{:016x}", fnv1a(repo_name)),
+    }
+}
+
+/// FNV-1a, 64-bit: a stable name hash for a folder whose repository name
+/// sanitises to nothing. `DefaultHasher` is not guaranteed stable across
+/// releases, and this value is a directory on the user's disk.
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Path-name sanitizer: invalid filename chars and separators become '-',
@@ -77,6 +102,10 @@ pub fn search_capped(repo_notes_root: &Path, term: &str, file_cap: usize) -> Vec
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let name_match = file_name.to_lowercase().contains(&term.to_lowercase());
+        // A hit has to say where its term is. A name match has no body hit to
+        // show, so it keeps an empty excerpt — filling it from the note's first
+        // content line would print a line that never contains the term the
+        // user searched for.
         let excerpt = if name_match {
             String::new()
         } else {
@@ -94,11 +123,7 @@ pub fn search_capped(repo_notes_root: &Path, term: &str, file_cap: usize) -> Vec
                 .trim_end_matches(".md")
                 .trim_end_matches(".MD")
                 .to_string(),
-            excerpt: if excerpt.is_empty() {
-                first_content_line(&path).unwrap_or_default()
-            } else {
-                excerpt
-            },
+            excerpt,
             path,
             relative,
         });
@@ -174,15 +199,6 @@ fn read_excerpt(path: &Path, term: &str) -> Option<String> {
         return Some(excerpt);
     }
     None
-}
-
-fn first_content_line(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    content
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -295,6 +311,42 @@ mod tests {
         assert_eq!(
             repo_notes_root(root, "a/b"),
             PathBuf::from("/home/e/notes/projects/a-b")
+        );
+    }
+
+    /// A name that sanitises to nothing must still map one repository to one
+    /// folder: a shared fallback put every such repository in the same place.
+    #[test]
+    fn unsanitizable_repo_names_keep_their_own_folders() {
+        let root = Path::new("/store");
+        let a = repo_notes_root(root, "???");
+        let b = repo_notes_root(root, "///");
+        assert_ne!(a, b, "two repositories must not share one notes folder");
+        assert_eq!(a, repo_notes_root(root, "???"), "the mapping is stable");
+        assert!(
+            a.starts_with(root.join(PROJECTS_DIR)),
+            "the folder stays under projects/"
+        );
+    }
+
+    /// A hit whose only match is the file name has no body line to quote: the
+    /// excerpt must stay empty rather than print a line without the term.
+    #[test]
+    fn a_name_only_hit_quotes_no_body_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("needle-plan.md"),
+            "# Quarterly plan\n\nThe body never says the search term.\n",
+        )
+        .unwrap();
+
+        let hits = search_capped(root, "needle", 40);
+        assert_eq!(hits.len(), 1, "the file name matched");
+        assert_eq!(
+            hits[0].excerpt, "",
+            "a name match must not claim a body hit: {:?}",
+            hits[0].excerpt
         );
     }
 }

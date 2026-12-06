@@ -980,6 +980,12 @@ impl LiveEditorState {
         self.placeholder.clone()
     }
 
+    /// Whether the find bar is open with its replacement row showing. A host
+    /// paints the bar from this, and a probe reads it back.
+    pub fn find_bar_replacing(&self) -> bool {
+        self.find.open && self.find.replacing
+    }
+
     pub(super) fn find_bar(&self) -> &FindBar {
         &self.find
     }

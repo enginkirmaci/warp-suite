@@ -81,9 +81,12 @@ pub(crate) fn run_os(dir: &Path, args: &[&OsStr]) -> Result<Run> {
         return Err(anyhow!("git produced no output pipes"));
     };
     // Drain both pipes on their own threads: a child that fills one while the
-    // parent waits for it to exit would otherwise deadlock.
-    let stdout = std::thread::spawn(move || read_all(stdout));
-    let stderr = std::thread::spawn(move || read_all(stderr));
+    // parent waits for it to exit would otherwise deadlock. Each thread hands
+    // its bytes back over a channel rather than being joined, so a grandchild
+    // that inherited the pipes (a `git` hook leaving a daemon behind) cannot
+    // keep us past the deadline: we read what arrived and stop.
+    let stdout = drain(stdout);
+    let stderr = drain(stderr);
 
     let deadline = Instant::now() + TIMEOUT;
     let mut timed_out = false;
@@ -110,8 +113,11 @@ pub(crate) fn run_os(dir: &Path, args: &[&OsStr]) -> Result<Run> {
             }
         }
     }
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    // A killed child closes its own ends, so the drains finish on their own.
+    // The short grace is for the flush that kill does not cover — never a wait
+    // on a process we do not own.
+    let stdout = stdout.take();
+    let stderr = stderr.take();
     Ok(Run {
         ok,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -120,10 +126,31 @@ pub(crate) fn run_os(dir: &Path, args: &[&OsStr]) -> Result<Run> {
     })
 }
 
-fn read_all(mut pipe: impl Read + Send + 'static) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    let _ = pipe.read_to_end(&mut buffer);
-    buffer
+/// How long a drain may hold the caller once `git` itself is done. Long
+/// enough for the pipe's own contents to cross, short enough that a hook's
+/// stray daemon is not paid for.
+const DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// One pipe being drained on its own thread.
+struct Drain {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl Drain {
+    /// The bytes the reader has, waiting at most [`DRAIN_GRACE`] for them.
+    fn take(self) -> Vec<u8> {
+        self.rx.recv_timeout(DRAIN_GRACE).unwrap_or_default()
+    }
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        let _ = tx.send(buffer);
+    });
+    Drain { rx }
 }
 
 /// One entry of `git worktree list --porcelain`.

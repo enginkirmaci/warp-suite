@@ -53,13 +53,17 @@ fn char_index(text: &str, char_ix: usize) -> usize {
 }
 
 fn wrap_selection(text: &str, start: usize, length: usize, marker: &str) -> MarkdownEditResult {
-    let marker_chars = marker.chars().count();
     let b_start = char_index(text, start);
     let b_inner_end = char_index(text, start + length);
-    // already wrapped exactly once → unwrap
+    // The selection is exactly the text between one marker pair → unwrap.
+    // There is deliberately no minimum selection length: a one-character
+    // selection is the normal case for a word typed then Bold-ed, and a
+    // length guard made the second press wrap again (`**x**` -> `****x****`)
+    // instead of toggling the markup off.
     let before = text[..b_start].ends_with(marker);
     let after = text[b_inner_end..].starts_with(marker);
-    if length >= marker_chars * 2 && before && after {
+    if before && after && !doubled(text, b_start, marker) {
+        let marker_chars = marker.chars().count();
         let unwrapped = format!(
             "{}{}{}",
             &text[..b_start - marker.len()],
@@ -84,9 +88,17 @@ fn wrap_selection(text: &str, start: usize, length: usize, marker: &str) -> Mark
     );
     MarkdownEditResult {
         text: new_text,
-        start: start + marker_chars,
+        start: start + marker.chars().count(),
         length: inner.chars().count(),
     }
+}
+
+/// Whether the marker run before `start` is longer than one marker: with
+/// `**b**` selected on `b` and `*` toggled, the `*` before it is half of the
+/// bold run, so unwrapping would eat one of those asterisks instead of a pair
+/// that the italic press put there.
+fn doubled(text: &str, start: usize, marker: &str) -> bool {
+    marker.len() == 1 && text[..start - marker.len()].ends_with(marker)
 }
 
 fn wrap_code_block(text: &str, start: usize, length: usize) -> MarkdownEditResult {
@@ -391,5 +403,43 @@ mod tests {
     fn numbered_replaces_stale_markers_not_stacks() {
         let on = markdown_apply("numbered", "1. alpha\n1. beta", 0, 15);
         assert_eq!(on.text, "1. alpha\n2. beta");
+    }
+    #[test]
+    fn a_one_character_selection_toggles_off() {
+        for (format, wrapped) in [
+            ("bold", "**x**"),
+            ("italic", "*x*"),
+            ("strike", "~~x~~"),
+            ("code", "`x`"),
+        ] {
+            let on = markdown_apply(format, "x", 0, 1);
+            assert_eq!(on.text, wrapped, "{format} wraps");
+            let off = markdown_apply(format, &on.text, on.start, on.length);
+            assert_eq!(
+                off.text, "x",
+                "{format} pressed twice returns to plain text"
+            );
+            assert_eq!(
+                (off.start, off.length),
+                (0, 1),
+                "{format} keeps the selection"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_selection_inside_a_longer_word_toggles_off() {
+        // the selection the toolbar sees after the user double-clicked one word
+        let on = markdown_apply("bold", "hello world", 6, 5);
+        let off = markdown_apply("bold", &on.text, on.start, on.length);
+        assert_eq!(off.text, "hello world");
+    }
+
+    #[test]
+    fn an_italic_toggle_does_not_eat_a_neighbouring_bold_marker() {
+        // `**b** c` selected on `b`: the `*` before it closes the bold run, so
+        // rewrapping is right and unwrapping would eat one of those asterisks
+        let result = markdown_apply("italic", "**b** c", 2, 1);
+        assert_eq!(result.text, "***b*** c");
     }
 }

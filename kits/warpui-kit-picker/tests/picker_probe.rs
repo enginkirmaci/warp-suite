@@ -667,3 +667,137 @@ fn a_disabled_picker_does_not_open(cx: &mut TestAppContext) {
         "a disabled slot does not open"
     );
 }
+
+/// The rail mount the README documents: the trigger renders, and the host
+/// appends `overlay_popup()` as its last child so it paints over the rail.
+struct RailHost {
+    picker: Entity<FilteredPicker>,
+}
+
+impl Render for RailHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let popup = self
+            .picker
+            .update(cx, |picker, cx| picker.overlay_popup(window, cx));
+        div()
+            .w(px(800.))
+            .h(px(600.))
+            .relative()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(self.picker.clone())
+                    .children(popup),
+            )
+    }
+}
+
+/// A popup's Escape is consumed by the focused filter field's own `Input`
+/// binding, so the popup has to answer it itself — otherwise the documented
+/// dismissal never fires in rail or field mode (only composer had a handler).
+#[gpui::test]
+fn escape_dismisses_a_rail_popup(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dismissals: Arc<std::sync::Mutex<usize>> = Arc::default();
+    let close: DismissFn = {
+        let dismissals = dismissals.clone();
+        Box::new(move |_cx: &mut App| {
+            *dismissals.lock().unwrap() += 1;
+        })
+    };
+    let (_handle, cx) = cx.add_window_view(|window, cx| {
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("target"));
+        let picker = cx.new(|cx| {
+            let mut picker = FilteredPicker::new(
+                spec(true, OverlayAnchor::Rail),
+                PickerTarget::Field(field.clone()),
+                Box::new(data),
+                window,
+                cx,
+            );
+            picker.set_on_dismiss(close);
+            picker
+        });
+        RailHost { picker }
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click(cx, "model-trigger-test");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("model-panel-test").is_some(),
+        "the popup opens"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("model-panel-test").is_none(),
+        "Escape closes a rail popup"
+    );
+    assert_eq!(
+        *dismissals.lock().unwrap(),
+        1,
+        "and the owner hears about the dismissal"
+    );
+}
+
+/// A host that closes the popup itself (`set_open(false)`, the toggle a chip
+/// or a mode switch drives) must reach the owner's dismiss the same way the
+/// trigger and a pick do: `on_dismiss` is where a host clears the state it
+/// opened with the popup, and a close that skips it leaves that state behind.
+#[gpui::test]
+fn a_programmatic_close_reaches_the_owners_dismiss(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dismissals: Arc<std::sync::Mutex<usize>> = Arc::default();
+    let close: DismissFn = {
+        let dismissals = dismissals.clone();
+        Box::new(move |_cx: &mut App| {
+            *dismissals.lock().unwrap() += 1;
+        })
+    };
+    let (handle, cx) = cx.add_window_view(|window, cx| {
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("target"));
+        let picker = cx.new(|cx| {
+            let mut picker = FilteredPicker::new(
+                spec(true, OverlayAnchor::Rail),
+                PickerTarget::Field(field.clone()),
+                Box::new(data),
+                window,
+                cx,
+            );
+            picker.set_on_dismiss(close);
+            picker
+        });
+        RailHost { picker }
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click(cx, "model-trigger-test");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("model-panel-test").is_some(),
+        "the popup opens"
+    );
+    assert_eq!(*dismissals.lock().unwrap(), 0, "opening dismisses nothing");
+
+    handle.update(cx, |host, cx| {
+        host.picker.update(cx, |picker, cx| picker.close(cx));
+    });
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.debug_bounds("model-panel-test").is_none(),
+        "the host's close closes it"
+    );
+    assert_eq!(
+        *dismissals.lock().unwrap(),
+        1,
+        "a programmatic close must reach the owner's dismiss"
+    );
+}

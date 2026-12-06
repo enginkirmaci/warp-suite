@@ -38,9 +38,11 @@ Three mount shapes via `PickerSpec::overlay` + `OverlayAnchor`:
 
 | Shape | Behavior |
 | --- | --- |
-| in-flow (default) | The popup is a child below the trigger (`mouse_down_out` dismissal) |
-| `Rail` | The trigger renders; the host appends `overlay_popup()` as its **last child** so it paints over the rail without `deferred` (whose hitboxes misplace nested interactive elements) |
+| in-flow (default) | The popup is a child below the trigger (`mouse_down_out` dismissal, and Escape) |
+| `Rail` | The trigger renders; the host appends `overlay_popup()` as its **last child** so it paints over the rail without `deferred` (whose hitboxes misplace nested interactive elements). Escape and a click outside close it |
 | `Composer` | No trigger — the host mounts the entity only while its pill is open; a full-bleed catcher dismisses, picks and dismissal land through closures holding the owner weakly |
+
+Every close is a dismissal: a pick, Escape, a click outside, the trigger pressed again, a host's `set_open(false)`/`close()`, and `set_disabled(true)` all reach `set_on_dismiss`, so a host clears the ephemeral state it opened with the popup in one place. A composer picker that is not open renders nothing, so a host may leave the entity mounted.
 
 The new-branch-style flows are app-built: return `PickerBody::Replace(...)` to take over the panel body, or a `footer` element under the list. Trailing row actions (the armed delete) are rendered by the shell; the arm/confirm cycle stays in the app via `set_on_trailing`.
 

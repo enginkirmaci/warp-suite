@@ -118,18 +118,31 @@ pub fn visible_window(total: usize, offset: f32, viewport: f32, row_h: f32) -> (
     } else {
         WINDOW_FALLBACK_ROWS
     };
-    let start = first.saturating_sub(WINDOW_OVERSCAN);
     let end = first
         .saturating_add(visible)
         .saturating_add(WINDOW_OVERSCAN)
         .min(total);
+    // A stale offset can point past a list that shrank (a filter, a merge
+    // edit): the start is clamped to the end so the pair is always a real,
+    // possibly empty, slice. `&rows[start..end]` with `start > end` panics.
+    let start = first.saturating_sub(WINDOW_OVERSCAN).min(end);
     (start, end)
 }
 
 /// The strip above the aligned columns: one `label · n lines` cell per column,
-/// in draw order, with the leading cell's width reserved when the body draws
-/// one so the heads line up with the gutters.
+/// in draw order, with the leading cell and the gutter both reserved so a head
+/// sits over its column's code rather than over its line numbers.
+///
+/// The gutter is as wide as the tallest column's own line count — the number
+/// git prints — so a head and its code cannot drift apart while the body
+/// scrolls.
 pub fn aligned_pane_head(entries: &[(&str, usize)], lead: bool) -> AnyElement {
+    let gutter_digits = entries
+        .iter()
+        .map(|(_, lines)| lines.to_string().len())
+        .max()
+        .unwrap_or(2)
+        .max(2);
     let mut head = div()
         .debug_selector(|| "aligned-head".into())
         .flex()
@@ -146,6 +159,13 @@ pub fn aligned_pane_head(entries: &[(&str, usize)], lead: bool) -> AnyElement {
         if lead {
             head = head.child(div().w(px(LEAD_W)).flex_none());
         }
+        // the gutter the body draws for this column, so the label starts over
+        // the code exactly where the code does
+        head = head.child(
+            div()
+                .w(px(gutter_digits as f32 * DIGIT_W + 14.))
+                .flex_none(),
+        );
         head = head.child(
             div()
                 .flex()
@@ -210,7 +230,7 @@ pub fn render_aligned(
     } = options;
     let mut lead = lead;
     let row_h = row_height(font_detail);
-    let gutter_w = px(gutter_width(rows, base) as f32 * DIGIT_W + 14.);
+    let gutter_w = px(gutter_width(rows, padding, base) as f32 * DIGIT_W + 14.);
     let code_style = crate::code_style(window, font_detail, palette::CODE_FG);
     // One highlighting pass per column, over the window the caller passed:
     // multi-line constructs resolve inside it and the cache skips repeats.
@@ -331,7 +351,20 @@ fn divider() -> Div {
     div().flex_shrink_0().w(px(1.)).bg(palette::hairline())
 }
 
-fn gutter_width(rows: &[AlignedRow<'_>], base: bool) -> usize {
+pub fn gutter_width(rows: &[AlignedRow<'_>], padding: (usize, usize), base: bool) -> usize {
+    let mut top = last_number(rows, base);
+    // `rows` is only the window the host drew, so a scroll would resize the
+    // gutter under the text (`2` digit rows at the top, `4` a thousand lines
+    // down) and the code column would jump sideways mid-scroll. The rows the
+    // caller left out, above and below, still count for the width.
+    top = top
+        .saturating_add(padding.1 as u32)
+        .saturating_add(padding.0 as u32);
+    top.to_string().len().max(2)
+}
+
+/// The highest line number in the slice, before the rows outside it count.
+fn last_number(rows: &[AlignedRow<'_>], base: bool) -> u32 {
     let mut top = 0u32;
     for row in rows {
         for line in [row.left, base.then_some(row.base).flatten(), row.right]
@@ -341,7 +374,7 @@ fn gutter_width(rows: &[AlignedRow<'_>], base: bool) -> usize {
             top = top.max(line.0);
         }
     }
-    top.to_string().len().max(2)
+    top
 }
 
 /// Token runs for one column's lines, the shape [`crate::line_tokens`]
@@ -456,4 +489,44 @@ fn code(text: &str, runs: &[(Range<usize>, HighlightStyle)], style: &TextStyle) 
         .flex_row()
         .items_center()
         .child(crate::styled_text(text, style, runs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_stale_offset_never_inverts_the_window() {
+        // the row list shrank under a scroll that was already far down: the
+        // returned pair must stay a real slice, because the caller does
+        // `&rows[start..end]`
+        for offset in [0., 10_000., 50_000., 1e9] {
+            let (start, end) = visible_window(10, offset, 416., 20.8);
+            assert!(
+                start <= end,
+                "offset {offset}: window {start}..{end} is not a slice"
+            );
+            assert!(end <= 10, "offset {offset}: window runs past the rows");
+        }
+    }
+
+    #[test]
+    fn the_gutter_width_does_not_depend_on_the_scroll_window() {
+        let row = |number: u32| AlignedRow {
+            left: Some((number, "a")),
+            base: None,
+            right: Some((number, "b")),
+            changed: false,
+        };
+        // the same file seen at the top and a thousand lines down: the rows in
+        // each window have different digit counts, but the width must not move
+        let top: Vec<AlignedRow> = (1..=30).map(row).collect();
+        let deep: Vec<AlignedRow> = (970..=1000).map(row).collect();
+        let at_top = gutter_width(&top, (0, 997), false);
+        let at_deep = gutter_width(&deep, (969, 0), false);
+        assert_eq!(
+            at_top, at_deep,
+            "scrolling must not resize the gutter under the text"
+        );
+        assert_eq!(at_top, 4, "the file's last line number decides the width");
+    }
 }

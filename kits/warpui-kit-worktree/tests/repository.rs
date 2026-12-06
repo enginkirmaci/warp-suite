@@ -299,3 +299,56 @@ fn attach_refuses_an_unknown_branch_and_an_existing_folder() {
         "an existing folder is not a repair"
     );
 }
+
+/// A `post-checkout` hook that leaves a daemon holding the pipes must not keep
+/// a worktree create past its timeout: the drain reads what arrived instead of
+/// waiting for the grandchild to close an inherited descriptor.
+#[test]
+fn a_hook_that_leaves_a_daemon_cannot_hang_create() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.email=a@b",
+        "-c",
+        "user.name=a",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "one",
+    ]);
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 45 &\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let created = warpui_kit_worktree::create(&repo, "agent/hooked");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "create took {elapsed:?}; the 30 s timeout bounds git, not a hook's daemon"
+    );
+    // the worktree itself is fine; only the grace period is bounded
+    if let Ok(worktree) = &created {
+        let _ = warpui_kit_worktree::remove(&repo, worktree.path.as_path(), true);
+    }
+}

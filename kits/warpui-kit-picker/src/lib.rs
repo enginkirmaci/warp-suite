@@ -417,6 +417,16 @@ impl FilteredPicker {
                 state.focus(window, cx);
             });
         }
+        // A close is a dismissal, whatever asked for it: the trigger pressed
+        // again, a host's own toggle, or a pick. `on_dismiss` is where a host
+        // clears the ephemeral state it opened with the popup, so it has to
+        // hear about this one too — `dismiss` and the pick path already do it.
+        if !open
+            && self.open
+            && let Some(close) = &self.on_dismiss
+        {
+            close(cx);
+        }
         self.open = open;
         cx.notify();
     }
@@ -439,6 +449,29 @@ impl FilteredPicker {
 
     fn toggle_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_open(!self.open, window, cx);
+    }
+
+    /// Closes without a window: the path a host's own toggle takes when it
+    /// has no `Window` to hand (`set_open` needs one to reset the filter).
+    /// A close is a dismissal, so the owner hears about it.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        if let Some(close) = &self.on_dismiss {
+            close(cx);
+        }
+        cx.notify();
+    }
+
+    /// The popup's Escape path: close and stop the key, so the filter field's
+    /// own `Input` binding cannot consume it first.
+    fn escape_to_dismiss(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            self.dismiss(cx);
+            cx.stop_propagation();
+        }
     }
 
     fn choose(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1013,6 +1046,11 @@ impl FilteredPicker {
                 .top(px(-4.))
                 .left(px(8.))
                 .right(px(8.))
+                // Escape closes the popup the filter field's own `Input`
+                // binding would otherwise swallow: the field holds focus while
+                // the list is up, so the handler sits on the popup the field
+                // lives in.
+                .on_key_down(cx.listener(Self::escape_to_dismiss))
                 .into_any_element(),
         )
     }
@@ -1024,6 +1062,13 @@ impl Render for FilteredPicker {
         // host mounts it only while its pill is open. build_panel already
         // applies the Cards chrome, so the card only sizes it.
         if self.spec.overlay && self.spec.anchor == OverlayAnchor::Composer {
+            // A dismissed picker draws nothing. A host may keep the entity
+            // mounted and let `is_open` decide, and one that does would
+            // otherwise leave a full-bleed catcher over its own composer
+            // swallowing every press.
+            if !self.open {
+                return div().into_any_element();
+            }
             let data = self.read_data(window, cx);
             let panel = self.build_panel(data, window, cx);
             // the host places the card against its pill when it can (see
@@ -1129,6 +1174,9 @@ impl Render for FilteredPicker {
                                 this.dismiss(cx);
                             }),
                         )
+                        // …and Escape, which the focused filter field would
+                        // otherwise swallow with its own `Input` binding
+                        .on_key_down(cx.listener(Self::escape_to_dismiss))
                         .child(
                             anchored()
                                 .position(at)
