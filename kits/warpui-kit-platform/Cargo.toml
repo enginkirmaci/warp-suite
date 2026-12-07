@@ -38,3 +38,6 @@ tempfile = { workspace = true }
 # stays behind cfg(windows).
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"
+# the alert chime's `PlaySoundW` (winmm): one API from the same crate, behind
+# cfg(windows), so the Unix builds pay nothing for it
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio"] }
