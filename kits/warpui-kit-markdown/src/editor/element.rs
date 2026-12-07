@@ -1,5 +1,8 @@
 //! The live editor's element: one text surface painted line by line, block
-//! washes first, then selection, decorations and text, the caret last. There
+//! washes first, then the fills a run carries (an inline code pill, a highlight
+//! wash), then the find and mouse selections, then glyphs and decorations, the
+//! caret last. A selection sits between the fills and the text on purpose: an
+//! opaque pill under a selection wash would otherwise punch a hole in it. There
 //! are no child elements per block: a line's widgets are painted from its
 //! view, so a caret entering a callout swaps it for source in the same frame.
 //!
@@ -893,6 +896,15 @@ impl Painter {
         for line in &lines {
             self.paint_band(line, origin, window);
         }
+        // the fills a run carries — an inline code pill, a highlight wash —
+        // go down before the selection: an opaque pill painted over a wash
+        // would punch a hole in it, and a selection that skips every chip
+        // reads as if the drag had missed them
+        for line in &lines {
+            for laid in &line.boxes {
+                self.paint_box_fills(line, laid, origin, window, cx);
+            }
+        }
         if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
             let shown = first.source.start..last.source.end;
             for found in &find_matches {
@@ -932,7 +944,7 @@ impl Painter {
             };
             self.paint_decor(line, origin, em, label_shift, window, cx);
             for laid in &line.boxes {
-                self.paint_box(line, laid, origin, window, cx);
+                self.paint_box_text(line, laid, origin, window, cx);
             }
         }
         if let Some((block, strip)) = hover.table {
@@ -1218,7 +1230,12 @@ impl Painter {
         }
     }
 
-    fn paint_box(
+    /// The fills under a box's glyphs: a pill, a run's own background. They go
+    /// down before the selection, because the wash is translucent and both of
+    /// these are opaque: a chip or a highlighted `==phrase==` painted over the
+    /// wash would punch a hole in the drag wherever it crossed one. The glyphs
+    /// and the images follow in [`Self::paint_box_text`].
+    fn paint_box_fills(
         &self,
         line: &LaidLine,
         laid: &LaidBox,
@@ -1232,11 +1249,7 @@ impl Painter {
             let baseline = line.top + laid.y + shaped.baseline(row);
             for piece in &row.pieces {
                 let x = laid.x + row.x + piece.x;
-                if let Some(image) = &piece.image {
-                    let bottom = line.top + laid.y + row.top + row.height;
-                    let at = origin + point(px(x), px(bottom - image.height));
-                    let extent = size(px(piece.width), px(image.height));
-                    self.paint_image(&image.key, Bounds::new(at, extent), window, cx);
+                if piece.image.is_some() {
                     continue;
                 }
                 let piece_padding =
@@ -1253,6 +1266,39 @@ impl Painter {
                 {
                     paint_failed(&err);
                 }
+            }
+        }
+    }
+
+    /// The glyphs and the icons a box carries, over the selection: text is
+    /// never washed out by the drag, which is what makes a selection legible.
+    fn paint_box_text(
+        &self,
+        line: &LaidLine,
+        laid: &LaidBox,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let shaped = &laid.shaped;
+        let height = shaped.line_height;
+        for row in &shaped.rows {
+            let baseline = line.top + laid.y + shaped.baseline(row);
+            for piece in &row.pieces {
+                let x = laid.x + row.x + piece.x;
+                if let Some(image) = &piece.image {
+                    // an opaque image keeps covering the wash rather than
+                    // tinting: a drag across a picture should not veil it
+                    let bottom = line.top + laid.y + row.top + row.height;
+                    let at = origin + point(px(x), px(bottom - image.height));
+                    let extent = size(px(piece.width), px(image.height));
+                    self.paint_image(&image.key, Bounds::new(at, extent), window, cx);
+                    continue;
+                }
+                let piece_padding =
+                    (height - piece.line.ascent.as_f32() - piece.line.descent.as_f32()) / 2.;
+                let piece_top = baseline - piece.raise - piece_padding - piece.line.ascent.as_f32();
+                let at = origin + point(px(x), px(piece_top));
                 // no real bold in this family: strike the glyphs a few times
                 // across the added stem width
                 let strikes = (piece.embolden / STRIKE_STEP).ceil() as usize;

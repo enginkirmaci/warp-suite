@@ -1487,3 +1487,75 @@ fn ctrl_h_from_the_document_opens_replace(tcx: &mut TestAppContext) {
         "ctrl-h in the note opens find-and-replace, as Obsidian's does"
     );
 }
+
+/// A drag across inline code used to leave its chips unwashed: the pill was
+/// painted *after* the selection quad, and the selection color is translucent
+/// (the accent at 25%), so an opaque pill simply covered it. The fills now go
+/// down before the wash — a run's background, then the selection, then the
+/// glyphs — and a pill's own padding selects with its glyphs, so a chip is one
+/// band instead of a washed core with a bare border.
+///
+/// `painted_quads` reports the frame's scene; `order` is the layer each
+/// primitive landed in, derived from the bounds it intersects, so a quad that
+/// covers another must sort after it. That is the fact a headless probe can
+/// assert without rasterizing the frame.
+#[gpui::test]
+fn a_selection_washes_the_code_chips_it_crosses(tcx: &mut TestAppContext) {
+    let mut h = Harness::open_read_only(tcx, "run `create_issue` now");
+    let start = h.offset_of("create");
+    let end = start + "create_issue".len();
+    h.cx.update(|_, cx| {
+        h.editor
+            .update(cx, |editor, cx| editor.set_selected_range(start..end, cx));
+    });
+    h.settle();
+
+    let colors = h.cx.read(LiveColors::from_theme);
+    let quads = h.cx.update(|window, _| window.painted_quads());
+    let of = |want: gpui::Hsla| -> Vec<(u32, gpui::Bounds<f32>)> {
+        quads
+            .iter()
+            .filter_map(|quad| {
+                let color = quad.background.as_solid()?;
+                (color == want).then_some({
+                    (
+                        quad.order,
+                        gpui::Bounds {
+                            origin: gpui::Point {
+                                x: quad.bounds.origin.x.0,
+                                y: quad.bounds.origin.y.0,
+                            },
+                            size: gpui::Size {
+                                width: quad.bounds.size.width.0,
+                                height: quad.bounds.size.height.0,
+                            },
+                        },
+                    )
+                })
+            })
+            .collect()
+    };
+    let selections = of(colors.selection);
+    let pills = of(colors.code_pill);
+    let (selection_order, selection) = *selections.first().expect("the drag painted a wash");
+    let (pill_order, pill) = *pills.first().expect("inline code painted its pill");
+
+    // the two must actually overlap: otherwise the order assertion proves
+    // nothing about a chip under a drag
+    assert!(
+        selection.origin.y < pill.origin.y + pill.size.height
+            && pill.origin.y < selection.origin.y + selection.size.height,
+        "the wash and the chip share a row: {selection:?} vs {pill:?}"
+    );
+    assert!(
+        selection_order > pill_order,
+        "the wash must paint over the chip it crosses, not under it \
+         (wash order {selection_order}, pill order {pill_order})"
+    );
+    assert!(
+        selection.origin.x <= pill.origin.x + 0.5
+            && selection.origin.x + selection.size.width >= pill.origin.x + pill.size.width - 0.5,
+        "a selected chip is washed whole, its padding included: \
+         {selection:?} vs {pill:?}"
+    );
+}

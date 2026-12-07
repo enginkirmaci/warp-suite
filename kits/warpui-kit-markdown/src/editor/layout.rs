@@ -171,6 +171,37 @@ impl Row {
         self.x + self.width
     }
 
+    /// The left edge a selection reaches at `display`: a pill's own padding
+    /// belongs to the chip, so a drag that starts on its first glyph washes
+    /// the whole quad instead of leaving its border unselected.
+    pub fn select_left(&self, display: usize) -> f32 {
+        for piece in &self.pieces {
+            if display <= piece.display.end {
+                if piece.opens && display == piece.display.start {
+                    return self.x + piece.x - piece.pad_left;
+                }
+                let local = display.saturating_sub(piece.display.start);
+                return self.x + piece.x + piece.x_of(local);
+            }
+        }
+        self.x + self.width
+    }
+
+    /// The right edge a selection reaches at `display`, past a pill's trailing
+    /// padding for the same reason.
+    pub fn select_right(&self, display: usize) -> f32 {
+        for piece in &self.pieces {
+            if display <= piece.display.end {
+                if piece.closes && display == piece.display.end {
+                    return self.x + piece.x + piece.width + piece.pad_right;
+                }
+                let local = display.saturating_sub(piece.display.start);
+                return self.x + piece.x + piece.x_of(local);
+            }
+        }
+        self.x + self.width
+    }
+
     /// The piece whose remove cross is at `x`, from the box's left edge.
     pub fn remove_at(&self, x: f32) -> Option<&Piece> {
         self.pieces.iter().find(|piece| {

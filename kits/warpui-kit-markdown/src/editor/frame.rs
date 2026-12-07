@@ -674,8 +674,10 @@ impl Frame {
                     if from > to || (from == to && !newline && !past_row) {
                         continue;
                     }
-                    let x0 = row.x_at(from);
-                    let x1 = row.x_at(to);
+                    // a pill's padding selects with its glyphs, so a chip is
+                    // one washed quad rather than a quad with a bare border
+                    let x0 = row.select_left(from);
+                    let x1 = row.select_right(to);
                     // the line break itself selects as a sliver past the text
                     let tail = if newline {
                         laid.shaped.line_height / 4.
