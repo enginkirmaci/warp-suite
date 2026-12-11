@@ -11,8 +11,8 @@ Keep it in warp-suite when it is about:
 - the kits under `kits/`, the one workspace, the lockfile or the toolchain pin;
 - the pin table (`suite.toml`), the build, deploy or release scripts;
 - an interface two repositories must change in the same commit — the two doors,
-  the notes store, SnapIt settings, the `~/.warp` layout, the Android bridge,
-  version facts. The full text is
+  the notes store, SnapIt settings, the `~/.warp` layout, version facts. The
+  full text is
   [`README.md#cross-app-contracts`](../../README.md#cross-app-contracts).
 
 Move it to the app's repository when it is about one app — its UI, its modules,

@@ -44,8 +44,7 @@ Two rules follow from the shared cache:
 ├── warp-flow/
 ├── warp-notes/
 ├── warp-pomodoro/
-├── warp-snapit/
-└── warp-android-scribe/        # Gradle project + Rust bridge (own repo)
+└── warp-snapit/
 ```
 
 `warp-flow`'s link is made by hand until it has a published release: the
@@ -77,7 +76,6 @@ gh repo clone enginkirmaci/warp-agent
 gh repo clone enginkirmaci/warp-notes
 gh repo clone enginkirmaci/warp-pomodoro
 gh repo clone enginkirmaci/warp-snapit
-gh repo clone enginkirmaci/warp-android-scribe
 
 # 2. link the app checkouts into apps/, and each app's target/ at the cache
 cd warp-suite

@@ -5,7 +5,7 @@ Three independent lines, one per kind of repository:
 | Line | Source | Tag | Covers |
 |---|---|---|---|
 | Kit | warp-suite `version.toml` | `kits-v<version>` | the seven `warpui-kit-*` crates |
-| App | the app repository's `version.toml` | `v<version>` | that app's binary/APK |
+| App | the app repository's `version.toml` | `v<version>` | that app's binary |
 | Suite | [`suite.toml`](../../suite.toml) | `v<suite version>` | the pin table: one app tag per app plus the kit tag |
 
 ## Rules
@@ -36,8 +36,6 @@ Three independent lines, one per kind of repository:
 | About list | only installed members, each with its own version |
 | About Build card | Version, Commit, Channel, Released (running app), Runtime |
 | Windows `FILEVERSION` / `PRODUCTVERSION` | `<version>.0`; 16-bit fields, revision 0 |
-| Android | `versionName` from the app `version.toml`; `versionCode` derived from it |
-| `GET /health` (bridge) | `version`, `commit`, `channel` |
 | `REVISIONS.txt` | the suite pin table: every app tag, its commit and the kit tag |
 
 `kits/warpui-kit-build` reads the `WARP_SUITE_*` environment that the build

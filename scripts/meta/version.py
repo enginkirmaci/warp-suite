@@ -419,8 +419,6 @@ def cmd_check(argv: list[str]) -> int:
     match = SEMVER.match(version)
     if match is None:
         errors.append("version.toml version is not MAJOR.MINOR.PATCH")
-    elif int(match.group("patch")) >= 100_000:
-        errors.append("patch >= 100000: the Android versionCode would collide")
 
     cargo_version = None
     text = CARGO_FILE.read_text(encoding="utf-8")

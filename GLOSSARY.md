@@ -11,7 +11,7 @@ consumer rules are in [`docs/agents/domain.md`](docs/agents/domain.md).
 | Term | What it means here |
 | --- | --- |
 | **suite** | This repository: the kit sources plus the release pin table. It is not a second source of truth for app code. |
-| **app** | One product of the family — warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro, warp-snapit, warp-android-scribe. Each lives in its own repository and is linked locally at `apps/<name>`. |
+| **app** | One product of the family — warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro, warp-snapit. Each lives in its own repository and is linked locally at `apps/<name>`. |
 | **kit** | One of the seven shared `warpui-kit-*` crates under `kits/`, members of the root workspace: the app-facing building blocks for GPUI, markdown, diffs, pickers, platform paths and build facts. |
 | **linked workspace** | The root cargo workspace while `apps/*` symlinks exist — kits plus whatever apps are linked. CI builds it kit-only. |
 | **pin table** | `suite.toml`: the newest published kit tag and one tag per app. A suite release names exactly those tags. |
@@ -26,8 +26,7 @@ consumer rules are in [`docs/agents/domain.md`](docs/agents/domain.md).
 | **store** | The notes store (default `~/notes`): one root, repo notes under `projects/<repo>`. User content, not app data. |
 | **per-user layout** | The `~/.warp` tree: one folder per app, the shared `ui.json`, one `logs/`. Owned by `warpui_kit_platform::paths`. |
 | **plan** | A working design file at `plans/<topic>.md` in the repository the work belongs to, deleted once the work lands. |
-| **bridge** | The warp-android-scribe service on the NAS: turns the phone's `/transcribe` request into Superwhisper or Hex calls. |
-| **version facts** | Each repository's `version.toml` line plus the values stamped into the binary (About, `--version`, the Windows file version, `/health`). |
+| **version facts** | Each repository's `version.toml` line plus the values stamped into the binary (About, `--version`, the Windows file version). |
 | **rail** | The fixed-width file column beside a diff pane — the Changes file list, a History commit's files, and a pull request's Files tab. A rail is a focusable list with its own cursor. |
 | **file tree** | Changed files grouped by the folders their paths share, folding and counting per folder. Synthesized from the changed paths only: it is a view of the change, not a repository explorer, and never lists an untouched file. |
 | **worktree** | A second working directory of a repository, checked out on its own branch, so work can happen without moving the repository's main checkout. A chat's worktree is that chat's directory. Both apps create them by the same rule. |

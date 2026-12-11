@@ -89,10 +89,7 @@ table and each app's CI carry the pair. The full text is in
 [`README.md#cross-app-contracts`](README.md#cross-app-contracts), which is the
 only copy — this file keeps the index: the two doors, SnapIt settings, the notes
 store, Pomodoro, the per-user `~/.warp` layout, settings and caches, the shared
-`ui.json`, version facts, and the Android bridge. The Android IME and its bridge
-live in their own repository, with their own `AGENTS.md`, Gradle build and CI:
-the suite never builds them, and they are never a member of this workspace or a
-line in `suite.toml`.
+`ui.json`, and version facts.
 
 ## GPUI Kit app conventions
 
@@ -153,5 +150,3 @@ when the work lands. A new app starts at
 | A kit shape | [`kits/README.md`](kits/README.md) |
 | Build, deploy, contracts | [`README.md`](README.md) |
 | Issues, triage, domain | [`issue-tracker.md`](docs/agents/issue-tracker.md), [`triage-labels.md`](docs/agents/triage-labels.md), [`domain.md`](docs/agents/domain.md), `GLOSSARY.md` |
-| The Android IME and bridge | [warp-android-scribe](https://github.com/enginkirmaci/warp-android-scribe) |
-

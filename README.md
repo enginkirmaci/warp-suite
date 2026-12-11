@@ -17,7 +17,6 @@ Currently in the suite:
 | warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on warp-agent's door (Rust/GPUI) |
 | warp-notes | [warp-notes](https://github.com/enginkirmaci/warp-notes) | Per-repo markdown notes with a live editor (Rust/GPUI) |
 | warp-pomodoro | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | Pomodoro focus timer with a live Station rail page, a countdown ring and a mini always-on-top card (Rust/GPUI) |
-| warp-android-scribe | [warp-android-scribe](https://github.com/enginkirmaci/warp-android-scribe) | Android dictation IME with a full QWERTY keyboard over Superwhisper or Hex (Kotlin/Compose + Rust bridge) |
 
 The C#/.NET SnapIt repo ([enginkirmaci/SnapIt](https://github.com/enginkirmaci/SnapIt))
 stays excluded — the Rust port above is the suite's zone snapper.
@@ -270,34 +269,11 @@ together. When one changes, update the other side in the **same** commit.
   `warpui-kit-core`. Both keys are additive: a file that lacks one keeps the
   other.
 
-- **warp-android-scribe bridge** (LAN `<nas-lan>:8787`, public
-  `https://<nas-host>`): the Android IME posts a 16 kHz mono WAV to
-  `POST /transcribe?engine=hex|superwhisper&lang=tr|auto&tone=semi-formal|formal|…`
-  with `Authorization: Bearer <token>` and receives
-  `{"text","language","duration"}`. `GET /health` is the token-checked server
-  test; `GET /engines` reports both engines, their readiness and the default,
-  and the phone picks one per request, so both must keep working.
-  `GET /settings`, `PUT /settings/vocabulary` and
-  `POST /settings/processing` read and edit the NAS profile (language list,
-  tone, words, processing mode and model downloads). Superwhisper keeps
-  `superwhisper transcribe` plus `status` polling on the NAS; Hex is
-  `hex model transcribe --model whisper_large_v3_turbo --language …`, one call
-  per request with no profile, and the phone's tone is ignored for it. The
-  phone sends its tone on every request, so for Superwhisper it overrides the
-  profile's. The bridge serializes requests because the daemon has one active
-  session; language and tone are set inside that mutex. The public route is
-  Cloudflare Tunnel -> Nginx Proxy Manager -> 8787. The bearer scheme, field
-  names and status codes are one contract: change the bridge and the Android
-  client in the same commit. Android 17 needs `ACCESS_LOCAL_NETWORK` for LAN;
-  the app requests it and has Local/Remote modes. The APK is sideloaded; the
-  bridge is a systemd user service installed from `warp-android-scribe/deploy/`.
-
 - **Version facts**: each repository owns its `version.toml`. The kit line
   moves PATCH on every warp-suite commit through its pre-commit hook; each app
   line does the same in its own repository. `kits/warpui-kit-build` stamps the
   app's version, commit, channel and released facts into each binary (About,
-  `--version`, the Windows file version, the bridge's `/health`). The APK reads
-  its repository's file. One `Copy version` line
+  `--version`, the Windows file version). One `Copy version` line
   (`Warp Station 0.1.8 (d904edc) · dev`) is the family contract;
   `docs/agents/versioning.md` is the rulebook.
 
