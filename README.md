@@ -22,6 +22,37 @@ The C#/.NET SnapIt repo ([enginkirmaci/SnapIt](https://github.com/enginkirmaci/S
 stays excluded — the Rust port above is the suite's zone snapper.
 See [Adding an app](#adding-an-app).
 
+## Screenshots
+
+The apps running with sample data:
+
+**Warp Station** — the repository workbench, with the repository rail and a
+split Changes diff.
+
+![Warp Station](docs/screenshots/warp-station.png)
+
+**Warp Agent** — a DeepSeek Harness chat answering from the open repository.
+
+![Warp Agent](docs/screenshots/warp-agent.png)
+
+**Warp Flow** — a running `session-refresh` run, its step-by-task matrix, and
+the runs board.
+
+![Warp Flow](docs/screenshots/warp-flow.png)
+
+**Warp Notes** — the live editor rendering a design note, with its properties
+and a highlighted code block.
+
+![Warp Notes](docs/screenshots/warp-notes.png)
+
+**Warp Pomodoro** — the countdown ring in the middle of a work session.
+
+![Warp Pomodoro](docs/screenshots/warp-pomodoro.png)
+
+Warp SnapIt is Windows-only, so it has no capture here; its
+[repository](https://github.com/enginkirmaci/warp-snapit) carries the portable
+zip and the zone layouts.
+
 ## Deploy
 
 A suite release is a pin table ([`suite.toml`](suite.toml)): the kit tag plus
