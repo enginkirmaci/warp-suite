@@ -759,13 +759,21 @@ change, never a repository explorer, and an untouched file has no row.
 Every GPUI app carries **About above Settings** at the bottom of the rail, and
 every one of them draws the same screen from `warpui_kit_core::about`:
 
+- the suite table (`about::SUITE`) is the family order: Warp Station, Warp
+  Agent, Warp Notes, Warp Flow, SnapIt, Warp Pomodoro and Warp Scribe. A new
+  app appends its `AppId` variant, row, mark/glyph and licence there; the About
+  list reads that order, and a titlebar's family row keeps the same relative
+  order for the siblings it can launch;
 - the list holds only the members installed next to this binary or on `PATH`,
   each row with that binary's own version; the row for the app you are in
   carries a `This app` tag;
 - the detail is a hero (mark, channel tag, tagline, Repository / Changelog /
   Report an issue), a **Build** card (version, commit, channel, released on the
-  running app, runtime) and a **Legal** card (GPL-3.0, copyright,
-  `View license`);
+  running app, runtime) and a **Legal** card carrying the selected member's own
+  licence and copyright — `GPL-3.0` for the six GPL apps, `MIT` for Warp
+  Scribe — plus `View license`; the colophon under the list repeats the
+  selected app's copyright and licence, so no screen calls Warp Scribe
+  GPL-3.0;
 - the detail owns one filled primary: `Release notes` on the current app,
   `Open <app>` on a sibling, and `Open controls` (Station) or `Open Station`
   (a sibling) for SnapIt. SnapIt's row appears only when its binary is
@@ -792,10 +800,20 @@ stamps the package version and the exported `WARP_SUITE_*` variables; a
 sibling's facts come from its own `--version` line. A plain `cargo run`
 reports `dev` rather than pretending to be a release.
 `docs/agents/versioning.md` owns the rules. `View license` opens the app's own
-GPL text in a modal, embedded at build time and rendered through
-`warpui_kit_markdown`'s read-only document viewer — the GPL reads as prose, at
-the family's type, selectable — so the license ships with the binary and the
-MIT kit carries none of it.
+licence text in a modal, embedded at build time and rendered through
+`warpui_kit_markdown`'s read-only document viewer — GPL-3.0 for the six GPL
+apps, MIT for Warp Scribe; the app passes its own title and text to
+`about::license_dialog`, so the licence reads as prose, at the family's type,
+selectable, and ships with the binary while the MIT kit carries none of it.
+Warp Scribe's Studio Mic adds `marks/scribe.svg`, `marks/scribe-second.svg`
+and the merged `glyphs/scribe.svg`; its row and `AppId::Scribe` (`scribe`,
+binary `warp-scribe`, MIT) render like the other six.
+
+The per-app facts live on each `SuiteApp` row (`license`, `copyright`), and
+the About detail and colophon read the selected row. `about::LICENSE`
+(`GPL-3.0`) and `about::COPYRIGHT` remain the GPL-3.0 defaults for existing
+callers outside About (and for the Windows resource block), not the source of
+the on-screen label.
 
 SnapIt has no window of its own. It is a row on the other apps' screens, its
 `-V` prints the same version line, and Station's Tools › SnapIt page repeats

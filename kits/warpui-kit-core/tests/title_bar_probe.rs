@@ -192,6 +192,7 @@ fn the_wordmark_speaks_the_app_id(cx: &mut TestAppContext) {
     // second source of truth that can drift from app id, binary and class
     assert_eq!(AppId::Station.key(), "station");
     assert_eq!(AppId::Pomodoro.key(), "pomodoro");
+    assert_eq!(AppId::Scribe.key(), "scribe");
 }
 
 /// The mark sits bare in the bar: a glyph, not the About screen's tiled mark.

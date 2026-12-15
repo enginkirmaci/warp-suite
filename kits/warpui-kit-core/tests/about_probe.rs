@@ -51,6 +51,7 @@ fn all_members() -> Vec<Member> {
         member(AppId::Flow, "0.1.0", "f10a4ce", None),
         member(AppId::Snapit, "0.1.4", "2b7f3c5", None),
         member(AppId::Pomodoro, "0.2.5", "2ec12a8", None),
+        member(AppId::Scribe, "0.1.13", "9f3c2a1", None),
     ]
 }
 
@@ -83,6 +84,27 @@ impl Render for Page {
     }
 }
 
+struct ScribeBrand;
+
+impl Render for ScribeBrand {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(
+                about::brand_tile(AppId::Scribe, 56., 32.)
+                    .debug_selector(|| "scribe-tile".to_string()),
+            )
+            .child(
+                about::glyph(
+                    AppId::Scribe,
+                    px(20.),
+                    warpui_kit_core::palette::accent_ink(),
+                )
+                .debug_selector(|| "scribe-glyph".to_string()),
+            )
+    }
+}
+
 #[test]
 fn the_clipboard_line_is_one_line() {
     let station = about::app(AppId::Station);
@@ -98,10 +120,14 @@ fn the_clipboard_line_is_one_line() {
         member(AppId::Notes, "0.1.4", "ca22cdd", None).version_line(),
         "Warp Notes 0.1.4 (ca22cdd) · dev"
     );
+    assert_eq!(
+        member(AppId::Scribe, "0.1.13", "9f3c2a1", None).version_line(),
+        "Warp Scribe 0.1.13 (9f3c2a1) · dev"
+    );
 }
 
 #[test]
-fn the_suite_is_the_six_members_in_order() {
+fn the_suite_is_the_seven_members_in_order() {
     let ids: Vec<AppId> = about::SUITE.iter().map(|app| app.id).collect();
     assert_eq!(
         ids,
@@ -111,13 +137,17 @@ fn the_suite_is_the_six_members_in_order() {
             AppId::Notes,
             AppId::Flow,
             AppId::Snapit,
-            AppId::Pomodoro
+            AppId::Pomodoro,
+            AppId::Scribe
         ]
     );
     let keys: Vec<&str> = about::SUITE.iter().map(|app| app.key()).collect();
-    for key in ["station", "agent", "notes", "flow", "snapit", "pomodoro"] {
-        assert!(keys.contains(&key), "missing key {key}");
-    }
+    assert_eq!(
+        keys,
+        vec![
+            "station", "agent", "notes", "flow", "snapit", "pomodoro", "scribe"
+        ]
+    );
     // Flow is a window of its own, and its license lives in its repository.
     let flow = about::app(AppId::Flow);
     assert_eq!(flow.short, "Flow");
@@ -130,6 +160,18 @@ fn the_suite_is_the_six_members_in_order() {
     let snapit = about::app(AppId::Snapit);
     assert!(snapit.hosted);
     assert_eq!(snapit.repo, "https://github.com/enginkirmaci/warp-snapit");
+    // Warp Scribe is the MIT dictation app: its row names its own binary,
+    // repository, runtime and licence.
+    let scribe = about::app(AppId::Scribe);
+    assert_eq!(scribe.name, "Warp Scribe");
+    assert_eq!(scribe.short, "Scribe");
+    assert_eq!(scribe.role, "Live dictation");
+    assert!(!scribe.blurb.is_empty());
+    assert_eq!(scribe.runtime, "Rust · GPUI");
+    assert_eq!(scribe.binary, "warp-scribe");
+    assert_eq!(scribe.repo, "https://github.com/enginkirmaci/warp-scribe");
+    assert!(!scribe.hosted);
+    assert_eq!(scribe.license, "MIT");
     // The suite links come from the kit's repository; a license links into the
     // app's own repository, where its LICENSE lives.
     assert!(about::repository().contains("github.com"));
@@ -142,6 +184,129 @@ fn the_suite_is_the_six_members_in_order() {
             .url(about::app(AppId::Notes))
             .contains("github.com")
     );
+    assert_eq!(
+        Link::License.url(scribe),
+        "https://github.com/enginkirmaci/warp-scribe/blob/main/LICENSE"
+    );
+}
+
+/// The legal labels follow the selected member: the six GPL apps still show
+/// GPL-3.0, while Warp Scribe shows MIT in both the Legal card and the list
+/// colophon. The fake Build stamps the row the render path sees.
+#[test]
+fn the_suite_keeps_each_apps_own_licence() {
+    assert_eq!(about::LICENSE, "GPL-3.0");
+    for id in [
+        AppId::Station,
+        AppId::Agent,
+        AppId::Notes,
+        AppId::Flow,
+        AppId::Snapit,
+        AppId::Pomodoro,
+    ] {
+        let app = about::app(id);
+        assert_eq!(app.license, "GPL-3.0", "{id:?}");
+        assert_eq!(app.copyright, about::COPYRIGHT, "{id:?}");
+        assert_eq!(
+            app.legal_line(),
+            format!("{} · GPL-3.0 · kits MIT", about::COPYRIGHT),
+            "{id:?}"
+        );
+    }
+
+    let scribe = about::current_member(AppId::Scribe, &BUILD);
+    assert_eq!(scribe.version_line(), "Warp Scribe 0.1.0 (1b7d006) · dev");
+    assert_eq!(scribe.app.license, "MIT");
+    assert_eq!(scribe.app.copyright, about::COPYRIGHT);
+    assert_eq!(
+        scribe.app.legal_line(),
+        "© 2026 Engin Kirmaci · MIT · kits MIT"
+    );
+
+    let notes = about::current_member(AppId::Notes, &BUILD);
+    assert_eq!(notes.app.license, "GPL-3.0");
+    assert_eq!(
+        notes.app.legal_line(),
+        "© 2026 Engin Kirmaci · GPL-3.0 · kits MIT"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn warp_scribe_about_shows_mit_not_gpl(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let members = vec![
+        about::current_member(AppId::Station, &BUILD),
+        about::current_member(AppId::Notes, &BUILD),
+        about::current_member(AppId::Scribe, &BUILD),
+    ];
+    let (_root, cx) = cx.add_window_view(|_, _| Page {
+        selected: AppId::Scribe,
+        current: AppId::Scribe,
+        members,
+    });
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.debug_bounds("about-row-scribe").expect("scribe row");
+    cx.debug_bounds("about-legal-license-MIT")
+        .expect("the Legal card names MIT");
+    cx.debug_bounds("about-legal-copyright")
+        .expect("the Legal card names the copyright");
+    cx.debug_bounds("about-note-license-MIT")
+        .expect("the colophon names MIT");
+    assert!(
+        cx.debug_bounds("about-legal-license-GPL-3.0").is_none(),
+        "Warp Scribe's Legal card must not say GPL-3.0"
+    );
+    assert!(
+        cx.debug_bounds("about-note-license-GPL-3.0").is_none(),
+        "Warp Scribe's colophon must not say GPL-3.0"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn gpl_apps_still_show_gpl_3_0(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let members = vec![
+        about::current_member(AppId::Station, &BUILD),
+        about::current_member(AppId::Notes, &BUILD),
+        about::current_member(AppId::Scribe, &BUILD),
+    ];
+    let (_root, cx) = cx.add_window_view(|_, _| Page {
+        selected: AppId::Notes,
+        current: AppId::Station,
+        members,
+    });
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.debug_bounds("about-row-notes").expect("notes row");
+    cx.debug_bounds("about-legal-license-GPL-3.0")
+        .expect("the Legal card names GPL-3.0");
+    cx.debug_bounds("about-legal-copyright")
+        .expect("the Legal card names the copyright");
+    cx.debug_bounds("about-note-license-GPL-3.0")
+        .expect("the colophon names GPL-3.0");
+    assert!(
+        cx.debug_bounds("about-legal-license-MIT").is_none(),
+        "a GPL app's Legal card must not say MIT"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn warp_scribe_mark_and_glyph_render(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_root, cx) = cx.add_window_view(|_, _| ScribeBrand);
+    cx.simulate_resize(size(px(400.), px(300.)));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let tile = cx.debug_bounds("scribe-tile").expect("scribe mark tile");
+    assert_eq!(tile.size.width, tile.size.height, "the mark tile is square");
+    let glyph = cx.debug_bounds("scribe-glyph").expect("scribe glyph");
+    assert!(glyph.size.width > px(0.), "the glyph lays out");
 }
 
 #[gpui_kit::gpui::test]
@@ -178,6 +343,8 @@ fn every_member_has_a_row_and_the_current_app_is_the_primary(cx: &mut TestAppCon
         "about-row-notes",
         "about-row-flow",
         "about-row-snapit",
+        "about-row-pomodoro",
+        "about-row-scribe",
     ] {
         cx.debug_bounds(key).expect(key);
     }
@@ -212,6 +379,7 @@ fn only_installed_members_have_rows(cx: &mut TestAppContext) {
         "about-row-flow",
         "about-row-snapit",
         "about-row-pomodoro",
+        "about-row-scribe",
     ] {
         assert!(
             cx.debug_bounds(key).is_none(),
@@ -223,6 +391,7 @@ fn only_installed_members_have_rows(cx: &mut TestAppContext) {
         "about-version-flow",
         "about-version-snapit",
         "about-version-pomodoro",
+        "about-version-scribe",
     ] {
         assert!(
             cx.debug_bounds(key).is_none(),
@@ -286,7 +455,7 @@ fn the_colophon_follows_the_rows(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
 
-    let last_row = cx.debug_bounds("about-row-pomodoro").expect("the last row");
+    let last_row = cx.debug_bounds("about-row-scribe").expect("the last row");
     let note = cx.debug_bounds("about-note").expect("the colophon");
     let list = cx.debug_bounds("about-list").expect("the list");
     let row_bottom = last_row.origin.y + last_row.size.height;

@@ -5,8 +5,9 @@
 //! list holds the members installed on this machine — the row for the app you
 //! are in carries a `This app` tag — and each row shows that binary's own
 //! version. The detail shows the selected one's identity, a Build card and a
-//! Legal card. The table lives here so a new app, a new blurb or a copyright
-//! change is one edit for the whole family.
+//! Legal card carrying that app's own licence and copyright. The table lives
+//! here so a new app, a new blurb, a licence or a copyright change is one edit
+//! for the whole family.
 //!
 //! SnapIt has no window of its own: it is a headless row where its binary is
 //! installed, and its primary returns to Station's Tools on Windows and is
@@ -45,6 +46,7 @@ pub enum AppId {
     Flow,
     Snapit,
     Pomodoro,
+    Scribe,
 }
 
 impl AppId {
@@ -57,6 +59,7 @@ impl AppId {
             AppId::Flow => "flow",
             AppId::Snapit => "snapit",
             AppId::Pomodoro => "pomodoro",
+            AppId::Scribe => "scribe",
         }
     }
 }
@@ -78,17 +81,29 @@ pub struct SuiteApp {
     pub binary: &'static str,
     /// The app's own repository, which carries its LICENSE.
     pub repo: &'static str,
+    /// The license the app's repository ships: `GPL-3.0` for the six GPL
+    /// apps, `MIT` for Warp Scribe.
+    pub license: &'static str,
+    /// The copyright line this app's Legal card and the list colophon show.
+    pub copyright: &'static str,
 }
 
 impl SuiteApp {
-    /// The element-id stem: `station`, `agent`, `notes`, `flow`, `snapit`.
+    /// The element-id stem: `station`, `agent`, `notes`, `flow`, `snapit`,
+    /// `pomodoro`, `scribe`.
     pub fn key(&self) -> &'static str {
         self.id.key()
+    }
+
+    /// The list's colophon for this app:
+    /// `© 2026 Engin Kirmaci · GPL-3.0 · kits MIT`.
+    pub fn legal_line(&self) -> String {
+        format!("{} · {} · kits MIT", self.copyright, self.license)
     }
 }
 
 /// The family, in the list's order.
-pub const SUITE: [SuiteApp; 6] = [
+pub const SUITE: [SuiteApp; 7] = [
     SuiteApp {
         id: AppId::Station,
         name: "Warp Station",
@@ -100,6 +115,8 @@ pub const SUITE: [SuiteApp; 6] = [
         hosted: false,
         binary: "warp-station",
         repo: "https://github.com/enginkirmaci/warp-station",
+        license: "GPL-3.0",
+        copyright: COPYRIGHT,
     },
     SuiteApp {
         id: AppId::Agent,
@@ -112,6 +129,8 @@ pub const SUITE: [SuiteApp; 6] = [
         hosted: false,
         binary: "warp-agent",
         repo: "https://github.com/enginkirmaci/warp-agent",
+        license: "GPL-3.0",
+        copyright: COPYRIGHT,
     },
     SuiteApp {
         id: AppId::Notes,
@@ -124,6 +143,8 @@ pub const SUITE: [SuiteApp; 6] = [
         hosted: false,
         binary: "warp-notes",
         repo: "https://github.com/enginkirmaci/warp-notes",
+        license: "GPL-3.0",
+        copyright: COPYRIGHT,
     },
     SuiteApp {
         id: AppId::Flow,
@@ -137,6 +158,8 @@ pub const SUITE: [SuiteApp; 6] = [
         hosted: false,
         binary: "warp-flow",
         repo: "https://github.com/enginkirmaci/warp-flow",
+        license: "GPL-3.0",
+        copyright: COPYRIGHT,
     },
     SuiteApp {
         id: AppId::Snapit,
@@ -149,6 +172,8 @@ pub const SUITE: [SuiteApp; 6] = [
         hosted: true,
         binary: "warp-snapit",
         repo: "https://github.com/enginkirmaci/warp-snapit",
+        license: "GPL-3.0",
+        copyright: COPYRIGHT,
     },
     SuiteApp {
         id: AppId::Pomodoro,
@@ -161,6 +186,22 @@ pub const SUITE: [SuiteApp; 6] = [
         hosted: false,
         binary: "warp-pomodoro",
         repo: "https://github.com/enginkirmaci/warp-pomodoro",
+        license: "GPL-3.0",
+        copyright: COPYRIGHT,
+    },
+    SuiteApp {
+        id: AppId::Scribe,
+        name: "Warp Scribe",
+        short: "Scribe",
+        role: "Live dictation",
+        blurb: "Hold one key and speak: live text lands at the cursor, with \
+                history, a tray and an overlay beside it.",
+        runtime: "Rust · GPUI",
+        hosted: false,
+        binary: "warp-scribe",
+        repo: "https://github.com/enginkirmaci/warp-scribe",
+        license: "MIT",
+        copyright: COPYRIGHT,
     },
 ];
 
@@ -259,7 +300,11 @@ pub fn selected_member(members: &[Member], selected: AppId, current: AppId) -> O
         .or_else(|| members.first())
 }
 
-/// The suite's legal line: the apps are GPL-3.0, the shared kits MIT.
+/// The suite's GPL-3.0 defaults: the six GPL apps carry these on their
+/// [`SuiteApp`] rows, and the shared kits are MIT. About's colophon and Legal
+/// card read the selected member's row instead; Warp Scribe's row carries MIT.
+/// The constants stay for existing callers outside About and for
+/// `warpui-kit-build`'s Windows resource block.
 pub const COPYRIGHT: &str = "© 2026 Engin Kirmaci";
 pub const LICENSE: &str = "GPL-3.0";
 /// The `warpui-kit-*` line's version, read from this crate's manifest: the
@@ -428,6 +473,7 @@ fn glyph_bytes(id: AppId) -> &'static [u8] {
         AppId::Flow => include_bytes!("../assets/glyphs/flow.svg"),
         AppId::Snapit => include_bytes!("../assets/glyphs/snapit.svg"),
         AppId::Pomodoro => include_bytes!("../assets/glyphs/pomodoro.svg"),
+        AppId::Scribe => include_bytes!("../assets/glyphs/scribe.svg"),
     }
 }
 
@@ -439,6 +485,7 @@ fn mark_bytes(id: AppId) -> &'static [u8] {
         AppId::Flow => include_bytes!("../assets/marks/flow.svg"),
         AppId::Snapit => include_bytes!("../assets/marks/snapit.svg"),
         AppId::Pomodoro => include_bytes!("../assets/marks/pomodoro.svg"),
+        AppId::Scribe => include_bytes!("../assets/marks/scribe.svg"),
     }
 }
 
@@ -452,6 +499,7 @@ fn mark_second_bytes(id: AppId) -> Option<&'static [u8]> {
         AppId::Flow => Some(include_bytes!("../assets/marks/flow-second.svg")),
         AppId::Snapit => Some(include_bytes!("../assets/marks/snapit-second.svg")),
         AppId::Pomodoro => Some(include_bytes!("../assets/marks/pomodoro-second.svg")),
+        AppId::Scribe => Some(include_bytes!("../assets/marks/scribe-second.svg")),
     }
 }
 
@@ -479,6 +527,7 @@ pub fn list(
 ) -> Div {
     let selected =
         selected_member(members, selected, current).map_or(current, |member| member.id());
+    let colophon_app = app(selected);
     let on_pick: PickFn = Rc::new(on_pick);
     let mut rows = div()
         .id("about-list-scroll")
@@ -492,7 +541,7 @@ pub fn list(
     }
     // the colophon follows the rows, not the pane: a short list
     // and the design keeps the note right under them
-    rows = rows.child(suite_note());
+    rows = rows.child(suite_note(colophon_app));
 
     shell::list_pane(width)
         .debug_selector(|| "about-list".to_string())
@@ -585,7 +634,11 @@ pub fn detail(
                         .flex_wrap()
                         .gap_4()
                         .child(build_card(member).flex_1().min_w(px(shell::scaled(320.))))
-                        .child(legal_card(on_link).flex_1().min_w(px(shell::scaled(320.)))),
+                        .child(
+                            legal_card(member, on_link)
+                                .flex_1()
+                                .min_w(px(shell::scaled(320.))),
+                        ),
                 ),
         );
 
@@ -599,7 +652,8 @@ pub fn detail(
 /// caller's own rendered document — an app passes its `include_str!` through
 /// `warpui_kit_markdown::read_only_document`, so the text is selectable,
 /// scrollable prose in the family's type instead of one preformatted block.
-/// The GPL text belongs to the app crate it ships, not to this MIT kit.
+/// The license title and text belong to the app crate they ship in, not to
+/// this MIT kit: a GPL app passes its GPL text, Warp Scribe its MIT text.
 pub fn license_dialog(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
@@ -793,7 +847,9 @@ fn list_head(current: AppId, members: &[Member]) -> Div {
         )
 }
 
-fn suite_note() -> Div {
+fn suite_note(app: &SuiteApp) -> Div {
+    let license = app.license;
+    let line = app.legal_line();
     div()
         .debug_selector(|| "about-note".to_string())
         .flex_shrink_0()
@@ -809,7 +865,11 @@ fn suite_note() -> Div {
         .text_size(px(fonts::font_micro()))
         .text_color(palette::text_muted())
         .child("One shell, one design language.")
-        .child(format!("{COPYRIGHT} · {LICENSE} · kits MIT"))
+        .child(
+            div()
+                .debug_selector(move || format!("about-note-license-{license}"))
+                .child(line),
+        )
 }
 
 fn head(member: &Member, actions: Vec<AnyElement>) -> Div {
@@ -935,14 +995,22 @@ fn build_card(member: &Member) -> Div {
         )
 }
 
-fn legal_card(on_link: LinkFn) -> Div {
+fn legal_card(member: &Member, on_link: LinkFn) -> Div {
+    let app = member.app;
+    let license = app.license;
     shell::card().child(card_head("Legal", None)).child(
         div()
             .px_4()
             .pt_2()
             .pb_3()
-            .child(kv("License", LICENSE.to_string()))
-            .child(kv("Copyright", COPYRIGHT.to_string()))
+            .child(
+                kv("License", license.to_string())
+                    .debug_selector(move || format!("about-legal-license-{license}")),
+            )
+            .child(
+                kv("Copyright", app.copyright.to_string())
+                    .debug_selector(|| "about-legal-copyright".to_string()),
+            )
             .child(
                 div()
                     .flex()
@@ -1118,6 +1186,7 @@ mod tests {
             AppId::Flow,
             AppId::Snapit,
             AppId::Pomodoro,
+            AppId::Scribe,
         ] {
             let bytes = glyph_bytes(id);
             assert!(!bytes.is_empty(), "{id:?} ships a glyph");
@@ -1146,12 +1215,18 @@ mod tests {
             AppId::Notes,
             AppId::Flow,
             AppId::Pomodoro,
+            AppId::Scribe,
         ] {
             let glyph = std::str::from_utf8(glyph_bytes(id)).expect("utf-8");
             let lead = std::str::from_utf8(mark_bytes(id)).expect("utf-8");
             // the lead mark's first path or rect is the glyph's own first shape
             let shape_of = |svg: &str| {
-                let start = svg.find("<path").or_else(|| svg.find("<rect"))?;
+                let start = match (svg.find("<path"), svg.find("<rect")) {
+                    (Some(path), Some(rect)) => path.min(rect),
+                    (Some(path), None) => path,
+                    (None, Some(rect)) => rect,
+                    (None, None) => return None,
+                };
                 let rest = &svg[start..];
                 // `d=` for a path, the x/y/width/height run for a rect
                 let end = rest.find("/>").or_else(|| rest.find('>'))?;
@@ -1180,6 +1255,54 @@ mod tests {
         assert_eq!(members[1].version, "0.1.4");
         assert_eq!(members[1].commit, "0b621c1");
         assert_eq!(members[1].released, None);
+    }
+
+    /// The About screen names each app's own licence: the six GPL apps stay
+    /// GPL-3.0 and Warp Scribe is MIT. `about::LICENSE` stays the GPL-3.0
+    /// default existing callers compile and read against.
+    #[test]
+    fn every_app_reports_its_own_licence_and_copyright() {
+        for id in [
+            AppId::Station,
+            AppId::Agent,
+            AppId::Notes,
+            AppId::Flow,
+            AppId::Snapit,
+            AppId::Pomodoro,
+        ] {
+            let app = app(id);
+            assert_eq!(app.license, "GPL-3.0", "{id:?}");
+            assert_eq!(app.copyright, COPYRIGHT, "{id:?}");
+            assert_eq!(
+                app.legal_line(),
+                format!("{COPYRIGHT} · GPL-3.0 · kits MIT"),
+                "{id:?}"
+            );
+        }
+
+        let scribe = app(AppId::Scribe);
+        assert_eq!(scribe.name, "Warp Scribe");
+        assert_eq!(scribe.license, "MIT");
+        assert_eq!(scribe.copyright, COPYRIGHT);
+        assert_eq!(scribe.legal_line(), "© 2026 Engin Kirmaci · MIT · kits MIT");
+        assert_eq!(LICENSE, "GPL-3.0");
+    }
+
+    /// An installed Warp Scribe joins the list after the current app when its
+    /// binary answers `--version`, carrying its own MIT row.
+    #[test]
+    fn an_installed_scribe_is_listed_when_its_binary_answers() {
+        let members = detect_installed_with(AppId::Station, &BUILD, |binary| match binary {
+            "warp-scribe" => Some(facts("0.1.13", "9f3c2a1", "dev")),
+            _ => None,
+        });
+        assert_eq!(
+            members.iter().map(Member::id).collect::<Vec<_>>(),
+            vec![AppId::Station, AppId::Scribe]
+        );
+        assert_eq!(members[1].app.name, "Warp Scribe");
+        assert_eq!(members[1].version, "0.1.13");
+        assert_eq!(members[1].app.license, "MIT");
     }
 
     #[test]
