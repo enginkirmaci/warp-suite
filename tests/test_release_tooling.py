@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""Fixture tests for the suite release tooling (T36/T37).
+
+Run from the repository root:
+
+    python3 -m unittest discover -s tests -p 'test_*.py'
+
+Every test builds a throwaway suite tree under a temporary directory: the real
+scripts are copied in, `cargo` is a shim that records arguments and prints
+fixture metadata, and the addon payload is a fixture hook. Nothing touches the
+real checkout, the user's HOME, or any system fcitx5 directory.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def write(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+def copy_script(rel: str, root: Path) -> Path:
+    dest = root / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / rel, dest)
+    dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return dest
+
+
+def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def tree_hashes(root: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if not root.exists():
+        return hashes
+    for path in sorted(root.rglob("*")):
+        if path.is_file() or path.is_symlink():
+            rel = path.relative_to(root).as_posix()
+            hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+# ---------------------------------------------------------------------------
+# manifest.py
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="suite-manifest-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        copy_script("scripts/meta/manifest.py", self.tmp)
+        write(
+            self.tmp / "suite.toml",
+            '[suite]\nversion = "0.1.0"\n\n[apps.demo]\nrepo = "example/demo"\ntag = "v1.0.0"\n',
+        )
+        write(
+            self.tmp / "apps/demo/app.toml",
+            '[app]\npackage = "demo-pkg"\ngui_bin = "demo-gui"\nlinux_extra_build = "scripts/hook"\n'
+            'windows_skip = true\nlinux_skip = false\nicon_prefix = "demoicon"\n',
+        )
+
+    def manifest(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return run([sys.executable, str(self.tmp / "scripts/meta/manifest.py"), *args], self.tmp)
+
+    def test_reads_optional_knobs_and_bools(self) -> None:
+        cases = {
+            "package": "demo-pkg",
+            "gui_bin": "demo-gui",
+            "linux_extra_build": "scripts/hook",
+            "windows_skip": "true",
+            "linux_skip": "false",
+        }
+        for key, expected in cases.items():
+            with self.subTest(key=key):
+                result = self.manifest("get", "demo", key)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
+    def test_missing_key_uses_default_only_when_asked(self) -> None:
+        result = self.manifest("get", "demo", "scalable_svg", "--default", "")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "\n")
+
+        result = self.manifest("get", "demo", "scalable_svg", "--default", "packaging/linux/icons/demoicon.svg")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "packaging/linux/icons/demoicon.svg")
+
+        result = self.manifest("get", "demo", "scalable_svg")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no app.scalable_svg", result.stderr)
+
+    def test_unknown_app_is_an_error(self) -> None:
+        result = self.manifest("get", "missing", "package", "--default", "")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no [apps.missing]", result.stderr)
+
+
+# ---------------------------------------------------------------------------
+# build.sh fixture
+
+
+class BuildFixture:
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="suite-build-"))
+        copy_script("scripts/build/build.sh", self.root)
+        copy_script("scripts/meta/manifest.py", self.root)
+        copy_script("scripts/deploy/bundle-install.sh", self.root)
+        write(self.root / "version.toml", 'version = "0.1.0"\n')
+        write(
+            self.root / "scripts/meta/version.py",
+            "#!/usr/bin/env python3\n"
+            "import json, sys, tomllib\n"
+            "from pathlib import Path\n"
+            "root = Path(__file__).resolve().parent.parent.parent\n"
+            "version = tomllib.loads((root / 'version.toml').read_text())['version']\n"
+            "print(json.dumps({'version': version, 'commit': 'abc1234', 'channel': 'dev', 'released': ''}))\n",
+            0o755,
+        )
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        write(
+            self.bin / "cargo",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf "%s\\n" "$*" >> "$FIXTURE_CARGO_LOG"\n'
+            'if [ "${1:-}" = "metadata" ]; then\n'
+            '    cat "$FIXTURE_CARGO_METADATA"\n'
+            "    exit 0\n"
+            "fi\n"
+            'if [ "${1:-}" = "build" ]; then exit 0; fi\n'
+            "exit 2\n",
+            0o755,
+        )
+        self.cargo_log = self.root / "cargo.log"
+        self.hook_log = self.root / "hook.log"
+        self.metadata = {"packages": [], "target_directory": str(self.root / "target")}
+        self.apps: list[str] = []
+        (self.root / "target/release").mkdir(parents=True)
+
+    def add_app(
+        self,
+        name: str,
+        package: str,
+        bins: list[str],
+        *,
+        gui_bin: str | None = None,
+        icon_prefix: str | None = None,
+        hook: str | None = None,
+        hook_body: str | None = None,
+        share: dict[str, str] | None = None,
+        linux_skip: bool = False,
+    ) -> Path:
+        app_dir = self.root / "apps" / name
+        app_dir.mkdir(parents=True)
+        icon_prefix = icon_prefix or name.replace("-", "")
+        lines = ["[app]", f'package = "{package}"']
+        if gui_bin is not None:
+            lines.append(f'gui_bin = "{gui_bin}"')
+        if icon_prefix is not None:
+            lines.append(f'icon_prefix = "{icon_prefix}"')
+        lines.append(f'scalable_svg = "packaging/linux/icons/{icon_prefix}.svg"')
+        if hook is not None:
+            lines.append(f'linux_extra_build = "{hook}"')
+        if linux_skip:
+            lines.append("linux_skip = true")
+        write(app_dir / "app.toml", "\n".join(lines) + "\n")
+        write(
+            app_dir / f"packaging/linux/{name}.desktop",
+            "[Desktop Entry]\nType=Application\n"
+            f"Name={name}\nExec=__WARP_SUITE_BIN__/{name}\n"
+            f"Icon={icon_prefix}\nTerminal=false\n",
+        )
+        write(app_dir / f"packaging/linux/icons/{icon_prefix}-16.png", "png16")
+        write(app_dir / f"packaging/linux/icons/{icon_prefix}-32.png", "png32")
+        write(app_dir / f"packaging/linux/icons/{icon_prefix}.svg", "<svg/>")
+        write(app_dir / "LICENSE", "fixture licence\n")
+        if share:
+            for rel, content in share.items():
+                write(app_dir / "share" / rel, content)
+        if hook is not None:
+            script = hook_body or (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                '[ "$#" -eq 1 ] || { echo "hook: expected bundle root" >&2; exit 2; }\n'
+                'bundle="$1"\n'
+                '[ -d "$bundle" ] || { echo "hook: bundle root missing" >&2; exit 3; }\n'
+                'printf "%s\\n" "$bundle" >> "$FIXTURE_HOOK_LOG"\n'
+                'mkdir -p "$bundle/share/fixture/fcitx5"\n'
+                'printf "library\\n" > "$bundle/share/fixture/fcitx5/libfixture.so"\n'
+                'printf "conf\\n" > "$bundle/share/fixture/fcitx5/fixture.conf"\n'
+                'printf "MIT notice\\n" > "$bundle/share/fixture/LICENSE"\n'
+            )
+            write(app_dir / hook, script, 0o755)
+        for binary in bins:
+            write(self.root / f"target/release/{binary}", f"#!/bin/sh\necho {binary}\n", 0o755)
+        self.metadata["packages"].append(
+            {"name": package, "targets": [{"name": b, "kind": ["bin"]} for b in bins]}
+        )
+        self.apps.append(name)
+        return app_dir
+
+    def write_suite(self) -> None:
+        sections = []
+        for app in self.apps:
+            sections.append(f'[apps.{app}]\nrepo = "example/{app}"\ntag = "v1.0.0"\n')
+        write(
+            self.root / "suite.toml",
+            '[suite]\nversion = "0.1.0"\n\n[kits]\ntag = "kits-v0.0.1"\n\n'
+            + "\n".join(sections),
+        )
+        write(self.root / "metadata.json", json.dumps(self.metadata))
+
+    def env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.bin}:{env['PATH']}"
+        env["FIXTURE_CARGO_LOG"] = str(self.cargo_log)
+        env["FIXTURE_CARGO_METADATA"] = str(self.root / "metadata.json")
+        env["FIXTURE_HOOK_LOG"] = str(self.hook_log)
+        return env
+
+    def build(self, *apps: str, no_tar: bool = True) -> subprocess.CompletedProcess[str]:
+        self.write_suite()
+        cmd = ["bash", str(self.root / "scripts/build/build.sh")]
+        for app in apps:
+            cmd += ["--app", app]
+        if no_tar:
+            cmd.append("--no-tar")
+        return run(cmd, self.root, self.env())
+
+    def bundle(self, version: str = "0.1.0") -> Path:
+        return self.root / "dist/linux" / f"warp-suite-{version}-linux"
+
+
+class BuildScriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = BuildFixture()
+        self.addCleanup(shutil.rmtree, self.fixture.root, ignore_errors=True)
+
+    def test_stages_every_bin_share_payload_hook_and_gui_exec(self) -> None:
+        fx = self.fixture
+        fx.add_app(
+            "app-new",
+            "fixture-pkg",
+            ["fixture-cli", "fixture-gui"],
+            gui_bin="fixture-gui",
+            icon_prefix="fixtureicon",
+            hook="scripts/hook.sh",
+            share={"fixture/data.txt": "static payload\n"},
+        )
+        fx.add_app("app-old", "fixture-old", ["fixture-old"], icon_prefix="fixtureold")
+        fx.add_app("app-skip", "fixture-skip", ["fixture-skip"], linux_skip=True)
+
+        result = fx.build("app-new", "app-old", "app-skip")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipped on Linux", result.stdout)
+
+        bundle = fx.bundle()
+        # Every bin target is staged, not just the first.
+        for binary in ("fixture-gui", "fixture-cli", "fixture-old"):
+            path = bundle / "bin" / binary
+            self.assertTrue(path.is_file(), path)
+            self.assertTrue(os.access(path, os.X_OK), path)
+        self.assertFalse((bundle / "bin/fixture-skip").exists())
+
+        # gui_bin, not the first bin, appears in the desktop entry Exec=.
+        new_desktop = (bundle / "applications/app-new.desktop").read_text()
+        self.assertIn("Exec=__WARP_SUITE_BIN__/fixture-gui\n", new_desktop)
+        old_desktop = (bundle / "applications/app-old.desktop").read_text()
+        self.assertIn("Exec=__WARP_SUITE_BIN__/fixture-old\n", old_desktop)
+
+        # Static share/ payload and hook output both land in bundle/share/.
+        self.assertEqual((bundle / "share/fixture/data.txt").read_text(), "static payload\n")
+        self.assertTrue((bundle / "share/fixture/fcitx5/libfixture.so").is_file())
+        self.assertTrue((bundle / "share/fixture/fcitx5/fixture.conf").is_file())
+        self.assertTrue((bundle / "share/fixture/LICENSE").is_file())
+        hook_calls = fx.hook_log.read_text().splitlines()
+        self.assertEqual(hook_calls, [str(bundle.resolve())])
+
+        # Icons and the installer are present; skipped apps do not build.
+        self.assertTrue((bundle / "icons/hicolor/16x16/apps/fixtureicon.png").is_file())
+        self.assertTrue((bundle / "icons/hicolor/scalable/apps/fixtureicon.svg").is_file())
+        self.assertTrue((bundle / "icons/hicolor/32x32/apps/fixtureold.png").is_file())
+        self.assertTrue(os.access(bundle / "bundle-install.sh", os.X_OK))
+        self.assertNotIn("fixture-skip", fx.cargo_log.read_text())
+        revisions = (bundle / "REVISIONS.txt").read_text()
+        self.assertIn("app-new ", revisions)
+        self.assertIn("app-old ", revisions)
+        self.assertNotIn("app-skip", revisions)
+
+    def test_missing_hook_is_a_named_failure(self) -> None:
+        fx = self.fixture
+        app_dir = fx.add_app(
+            "app-new", "fixture-pkg", ["fixture-gui"], gui_bin="fixture-gui", hook="scripts/missing.sh"
+        )
+        (app_dir / "scripts/missing.sh").unlink(missing_ok=True)
+        result = fx.build("app-new")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("linux_extra_build hook 'scripts/missing.sh' is missing or not executable", result.stderr)
+
+    def test_failing_hook_message_is_propagated(self) -> None:
+        fx = self.fixture
+        fx.add_app(
+            "app-new",
+            "fixture-pkg",
+            ["fixture-gui"],
+            gui_bin="fixture-gui",
+            hook="scripts/hook.sh",
+            hook_body='#!/usr/bin/env bash\necho "hook: missing dependency: cmake" >&2\nexit 1\n',
+        )
+        result = fx.build("app-new")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing dependency: cmake", result.stderr)
+
+    def test_gui_bin_must_be_a_bin_target(self) -> None:
+        fx = self.fixture
+        fx.add_app("app-new", "fixture-pkg", ["fixture-gui"], gui_bin="not-a-bin")
+        result = fx.build("app-new")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("gui_bin 'not-a-bin' is not a bin target", result.stderr)
+
+    def test_no_bin_target_fails(self) -> None:
+        fx = self.fixture
+        fx.add_app("app-new", "fixture-pkg", [])
+        result = fx.build("app-new")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no bin target", result.stderr)
+
+
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("pwsh"),
+    "build.ps1 execution needs PowerShell (pwsh) on this host",
+)
+class PowerShellBuildSkipTest(unittest.TestCase):
+    """Runs build.ps1 -DryRun with a fixture app that sets windows_skip."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="suite-build-ps-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        copy_script("scripts/build/build.ps1", self.root)
+        copy_script("scripts/meta/manifest.py", self.root)
+        write(
+            self.root / "scripts/meta/version.py",
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "print(json.dumps({'version': '0.1.0', 'commit': 'abc1234', "
+            "'channel': 'dev', 'released': ''}))\n",
+            0o755,
+        )
+        write(
+            self.root / "suite.toml",
+            '[suite]\nversion = "0.1.0"\n\n[kits]\ntag = "kits-v0.0.1"\n\n'
+            '[apps.app-linux]\nrepo = "example/app-linux"\ntag = "v1.0.0"\n\n'
+            '[apps.app-normal]\nrepo = "example/app-normal"\ntag = "v1.0.0"\n',
+        )
+        write(
+            self.root / "apps/app-linux/app.toml",
+            '[app]\npackage = "app-linux"\nwindows_skip = true\nicon_prefix = "applinux"\n',
+        )
+        write(
+            self.root / "apps/app-normal/app.toml",
+            '[app]\npackage = "app-normal"\nicon_prefix = "appnormal"\n',
+        )
+        write(self.root / "Cargo.toml", "# fixture\n")
+        bin_dir = self.root / "winbin"
+        bin_dir.mkdir()
+        write(
+            bin_dir / "cargo",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if 'metadata' in sys.argv:\n"
+            "    print(json.dumps({'target_directory': str(__import__('pathlib').Path(__file__)"
+            ".resolve().parent.parent / 'target'), 'packages': [\n"
+            "        {'name': 'app-normal', 'targets': [{'name': 'app-normal', 'kind': ['bin']}]},\n"
+            "        {'name': 'app-linux', 'targets': [{'name': 'app-linux', 'kind': ['bin']}]},\n"
+            "    ]}))\n",
+            0o755,
+        )
+        self.env = os.environ.copy()
+        self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
+
+    def run_ps1(self, app: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            [
+                "pwsh",
+                "-NoLogo",
+                "-NoProfile",
+                "-File",
+                str(self.root / "scripts/build/build.ps1"),
+                "-App",
+                app,
+                "-DryRun",
+            ],
+            self.root,
+            self.env,
+        )
+
+    def test_windows_skip_skips_only_the_declared_app(self) -> None:
+        skipped = self.run_ps1("app-linux")
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertIn("skipped on Windows (windows_skip = true)", skipped.stdout)
+        self.assertNotIn("cargo build", skipped.stdout)
+
+        normal = self.run_ps1("app-normal")
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertNotIn("skipped on Windows", normal.stdout)
+        self.assertIn("+ cargo build --release -p app-normal", normal.stdout)
+
+
+# ---------------------------------------------------------------------------
+# suite-assemble.sh + bundle-install.sh fixture
+
+
+def add_tar(path: Path, top: str, files: dict[str, tuple[str, int]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tar:
+        for rel, (content, mode) in files.items():
+            info = tarfile.TarInfo(f"{top}/{rel}")
+            data = content.encode("utf-8")
+            info.size = len(data)
+            info.mode = mode
+            tar.addfile(info, __import__("io").BytesIO(data))
+
+
+def add_zip(path: Path, files: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        for rel, content in files.items():
+            archive.writestr(rel, content)
+
+
+class AssembleFixture:
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="suite-assemble-"))
+        copy_script("scripts/build/suite-assemble.sh", self.root)
+        copy_script("scripts/meta/manifest.py", self.root)
+        copy_script("scripts/deploy/bundle-install.sh", self.root)
+        for rel in (
+            "scripts/deploy/bundle-install.ps1",
+            "scripts/deploy/bundle-uninstall.ps1",
+            "scripts/deploy/install.cmd",
+            "scripts/deploy/uninstall.cmd",
+            "scripts/deploy/README-windows.txt",
+        ):
+            dest = self.root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dest)
+        write(
+            self.root / "suite.toml",
+            '[suite]\nversion = "0.9.0"\n\n[kits]\ntag = "kits-v0.0.1"\n\n'
+            '[apps.app-new]\nrepo = "example/app-new"\ntag = "v1.1.0"\n\n'
+            '[apps.app-old]\nrepo = "example/app-old"\ntag = "v1.0.0"\n',
+        )
+        self.artifacts = self.root / "artifacts"
+        self.out = self.root / "out"
+        new_files = {
+            "bin/app-new": ("#!/bin/sh\necho new\n", 0o755),
+            "bin/app-new-cli": ("#!/bin/sh\necho new-cli\n", 0o755),
+            "applications/app-new.desktop": (
+                "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/app-new\n",
+                0o644,
+            ),
+            "icons/hicolor/16x16/apps/new.png": ("newpng", 0o644),
+            "share/fixture/fcitx5/libfixture.so": ("library", 0o644),
+            "share/fixture/fcitx5/fixture.conf": ("conf", 0o644),
+            "share/fixture/LICENSE": ("MIT licence\n", 0o644),
+            "share/fixture/NOTICE": ("MIT notice\n", 0o644),
+        }
+        old_files = {
+            "bin/app-old": ("#!/bin/sh\necho old\n", 0o755),
+            "applications/app-old.desktop": (
+                "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/app-old\n",
+                0o644,
+            ),
+            "icons/hicolor/16x16/apps/old.png": ("oldpng", 0o644),
+        }
+        add_tar(self.artifacts / "app-new/app-new-1.1.0-linux.tar.gz", "app-new-1.1.0-linux", new_files)
+        add_tar(self.artifacts / "app-old/app-old-1.0.0-linux.tar.gz", "app-old-1.0.0-linux", old_files)
+        add_zip(self.artifacts / "app-old/app-old-1.0.0-windows-x64.zip", {"app-old.exe": "exe"})
+
+    def assemble(self) -> subprocess.CompletedProcess[str]:
+        return run(
+            [
+                "bash",
+                str(self.root / "scripts/build/suite-assemble.sh"),
+                "--version",
+                "0.9.0",
+                "--artifacts",
+                str(self.artifacts),
+                "--out",
+                str(self.out),
+            ],
+            self.root,
+        )
+
+    def linux(self) -> Path:
+        return self.out / "linux/warp-suite-0.9.0-linux"
+
+
+class AssembleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = AssembleFixture()
+        self.addCleanup(shutil.rmtree, self.fixture.root, ignore_errors=True)
+
+    def test_merges_share_payloads_and_keeps_existing_layout(self) -> None:
+        result = self.fixture.assemble()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        linux = self.fixture.linux()
+
+        # Existing artifacts keep their bin/applications/icons layout.
+        self.assertTrue((linux / "bin/app-old").is_file())
+        self.assertTrue((linux / "bin/app-new").is_file())
+        self.assertTrue((linux / "bin/app-new-cli").is_file())
+        self.assertTrue((linux / "applications/app-new.desktop").is_file())
+        self.assertTrue((linux / "applications/app-old.desktop").is_file())
+        self.assertTrue((linux / "icons/hicolor/16x16/apps/new.png").is_file())
+        self.assertTrue((linux / "icons/hicolor/16x16/apps/old.png").is_file())
+
+        # The new app's share/ subtree, including its licence, is merged in.
+        self.assertEqual(
+            (linux / "share/fixture/fcitx5/libfixture.so").read_text(),
+            "library",
+        )
+        self.assertEqual((linux / "share/fixture/fcitx5/fixture.conf").read_text(), "conf")
+        self.assertEqual((linux / "share/fixture/LICENSE").read_text(), "MIT licence\n")
+        self.assertEqual((linux / "share/fixture/NOTICE").read_text(), "MIT notice\n")
+
+        # Combined REVISIONS semantics are unchanged.
+        self.assertEqual(
+            (linux / "REVISIONS.txt").read_text().splitlines(),
+            [
+                "suite 0.9.0 commit unknown channel dev",
+                "kits kits-v0.0.1",
+                "app app-new v1.1.0",
+                "app app-old v1.0.0",
+            ],
+        )
+        self.assertTrue(os.access(linux / "bundle-install.sh", os.X_OK))
+        self.assertTrue((self.fixture.out / "linux/warp-suite-0.9.0-linux.tar.gz").is_file())
+        sums = (self.fixture.out / "SHA256SUMS").read_text()
+        self.assertIn("linux/warp-suite-0.9.0-linux.tar.gz", sums)
+        self.assertIn("windows/warp-suite-0.9.0-windows-x64.zip", sums)
+        check = run(["sha256sum", "-c", "SHA256SUMS"], self.fixture.out)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+        # Windows merge still carries the app zip and the combined revisions.
+        windows_zip = self.fixture.out / "windows/warp-suite-0.9.0-windows-x64.zip"
+        with zipfile.ZipFile(windows_zip) as archive:
+            names = archive.namelist()
+            self.assertIn("warp-suite-0.9.0-windows-x64/apps/app-old/app-old.exe", names)
+            self.assertIn("warp-suite-0.9.0-windows-x64/REVISIONS.txt", names)
+
+    def test_missing_app_release_asset_fails(self) -> None:
+        shutil.rmtree(self.fixture.artifacts / "app-old")
+        result = self.fixture.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing downloaded release", result.stderr)
+
+
+class InstallerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = AssembleFixture()
+        self.addCleanup(shutil.rmtree, self.fixture.root, ignore_errors=True)
+        result = self.fixture.assemble()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.bundle = self.fixture.linux()
+        self.home = self.fixture.root / "home"
+        self.data_home = self.home / "xdg-data"
+        self.data_home.mkdir(parents=True)
+        write(self.home / ".warp/scribe/settings.json", '{"schema_version":1}\n')
+        write(self.data_home / "fixture/user-note.txt", "keep me\n")
+        self.env = os.environ.copy()
+        self.env["HOME"] = str(self.home)
+        self.env["XDG_DATA_HOME"] = str(self.data_home)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "xdg-config")
+        self.env.pop("WARP_SUITE_BIN", None)
+        self.env.pop("XDG_BIN_HOME", None)
+        self.record = self.data_home / "warp-suite/installed.txt"
+
+    def install(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return run(["bash", str(self.bundle / "bundle-install.sh"), *args], self.fixture.root, self.env)
+
+    def test_double_install_records_payload_then_uninstall_is_exact(self) -> None:
+        first = self.install()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        bin_root = self.home / ".local/bin"
+        for name in ("app-new", "app-new-cli", "app-old"):
+            path = bin_root / name
+            self.assertTrue(path.is_file(), path)
+            self.assertTrue(os.access(path, os.X_OK), path)
+        desktop = (self.data_home / "applications/app-new.desktop").read_text()
+        self.assertIn(f"Exec={bin_root}/app-new", desktop)
+        self.assertTrue((self.data_home / "icons/hicolor/16x16/apps/new.png").is_file())
+        payload = self.data_home / "fixture"
+        self.assertEqual((payload / "fcitx5/libfixture.so").read_text(), "library")
+        self.assertEqual((payload / "fcitx5/fixture.conf").read_text(), "conf")
+        self.assertEqual((payload / "LICENSE").read_text(), "MIT licence\n")
+        self.assertEqual((payload / "NOTICE").read_text(), "MIT notice\n")
+
+        recorded = self.record.read_text().splitlines()
+        self.assertEqual(len(recorded), len(set(recorded)))
+        for line in recorded:
+            self.assertTrue(Path(line).is_file(), line)
+            self.assertTrue(line.startswith(str(self.home)), line)
+            self.assertFalse(line.startswith("/usr"), line)
+        self.assertIn(str(payload / "LICENSE"), recorded)
+        self.assertIn(str(payload / "fcitx5/fixture.conf"), recorded)
+        self.assertEqual(len(recorded), 11)
+
+        hashes_before = tree_hashes(self.home)
+        second = self.install()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.record.read_text().splitlines(), recorded)
+        self.assertEqual(tree_hashes(self.home), hashes_before)
+
+        uninstall = self.install("--uninstall")
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        for line in recorded:
+            self.assertFalse(Path(line).exists(), line)
+        self.assertFalse(self.record.exists())
+        self.assertFalse((payload / "fcitx5").exists())
+        # The unrecorded user file and the ~/.warp data are preserved.
+        self.assertEqual((payload / "user-note.txt").read_text(), "keep me\n")
+        self.assertEqual(
+            (self.home / ".warp/scribe/settings.json").read_text(), '{"schema_version":1}\n'
+        )
+
+    def test_uninstall_without_record_is_a_noop(self) -> None:
+        result = self.install("--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nothing recorded", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

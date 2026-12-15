@@ -8,7 +8,9 @@ reachable from this checkout.
 Usage:
   manifest.py list                 print one pinned app name per line
   manifest.py pin <app> <key>      print one field of [apps.<app>] in suite.toml
-  manifest.py get <app> <key>      print one field of apps/<app>/app.toml
+  manifest.py get <app> <key> [--default VALUE]
+                                   print one field of apps/<app>/app.toml,
+                                   or VALUE when the optional key is absent
 """
 
 import sys
@@ -43,7 +45,7 @@ def pin(name: str, key: str):
     return known[name][key]
 
 
-def get(name: str, key: str):
+def get(name: str, key: str, default: str | None = None, allow_missing: bool = False):
     known = app_names()
     if name not in known:
         sys.exit(f"suite.toml has no [apps.{name}] (known: {', '.join(known) or 'none'})")
@@ -52,6 +54,8 @@ def get(name: str, key: str):
         sys.exit(f"apps/{name}/app.toml is missing; run scripts/dev/link-apps.sh")
     data = tomllib.loads(path.read_text(encoding="utf-8")).get("app", {})
     if key not in data:
+        if allow_missing:
+            return "" if default is None else default
         sys.exit(f"apps/{name}/app.toml has no app.{key}")
     value = data[key]
     if isinstance(value, bool):
@@ -69,9 +73,13 @@ def main() -> None:
     if len(argv) == 3 and argv[0] == "pin":
         print(pin(argv[1], argv[2]))
         return
-    if len(argv) == 3 and argv[0] == "get":
-        print(get(argv[1], argv[2]))
-        return
+    if argv and argv[0] == "get":
+        if len(argv) == 3:
+            print(get(argv[1], argv[2]))
+            return
+        if len(argv) == 5 and argv[3] == "--default":
+            print(get(argv[1], argv[2], argv[4], allow_missing=True))
+            return
     sys.exit(__doc__)
 
 

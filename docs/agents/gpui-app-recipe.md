@@ -356,15 +356,32 @@ and the notes-store scan is one-shot behind a marker.
   `scripts/deploy/bundle-install.sh`. `scripts/build/build.sh` rewrites the desktop entry's
   `Exec=` line with the `__WARP_SUITE_BIN__` placeholder resolved at install
   time, so a `.desktop` file must keep that placeholder.
-- A shipped app lives in `apps/<name>/` and gets an `[apps.<name>]` section in
-  `apps.toml` only when it needs non-default build knobs (`package`,
-  `linux_build`, `linux_skip`, `icon_prefix`, `scalable_svg`); it documents its
+- A shipped app lives in `apps/<name>/` and carries build knobs in its own
+  `app.toml` (`package`, `linux_build`, `linux_skip`, `linux_extra_build`,
+  `gui_bin`, `windows_skip`, `icon_prefix`, `scalable_svg`); it documents its
   contracts under *Cross-app contracts* in the suite README and carries its own
   `AGENTS.md`; the suite-wide rules are in the root `AGENTS.md` and the deep
-  guides live in `docs/agents/`.
+  guides live in `docs/agents/`. Existing apps may omit the optional keys;
+  the build scripts fall back to the package name / first bin and never install
+  a hook's output system-wide.
+- **Multi-bin apps, payloads and build hooks.** `scripts/build/build.sh` stages
+  every bin target of a package; `gui_bin` selects which one the desktop entry
+  launches (`Exec=__WARP_SUITE_BIN__/<gui_bin>`), instead of depending on bin
+  order. An app may ship a top-level `share/` tree; it is merged into the
+  bundle's `share/` and installed to `~/.local/share/<path>`, licences included.
+  An app whose Linux build needs an extra step (a CMake addon, generated data)
+  declares `linux_extra_build = "scripts/<hook>"`; the suite build invokes that
+  hook with the bundle root and the hook stages files under the bundle only.
+  `build.sh` never silently omits a declared hook: a missing or failing hook
+  stops the build with its diagnostic. Linux bundle prerequisites for such a
+  hook are CMake plus the headers it builds against (Warp Scribe's fcitx5
+  addon: fcitx5 5.1.x development headers). A clean kit-only/CI build that does
+  not request that app does not run the hook.
 - Windows builds an installer only when `packaging/windows/<app>.iss` exists;
   without one, `build.ps1` ships a portable zip. A Windows-only app sets
-  `linux_skip = true` (see `apps/warp-snapit` in `apps.toml`).
+  `linux_skip = true` (see `apps/warp-snapit` in its `app.toml`); a Linux-only
+  app sets `windows_skip = true` and the local Windows build reports it as
+  skipped instead of failing. Neither flag affects the other platform's build.
 - Linux system tray: `ksni` with `blocking`/`async-io` features
   (`KwmSwitcher/src/tray.rs`, outside the suite).
 - Autostart: FreeDesktop `.desktop` entry in the user autostart dir

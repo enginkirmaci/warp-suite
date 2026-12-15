@@ -80,7 +80,10 @@ Every warp app installs the same way, in one bundle:
 - **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
   [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
   it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
-  and icons to `~/.local/share`; everything is per-user, no root needed.
+  and icons to `~/.local/share`, and an app's bundled `share/<path>` payload to
+  `~/.local/share/<path>` (with its licence, when the payload carries one).
+  Everything is per-user, no root needed. Uninstall removes exactly the
+  recorded files and leaves user data (for example any `~/.warp` state) alone.
 - **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
   and run `install.cmd`. It installs under
   `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
@@ -136,6 +139,17 @@ scripts/deploy/deploy.sh --local          # build, then install into ~/.local
 scripts/deploy/deploy.sh --uninstall      # remove exactly what it installed
 ```
 
+The Linux build needs the GPUI development packages (Wayland, xkbcommon,
+Vulkan and Fontconfig headers), `jq`, `python3` and `tar`/`gzip`. An app whose
+`app.toml` declares `linux_extra_build` also needs that hook's prerequisites at
+build time — CMake plus whatever headers the hook builds against. For Warp
+Scribe's fcitx5 addon that is the fcitx5 5.1.x development package set (for
+example `cmake g++ fcitx5-modules-dev libfcitx5core-dev libfcitx5utils-dev
+libfcitx5config-dev` on Ubuntu 24.04). The hook receives the bundle root and
+only stages files into the bundle; it never installs into system fcitx5
+directories. A requested build never silently omits a declared hook: a missing
+hook or dependency fails the build with the hook's diagnostic.
+
 ```powershell
 scripts\dev\link-apps.ps1          # junctions on Windows
 scripts\dev\refresh.ps1            # latest main, then a portable build (no installers)
@@ -175,7 +189,7 @@ Both builds default the version to `git describe --tags --always
 | `scripts/build/build.ps1` | Windows build: `dist/windows/` portable zips + Inno Setup installers |
 | `scripts/deploy/deploy.sh` | Linux install/uninstall: local bundle or published release |
 | `scripts/deploy/deploy.ps1` | Windows install/uninstall: portable locally, the combined ZIP from a release |
-| `scripts/deploy/bundle-install.sh` | runs inside an extracted bundle; installs into `~/.local` and records what it wrote |
+| `scripts/deploy/bundle-install.sh` | runs inside an extracted bundle; installs binaries, desktop entries, icons and `share/` payloads into `~/.local` and records what it wrote; `--uninstall` removes exactly those paths |
 | `install.sh` | shim over `scripts/deploy/deploy.sh` for the documented one-liner |
 | `.github/workflows/suite-release.yml` | the combined release pipeline |
 
@@ -316,10 +330,17 @@ together. When one changes, update the other side in the **same** commit.
 3. Run `scripts/dev/link-apps.sh`; `apps/<name>` appears next to the others.
 4. Document its contracts in [Cross-app contracts](#cross-app-contracts).
 
-The app's `app.toml` carries the build knobs (`package`, `linux_skip`,
-`icon_prefix`, `scalable_svg`); both suite build scripts read it through the
-symlink. Windows compiles an installer only when
-`packaging/windows/<app>.iss` exists.
+The app's `app.toml` carries the build knobs (`package`, `linux_build`,
+`linux_skip`, `linux_extra_build`, `gui_bin`, `windows_skip`, `icon_prefix`,
+`scalable_svg`); both suite build scripts read it through the symlink and
+existing apps may omit the optional keys. Linux stages **every** bin target of
+the package, merges the app's top-level `share/` payload into the bundle's
+`share/` tree, and runs `linux_extra_build` with the bundle root when declared.
+`gui_bin` names the binary in the desktop entry's `Exec=` line (default: the
+package-named bin, else the first bin). `windows_skip = true` skips a
+Linux-only app on the local Windows build without failing it; it never skips a
+Linux build. `linux_skip = true` does the reverse for a Windows-only app.
+Windows compiles an installer only when `packaging/windows/<app>.iss` exists.
 
 ## Notes
 

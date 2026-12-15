@@ -142,6 +142,19 @@ foreach ($name in $appNames) {
     if (-not $package) { $package = $name }
     Write-Host "== $name"
 
+    # Linux-only apps can declare windows_skip = true in app.toml until their
+    # Windows slice exists. This never affects the Linux build.
+    $skipResult = Invoke-Python @($manifest, 'get', $name, 'windows_skip', '--default', 'false')
+    $skipValue = if ($skipResult.Code -eq 0) {
+        "$($skipResult.Lines | Select-Object -Last 1)".Trim().ToLowerInvariant()
+    } else {
+        'false'
+    }
+    if ($skipValue -eq 'true') {
+        Write-Host '   skipped on Windows (windows_skip = true)'
+        continue
+    }
+
     $meta = & cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $meta) { throw "cargo metadata failed at $root" }
 

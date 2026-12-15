@@ -67,6 +67,14 @@ for app in $apps; do
         if [ -d "$top/bin" ]; then cp -a "$top/bin/." "$linux/bin/"; fi
         if [ -d "$top/applications" ]; then cp -a "$top/applications/." "$linux/applications/"; fi
         if [ -d "$top/icons" ]; then cp -a "$top/icons/." "$linux/icons/"; fi
+        # Merge every app's share/ subtree (payloads, licences) instead of
+        # carrying only the fixed bin/applications/icons directories. Each
+        # app's subtree is merged in place, so a missing payload in one
+        # release never drops another app's files.
+        if [ -d "$top/share" ]; then
+            mkdir -p "$linux/share"
+            cp -a "$top/share/." "$linux/share/"
+        fi
     fi
 
     winzip="$(find "$dir" -maxdepth 1 -name '*-windows-x64.zip' -print -quit)"

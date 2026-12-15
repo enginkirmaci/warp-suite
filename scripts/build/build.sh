@@ -3,9 +3,10 @@
 # self-contained bundle:
 #
 #   dist/linux/warp-suite-<version>-linux/
-#     bin/                 the built binaries
+#     bin/                 every bin target of each selected app
 #     applications/        desktop entries (Exec=__WARP_SUITE_BIN__/<bin>)
 #     icons/hicolor/...    per-app hicolor icons (raster + scalable)
+#     share/               app share/ payloads and linux_extra_build hook output
 #     REVISIONS.txt        the suite commit, recorded per app and kit crate
 #     bundle-install.sh    installs the bundle into ~/.local
 #
@@ -103,6 +104,8 @@ while read -r app; do
     build_args="$(python3 "$here/../meta/manifest.py" get "$app" linux_build 2>/dev/null || true)"
     icon_prefix="$(python3 "$here/../meta/manifest.py" get "$app" icon_prefix 2>/dev/null || echo "$app")"
     svg_rel="$(python3 "$here/../meta/manifest.py" get "$app" scalable_svg 2>/dev/null || true)"
+    gui_bin="$(python3 "$here/../meta/manifest.py" get "$app" gui_bin --default "" 2>/dev/null || true)"
+    extra_build="$(python3 "$here/../meta/manifest.py" get "$app" linux_extra_build --default "" 2>/dev/null || true)"
 
     echo "== $app"
     # The suite is one workspace (root Cargo.toml), so builds run from the root
@@ -116,20 +119,37 @@ while read -r app; do
 
     meta="$(cd "$root" && cargo metadata --no-deps --format-version 1)"
     target_dir="$(jq -r '.target_directory' <<<"$meta")"
-    # The bin target may differ from the package name.
-    bin_name="$(jq -r --arg pkg "$package" \
-        '[.packages[] | select(.name == $pkg) | .targets[]
-          | select(.kind | index("bin")) | .name] | .[0]' <<<"$meta")"
-    if [ -z "$bin_name" ] || [ "$bin_name" = "null" ]; then
+    # Stage every bin target of the package; the target names may differ from
+    # the package name. gui_bin picks the one the desktop entry launches.
+    mapfile -t bin_names < <(jq -r --arg pkg "$package" \
+        '.packages[] | select(.name == $pkg) | .targets[]
+          | select(.kind | index("bin")) | .name' <<<"$meta")
+    if [ "${#bin_names[@]}" -eq 0 ]; then
         echo "$app (package $package) has no bin target" >&2; exit 1
     fi
 
-    install -m755 "$target_dir/release/$bin_name" "$bundle/bin/$bin_name"
+    for bin_name in "${bin_names[@]}"; do
+        if [ ! -f "$target_dir/release/$bin_name" ]; then
+            echo "$app: release binary missing: $target_dir/release/$bin_name" >&2; exit 1
+        fi
+        install -m755 "$target_dir/release/$bin_name" "$bundle/bin/$bin_name"
+    done
+
+    if [ -n "$gui_bin" ]; then
+        printf '%s\n' "${bin_names[@]}" | grep -qx "$gui_bin" || {
+            echo "$app: gui_bin '$gui_bin' is not a bin target (${bin_names[*]})" >&2
+            exit 1
+        }
+    elif printf '%s\n' "${bin_names[@]}" | grep -qx "$package"; then
+        gui_bin="$package"
+    else
+        gui_bin="${bin_names[0]}"
+    fi
     echo "$app ${suite_sha:-unknown}" >> "$bundle/REVISIONS.txt"
 
     desktop_src="$app_dir/packaging/linux/$app.desktop"
     [ -f "$desktop_src" ] || { echo "missing $desktop_src" >&2; exit 1; }
-    sed "s|^Exec=.*|Exec=__WARP_SUITE_BIN__/$bin_name|" "$desktop_src" \
+    sed "s|^Exec=.*|Exec=__WARP_SUITE_BIN__/$gui_bin|" "$desktop_src" \
         > "$bundle/applications/$app.desktop"
 
     # a missing or typo'd icon_prefix used to yield a silent iconless bundle;
@@ -147,6 +167,28 @@ while read -r app; do
     if [ -n "$svg_rel" ]; then
         install -Dm644 "$app_dir/$svg_rel" \
             "$bundle/icons/hicolor/scalable/apps/$icon_prefix.svg"
+    fi
+
+    # Static per-app payload (for example data files shipped with the app),
+    # merged into the shared bundle tree without dropping other apps' files.
+    if [ -d "$app_dir/share" ]; then
+        mkdir -p "$bundle/share"
+        cp -a "$app_dir/share/." "$bundle/share/"
+    fi
+
+    # The app-declared Linux extra build hook receives the bundle root. It runs
+    # for every requested local bundle (never silently omitted); a missing or
+    # failing hook stops the build with its own diagnostic.
+    if [ -n "$extra_build" ]; then
+        case "$extra_build" in
+            /*) hook_path="$extra_build" ;;
+            *) hook_path="$app_dir/$extra_build" ;;
+        esac
+        if [ ! -f "$hook_path" ] || [ ! -x "$hook_path" ]; then
+            echo "$app: linux_extra_build hook '$extra_build' is missing or not executable" >&2
+            exit 1
+        fi
+        (cd "$app_dir" && "$hook_path" "$bundle")
     fi
     built=$((built+1))
 done < <(printf '%s\n' "$known")

@@ -77,10 +77,25 @@ if [ "$mode" = uninstall ]; then
     if [ "$dry" = 1 ]; then
         echo "would remove:"; cat "$record"; exit 0
     fi
+    prune_payload_dirs() {
+        local path="$1"
+        case "$path" in
+            "$data_root"/applications/*|"$data_root"/icons/*) return 0 ;;
+            "$data_root"/*) ;;
+            *) return 0 ;;
+        esac
+        local dir
+        dir="$(dirname "$path")"
+        while [ "$dir" != "$data_root" ] && [ "$dir" != "/" ] && [ "$dir" != "." ]; do
+            rmdir "$dir" 2>/dev/null || break
+            dir="$(dirname "$dir")"
+        done
+    }
     removed=0
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         rm -f "$path" && removed=$((removed+1))
+        prune_payload_dirs "$path"
     done < "$record"
     rm -f "$record"
     rmdir "$data_root/warp-suite" 2>/dev/null || true

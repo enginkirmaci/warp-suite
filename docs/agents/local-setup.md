@@ -110,6 +110,15 @@ scripts/build/build.sh --app warp-notes    # one app
 scripts/build/kit-build.sh                 # kit release artifacts in dist/kits/
 ```
 
+`scripts/build/build.sh` stages every bin target of a package, any top-level
+`share/` payload, and runs an app's declared `linux_extra_build` hook with the
+bundle root. A hook's prerequisites belong to the Linux build: CMake plus the
+headers it compiles against (Warp Scribe's fcitx5 addon needs the fcitx5 5.1.x
+development headers, e.g. `cmake g++ fcitx5-modules-dev libfcitx5core-dev
+libfcitx5utils-dev libfcitx5config-dev` on Ubuntu 24.04). A missing or failing
+hook fails the requested build with its diagnostic; it is never silently
+skipped. The hook only stages into the bundle — no system install and no root.
+
 `scripts/dev/link-apps.sh --check` is the quick health check: it reports a missing
 target, a wrong link and a real directory separately.
 
