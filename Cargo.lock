@@ -8248,7 +8248,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.110"
+version = "0.1.111"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8269,7 +8269,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.110"
+version = "0.1.111"
 dependencies = [
  "serde",
  "serde_json",
@@ -8325,7 +8325,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.25"
+version = "0.1.42"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8349,7 +8349,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.25"
+version = "0.1.42"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8365,8 +8365,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
- "toml 0.8.23",
- "toml_edit 0.22.27",
  "tracing",
  "url",
  "warpui-kit-build",
@@ -8440,14 +8438,14 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8463,7 +8461,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -8475,7 +8473,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8489,7 +8487,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-picker"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -8498,7 +8496,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8517,7 +8515,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-worktree"
-version = "0.2.195"
+version = "0.2.196"
 dependencies = [
  "anyhow",
  "tempfile",

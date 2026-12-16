@@ -37,6 +37,10 @@ compatibility rules that must not drift.
 | `~/.warp/pomodoro/settings.json` | warp-pomodoro | versioned settings |
 | `~/.warp/pomodoro/history.json` | warp-pomodoro | versioned session history |
 | `~/.warp/pomodoro/state.json` | warp-pomodoro | regenerable live snapshot |
+| `~/.warp/scribe/settings.json` | warp-scribe | versioned settings |
+| `~/.warp/scribe/history.json` | warp-scribe | versioned transcript history with metadata |
+| `~/.warp/scribe/onboarding.json` | warp-scribe | onboarding completion marker |
+| `~/.warp/scribe/api-key` | warp-scribe | private API key (not JSON; mode `0600`) |
 | `~/.warp/ui.json` | warpui-kit-core | shared additive map |
 | `~/.warp/snapit/settings.json` | warp-snapit | versioned settings |
 | `~/.warp/snapit/excluded_applications.json` | warp-snapit | versioned exclusions |
@@ -243,6 +247,34 @@ and the `state.json` snapshot carry none of it.
 sessions are stored; the list is capped at the last 500. The seven-day counts
 in the station page come from `state.json`, never from parsing this file.
 
+## warp-scribe settings
+
+`~/.warp/scribe/settings.json` is versioned settings with `schema_version: 1`.
+Top level: `model` (`scribe_v3_live`), `language` (`auto`, or a 2–3 letter
+code), `commit` (`turn_prediction`, `vad` or `manual`),
+`vad_silence_threshold_secs` (2.5, 0.192–3.0), `keyterms` (≤100 terms,
+≤50 characters each, 1000 characters total), `secondary_languages` (≤10
+codes), `filter_background_audio`, `multilang_mode`,
+`keepalive_interval_ms` (0 or 500–10000), `reconnect_context`, `inject`
+(`auto`/`live`/`deferred`), `live_preedit`, `hold_live`, `commit_timeout_ms`
+(500, 100–5000), `clipboard` (`keep`/`restore`; restore is inert under the
+Approved Option A clipboard-only route), `paste_settle_ms` (250, reserved),
+`show_popup`, `tones`, `pause_media`, `max_session_secs` (600),
+`history`, `history_retention_days` (30, 1–3650),
+`history_retention_entries` (1000, 1–100000), `start_at_login`,
+`close_to_tray`, `reduce_motion` and internal `window_box`. Boolean values
+default true except `filter_background_audio`, `multilang_mode`,
+`reduce_motion` and the inert clipboard values; all are documented with their
+ranges in the app's `docs/configuration.md`. Unknown keys from a newer build
+survive a save; a newer `schema_version` is left untouched.
+
+`api-key` is a separate private key file (`0600`), never part of
+`settings.json`. `history.json` holds the versioned transcript text and
+metadata; `recordings/` holds only transient failed-take WAVs and is not user
+settings. Warp Scribe never reads or imports the old `omarchy-scribe`
+config/key/history/language files (owner decision, 2026-12-16); old installs
+are not a migration source.
+
 ## warp-station Pomodoro snapshot
 
 `~/.warp/pomodoro/state.json` is the app's live snapshot and Warp Station's
@@ -321,3 +353,6 @@ rewritten without them.
 - A cache is regenerable. The only user data an old cache owned was repo tags;
   the station importer lifts them into `repos.repo_tags` before the cache is
   rewritten.
+- Warp Scribe is self-contained: it has no importer and never reads old
+  `omarchy-scribe` data. Its settings/onboarding/history stay in
+  `~/.warp/scribe`; the API key is a separate `0600` file, not JSON.

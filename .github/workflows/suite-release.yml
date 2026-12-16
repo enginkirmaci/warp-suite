@@ -81,12 +81,14 @@ jobs:
             releases pinned in `suite.toml`; no app is rebuilt here.
 
             Linux: extract the tarball and run `bundle-install.sh`, or use
-            `./install.sh --release` from this repository.
+            `./install.sh --release` from this repository. Warp Scribe is
+            included with its fcitx5 addon payload; it is Linux-only in v0.1.
 
             Windows: extract `warp-suite-<version>-windows-x64.zip` and run
             `install.cmd`, or run the apps directly from the extracted
             `apps\` folder. The ZIP contains Warp Station, Warp Agent, Warp
-            Notes and Warp SnapIt plus a Start Menu setup and uninstaller.
+            Flow, Warp Notes, Warp Pomodoro and Warp SnapIt plus a Start Menu
+            setup and uninstaller. Warp Scribe is not in the Windows ZIP.
 
             `REVISIONS.txt` inside each package records the kit and app pins.
           files: |

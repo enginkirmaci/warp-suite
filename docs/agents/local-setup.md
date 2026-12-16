@@ -44,6 +44,7 @@ Two rules follow from the shared cache:
 ├── warp-flow/
 ├── warp-notes/
 ├── warp-pomodoro/
+├── warp-scribe/
 └── warp-snapit/
 ```
 
@@ -75,6 +76,7 @@ gh repo clone enginkirmaci/warp-station
 gh repo clone enginkirmaci/warp-agent
 gh repo clone enginkirmaci/warp-notes
 gh repo clone enginkirmaci/warp-pomodoro
+gh repo clone enginkirmaci/warp-scribe
 gh repo clone enginkirmaci/warp-snapit
 
 # 2. link the app checkouts into apps/, and each app's target/ at the cache
@@ -91,8 +93,8 @@ cargo metadata --no-deps --format-version 1 |
 ```
 
 Step 4 must list `warp-station`, `warp-station-core`, `warp-agent`,
-`warp-notes`, `warp-pomodoro`, `warp-snapit` and the seven `warpui-kit-*`
-crates.
+`warp-notes`, `warp-pomodoro`, `warp-scribe`, `warp-scribe-core`,
+`warp-snapit` and the seven `warpui-kit-*` crates.
 
 ## Daily commands
 

@@ -17,6 +17,7 @@ Currently in the suite:
 | warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on warp-agent's door (Rust/GPUI) |
 | warp-notes | [warp-notes](https://github.com/enginkirmaci/warp-notes) | Per-repo markdown notes with a live editor (Rust/GPUI) |
 | warp-pomodoro | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | Pomodoro focus timer with a live Station rail page, a countdown ring and a mini always-on-top card (Rust/GPUI) |
+| warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first Linux dictation at the cursor with a live overlay, History, Settings and an fcitx5 addon (Rust/GPUI) |
 
 The C#/.NET SnapIt repo ([enginkirmaci/SnapIt](https://github.com/enginkirmaci/SnapIt))
 stays excluded — the Rust port above is the suite's zone snapper.
@@ -104,6 +105,7 @@ from the assets under its `packaging/`.
 | [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
 | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
 | [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper (not in the Linux bundle) |
+| [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | the Linux dictation app: hold/toggle voice input, live overlay, History/re-paste, Settings/onboarding and the fcitx5 addon (Linux-only in v0.1; no Windows asset) |
 
 ## Install on a Linux machine
 
@@ -293,9 +295,12 @@ together. When one changes, update the other side in the **same** commit.
   settings; Warp Station keeps only `pomodoro.enable_pomodoro` and
   `pomodoro.executable`.
 - **Per-user layout** (`~/.warp`): every app's own data sits in its own
-  folder — `station/`, `agent/`, `notes/`, `pomodoro/` — beside the SnapIt settings in
-  `snapit/`, the shared `ui.json` at the root and one `logs/` for every
-  app's rolling file. Station and agent keep regenerable caches in
+  folder — `station/`, `agent/`, `notes/`, `pomodoro/`, `scribe/` — beside the
+  SnapIt settings in `snapit/`, the shared `ui.json` at the root and one
+  `logs/` for every app's rolling file. Warp Scribe keeps its versioned
+  `settings.json`, private `api-key` (`0600`), `history.json` and transient
+  `recordings/` under `scribe/`; it never imports the old `omarchy-scribe`
+  data. Station and agent keep regenerable caches in
   `<app>/cache/`; deleting one loses no user setting or repo tag. The notes
   store is user content, not app data, so it stays outside at `~/notes`.
   `warpui_kit_platform::paths` owns the tree and the startup migrations that

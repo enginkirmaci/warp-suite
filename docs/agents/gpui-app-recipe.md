@@ -7,6 +7,9 @@ one, with the headless-state-machine split and a loopback door another app
 reads). Everything below is conventions they already follow — match them rather
 than inventing variants. `apps/warp-snapit` is the exception: a Windows-only
 Win32 binary that does not link the kit and does not follow this recipe.
+`apps/warp-scribe` is the Linux-only specialist: a tray-first GPUI host over a
+headless `warp-scribe-core` crate, with a raw layer-shell overlay and an
+fcitx5 addon hook; its README and `AGENTS.md` own those specifics.
 
 The blocks build together on **gpui-kit 0.9.0 + gpui-pre `=0.3.11`** (the pins
 in this checkout) and pass the gates; `logging.rs` and `paths.rs` are thin
