@@ -161,7 +161,16 @@ pub fn menu_row(
     text_size: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    menu_row_inner(id, label, None, keys, destructive, text_size, on_click)
+    menu_row_inner(
+        id,
+        label,
+        None,
+        keys,
+        destructive,
+        true,
+        text_size,
+        on_click,
+    )
 }
 
 /// [`menu_row`] with the design's 16 px leading icon slot, for a menu whose
@@ -187,17 +196,26 @@ pub fn menu_row_with_icon(
         Some((glyph, ink)),
         keys,
         destructive,
+        true,
         text_size,
         on_click,
     )
 }
 
-fn menu_row_inner(
+/// The full row, shared with [`crate::actions::ActionSpec::menu_row`], which
+/// needs the disabled state the public wrappers do not take.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the row's id, label, glyph, keycap, tone, enabled flag, text size \
+              and action; the two public wrappers expose the common shapes"
+)]
+pub(crate) fn menu_row_inner(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     leading: Option<(&'static str, gpui::Rgba)>,
     keys: Option<SharedString>,
     destructive: bool,
+    enabled: bool,
     text_size: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -213,16 +231,18 @@ fn menu_row_inner(
         .py_1p5()
         .rounded_md()
         .text_size(px(text_size))
-        .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
         .when(destructive, |d| d.text_color(palette::DANGER))
         .when(!destructive, |d| d.text_color(palette::text()))
-        .hover(|s| s.bg(palette::HOVER))
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(|s| s.bg(palette::HOVER))
+        })
+        .when(!enabled, |d| d.opacity(0.45))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
+        .when(enabled, |d| d.on_click(on_click))
         .children(leading.map(|(glyph, ink)| {
             div()
                 .flex_shrink_0()

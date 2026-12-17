@@ -40,6 +40,7 @@
 
 pub mod a11y;
 pub mod about;
+pub mod actions;
 pub mod activity;
 pub mod bootstrap;
 pub mod controls;

@@ -77,6 +77,8 @@ pub fn key_for(key: &str, modifiers: Modifiers) -> Option<ListKey> {
         // not the plain activate the map owns
         "enter" if !modifiers.shift => Some(ListKey::Enter),
         "f10" if modifiers.shift => Some(ListKey::Menu),
+        // the dedicated Menu key (between Right Alt and Right Ctrl)
+        "menu" => Some(ListKey::Menu),
         _ => None,
     }
 }
@@ -190,6 +192,7 @@ mod tests {
         assert_eq!(key_for("right", plain()), Some(ListKey::Right));
         assert_eq!(key_for("enter", plain()), Some(ListKey::Enter));
         assert_eq!(key_for("f10", shift()), Some(ListKey::Menu));
+        assert_eq!(key_for("menu", plain()), Some(ListKey::Menu));
     }
 
     #[test]
