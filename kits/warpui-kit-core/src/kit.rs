@@ -9,7 +9,7 @@ use crate::palette::{self, AccentColors};
 use gpui::App;
 
 /// The window-chrome color the kit `sidebar` token paints (titlebar/sidebar).
-/// The clients disagree on the step — DevTools blends it into the page,
+/// The clients disagree on the step — Warp Station blends it into the page,
 /// warp-agent keeps it on the chrome step — so the caller names theirs.
 pub fn apply_kit_theme(
     accent: AccentColors,

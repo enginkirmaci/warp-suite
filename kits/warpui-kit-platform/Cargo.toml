@@ -28,7 +28,7 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-# the layout migrations are exercised against throwaway home directories
+# the notes helpers are exercised against throwaway store directories
 tempfile = { workspace = true }
 
 # WinRT toasts on Windows (Action Center): the crate wraps

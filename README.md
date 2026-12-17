@@ -282,7 +282,7 @@ together. When one changes, update the other side in the **same** commit.
   state on the sheet rather than as an error.
 - **SnapIt settings**: [warp-snapit](https://github.com/enginkirmaci/warp-snapit)
   and Warp Station read the same versioned snake_case `~/.warp/snapit`
-  `settings.json`/layouts. The old .NET-shaped files are importer input only;
+  `settings.json`/layouts. Older .NET-shaped files are not read or imported;
   `"x,y"` points and `"#AARRGGBB"` colours stay. Warp Station's
   `snapit.executable` setting names the Rust `warp-snapit.exe` (empty = the
   packaged exe next to the app), which is a portable-zip deliverable (no
@@ -295,10 +295,8 @@ together. When one changes, update the other side in the **same** commit.
   scope — the titlebar toggle and the global-search note hits ask for
   `--root` (the whole store), a repo's launcher pins its folder with
   `--repo` — plus `--note` when a hit names one. Standalone launches root at
-  the shared store; a store an older release kept in `~/.warp/notes` (or the
-  older `~/.devtools/notes`) moves to `~/notes` on whichever app runs first.
-  Missing warp-notes binary = the notes surfaces fail with a toast, nothing
-  else breaks.
+  the shared store. Missing warp-notes binary = the notes surfaces fail with
+  a toast, nothing else breaks.
 - **Pomodoro timer** (`~/.warp/pomodoro`):
   [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) owns
   `settings.json`, `history.json` and the live `state.json` snapshot, and while
@@ -327,12 +325,13 @@ together. When one changes, update the other side in the **same** commit.
   data. Station and agent keep regenerable caches in
   `<app>/cache/`; deleting one loses no user setting or repo tag. The notes
   store is user content, not app data, so it stays outside at `~/notes`.
-  `warpui_kit_platform::paths` owns the tree and the startup migrations that
-  adopt the older folders.
+  `warpui_kit_platform::paths` owns the tree. Older layouts are not adopted:
+  the apps read and write only these current folders.
 - **Settings and caches**: suite-owned JSON is versioned snake_case; the
-  contract and the importer rules are in
-  [`docs/agents/settings-schema.md`](docs/agents/settings-schema.md). Every app,
-  SnapIt included, imports its pre-versioning files once at the edge.
+  contract is in [`docs/agents/settings-schema.md`](docs/agents/settings-schema.md).
+  Every app, SnapIt included, reads only its current `schema_version`; a
+  pre-versioning or older document is not imported and falls back to
+  defaults.
 - **Shared text size and palette** (`~/.warp/ui.json`: `text_size` is `small`,
   `normal`, `large` or `larger` — the old `compact` spelling reads as normal —
   and `palette` is `copper`, `plum`, `pine`, `blue` or `gray`):

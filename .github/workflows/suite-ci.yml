@@ -92,6 +92,9 @@ jobs:
       - name: Documentation pointers
         run: python3 scripts/meta/check-docs.py
 
+      - name: Naming and migration residue
+        run: python3 scripts/meta/check-residue.py
+
       - name: Icon names
         # Each app ships its own icon set, so one file name is five apps'
         # namespace and nothing fails when two of them drift apart. This is

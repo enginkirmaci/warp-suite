@@ -2,24 +2,27 @@
 
 Status: the contract for the versioned snake_case settings layer. The code is
 authoritative for defaults; this file records the names, ownership and
-compatibility rules that must not drift.
+current-schema rules that must not drift.
 
 ## Store contract
 
 - Every warp-suite-owned JSON file is one object with a top-level
   `"schema_version": 1`.
 - `warpui_kit_platform::config::Store<T>` reads/writes a typed document:
-  atomic replace, optional sidecar lock, version check. A newer version is
-  left untouched; an older or unversioned one is importer input.
+  atomic replace, optional sidecar lock, version check. Only the current
+  `schema_version` is read; a newer version is left untouched, and an older or
+  unversioned one is unsupported. The app falls back to its defaults, logs
+  internally and leaves the file untouched.
 - `warpui_kit_platform::config::SharedDoc` owns the shared `~/.warp/ui.json`:
-  read-modify-write, unknown keys preserved, sidecar lock.
+  read-modify-write, unknown keys preserved, sidecar lock, and the same
+  current-version-only read.
 - Settings and UI state tolerate unknown keys, so a file a newer build wrote
   still loads in an older one, and `Store::preserving_unknown` carries the
   keys the older build does not know through its next save: switching between
   two builds never drops a section. Caches write exactly what they hold and
   lose no user state. warp-snapit stays strict (see [SnapIt](#snapit)).
 - `KeyMap<V>` is a transparent map whose keys are user data (session ids,
-  folder paths, monitor names). No casing pass may rewrite those keys.
+  folder paths, monitor names). Its keys are never rewritten.
 - File names are lowercase and have no `.cache` suffix.
 
 ## Files
@@ -49,8 +52,8 @@ compatibility rules that must not drift.
 `~/.warp` is the per-user home on both platforms. On Windows it is
 `%USERPROFILE%\.warp` (the kit paths and Warp Scribe resolve `USERPROFILE`
 before `HOME`, so a POSIX-style `HOME` inherited from Git Bash does not move
-the tree); the folder names, JSON schemas and no-import rules below are the
-same. Private directories and files use an owner-only protected DACL on
+the tree); the folder names, JSON schemas and current-only loading rules below
+are the same. Private directories and files use an owner-only protected DACL on
 Windows where Linux uses `0700`/`0600` mode bits. Warp Scribe's Windows slice
 stores its API key as a current-user DPAPI blob with application entropy under
 that same `scribe/` folder; the file is not plaintext and a foreign or corrupt
@@ -139,9 +142,7 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   are gated by `auto_advance`; `watch_in_background` only continues a follow
   that is already armed. Nothing here creates, pushes or merges on its own.
 - `notifications`: `enabled` (true), `only_when_unfocused` (true),
-  `errors` (true), `action_confirmations` (true), `pipelines` (true), and the retired
-  `fetch_summaries` (true; kept so older files parse, no longer shown — the
-  bulk fetch pass it summarized is gone).
+  `errors` (true), `action_confirmations` (true), `pipelines` (true).
 - `layout`: `pane_widths` ({}), the workbench list columns the user dragged,
   keyed `work_list`, `files_rail`, `commits_list`, `commit_files`,
   `changes_files`, `history_list` and `commit_rail`, in layout pixels. A
@@ -173,8 +174,8 @@ passes answer again.
 
 `schema_version`, `harnesses` (map keyed by harness id; each entry
 `{"enabled": bool, "executable": string}`), `default_harness` (`opencode`),
-`opencode_executable` (`opencode`), `dsh_executable` (`dsh`), `default_model`, `default_variant`,
-`default_variant_highest`, `default_agent`, `auto_allow_always`,
+`default_model`, `default_variant`, `default_variant_highest`,
+`default_agent`, `auto_allow_always`,
 `auto_allow_instant`, `auto_allow_default_min_seconds`,
 `auto_allow_default_max_seconds`, `auto_allow_away_min_seconds`,
 `auto_allow_away_max_seconds`, `server_idle_stop_minutes`,
@@ -184,8 +185,6 @@ passes answer again.
 
 - The harness map is the live setting. `opencode` and `dsh` start enabled,
   `opencode-v2` starts disabled; executables default per registry descriptor.
-  The old `opencode_executable`/`dsh_executable` fields are kept in sync for
-  older readers and are the migration input when the map is absent.
 - At least one usable backend (`opencode`/`dsh`) stays enabled; the default
   harness falls back to the first enabled one. A newer reader adds a missing
   registry entry instead of failing the whole file.
@@ -196,7 +195,7 @@ passes answer again.
 
 `schema_version`, `pins` (`KeyMap<bool>`), `favorites` (`KeyMap<bool>`),
 `workspaces[]`, `active_workspace`, `model`, `variant`, `agent`, `folder`,
-`auto_allow_always`, `sidebar_width`, `sidebar_visible`, `drafts`
+`sidebar_width`, `sidebar_visible`, `drafts`
 (`KeyMap<String>`), `mcp_disabled_workspaces` (`Vec<String>`),
 `harness_by_session` (`KeyMap<"opencode"|"opencode-v2"|"dsh">`),
 `deleted_sessions`.
@@ -214,9 +213,8 @@ persisted.
 
 `schema_version`, `models[]`: `key`, `harness`, `variants`, `context_limit`.
 The harness is part of the identity (`(harness, key)`), because the catalogs
-overlap on model names. The released flat `["provider/model"]` list is importer
-input only and reads as opencode entries. Disabled harness entries stay on
-disk but out of the pickers.
+overlap on model names. A flat `["provider/model"]` list is not read. Disabled
+harness entries stay on disk but out of the pickers.
 
 ## warp-notes settings
 
@@ -287,7 +285,7 @@ owner-only ACL protects a current-user DPAPI blob), never part of
 text and metadata; `recordings/` holds only transient failed-take WAVs and is
 not user settings. Warp Scribe never reads or imports the old
 `omarchy-scribe` config/key/history/language files (owner decision,
-2026-12-16); old installs are not a migration source.
+2026-12-16); old files are not read.
 
 ## warp-station Pomodoro snapshot
 
@@ -303,7 +301,8 @@ the app cannot rebuild from its settings and history.
 
 `schema_version`, `text_size` (`small`/`normal`/`large`/`larger`), `palette`
 (`copper`/`plum`/`pine`/`blue`/`gray`), plus any key another app owns. A writer
-changes only its own key and preserves the rest.
+changes only its own key and preserves the rest. Only the current
+`schema_version` is read; an unversioned or older file is not adopted.
 
 ## SnapIt
 
@@ -335,38 +334,29 @@ matching entry means the first layout by name, so adding a layout file does not
 select it. Layouts are read once at startup, so a change needs a companion
 restart.
 
-The old .NET-shaped `Settings.json`, `ExcludedApplicationSettings.json` and
-PascalCase layouts are importer input. They are read once, rewritten native,
-and the old file is retired. Warp Station's layout preview reads both shapes
-so it works before warp-snapit has run after an upgrade.
+Only the native snake_case `Settings.json`, `ExcludedApplicationSettings.json`
+and layouts are read. Older .NET-shaped files and retired keys are not
+imported, converted or stripped. Warp Station's layout preview reads the
+native snake_case shape too.
 
 warp-snapit's native documents are the one strict settings shape left
 (`deny_unknown_fields`), so a mistyped key is reported instead of ignored; its
-readers in Warp Station stay tolerant. The keys the schema has retired —
-`Version`, `EnableKeyboard`, `Keyboard`, `ShowMainWindow`, `AppTheme`, the four
-move shortcuts and the two layout shortcuts, `IsVersion3000MessageShown`,
-`CheckForNewVersion`, `RunAsAdmin` and `MouseHoverAnimation` — are stripped
-before the strict parse, so an older or .NET-era file still loads and is
-rewritten without them.
-## Import rules
+readers in Warp Station stay tolerant.
 
-- `SettingsService::at`, `AppSettings::load`, `UiState::load`,
-  `UiPrefs::load` import a pre-versioning file once and then write the
-  versioned file.
-- The importer renames old keys with `config::snake_key`, skips opaque maps,
-  applies the explicit field renames (`OpenCode` -> `opencode`,
-  `FontScale` -> `text_size`, `McpDisabled` -> `mcp_disabled_workspaces`, …)
-  and drops retired fields.
-- The live store never normalizes keys. A file with a newer
+## Loading rules
+
+- `SettingsService::at`, `AppSettings::load`, `UiState::load`, `UiPrefs::load`
+  read only a document at the current `schema_version`. There is no importer:
+  a pre-versioning, older, non-object or malformed document is not read, the
+  app logs internally and falls back to defaults (or an empty cache), and the
+  file is left untouched.
+- The live store never normalizes or renames keys. A file with a newer
   `schema_version` is left alone and the app falls back to defaults.
 - A preserving save carries the keys this build's type does not know, but only
   from a file at the store's own `schema_version` — one build's file, so the
-  next older build to save keeps it whole. An unversioned or older file is
-  importer input instead: its keys are translated, and the ones the importer
-  did not carry over (the legacy `Repos` object, a retired field) stay gone.
-- A cache is regenerable. The only user data an old cache owned was repo tags;
-  the station importer lifts them into `repos.repo_tags` before the cache is
-  rewritten.
+  next older build to save keeps it whole.
+- Caches are regenerable: an unsupported cache document reads as empty or
+  missing and is rewritten on the next save.
 - Warp Scribe is self-contained: it has no importer and never reads old
   `omarchy-scribe` data. Its settings/onboarding/history stay in
   `~/.warp/scribe` (on Windows `%USERPROFILE%\.warp\scribe`); the API key is a

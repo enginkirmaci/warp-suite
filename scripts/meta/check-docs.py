@@ -35,8 +35,9 @@ APPS = ROOT / "apps"
 # title (`[x](path "title")`) still resolves on its path.
 LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
 
-# A link that is not a path: a URL, a mailto, or a same-page anchor.
-EXTERNAL = ("http://", "https://", "mailto:", "#")
+# A link that is not a path: a URL, a mailto, a javascript: example, or a
+# same-page anchor.
+EXTERNAL = ("http://", "https://", "mailto:", "javascript:", "#")
 
 # The repositories whose prose is checked: the suite plus every linked app.
 SUITE = ROOT

@@ -81,9 +81,6 @@ fn write_text_size(file: &Path, size: &str) -> std::io::Result<()> {
 }
 
 fn adopt_from(file: Option<&Path>, legacy: Option<&str>) {
-    if let Some(file) = file {
-        let _ = SharedDoc::new(file).ensure_version();
-    }
     let saved = file.and_then(read_text_size);
     let size = saved.or(legacy.map(|size| fonts::normalize_font_scale(Some(size))));
     if let (None, Some(file), Some(size)) = (saved, file, size)
@@ -489,7 +486,7 @@ mod tests {
     fn concurrent_writers_keep_both_keys() {
         let file = scratch_file("concurrent");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "{}").unwrap();
+        fs::write(&file, r#"{"schema_version":1}"#).unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let writer = |key: &'static str,
                       value: &'static str,
@@ -517,7 +514,11 @@ mod tests {
     fn a_write_keeps_the_rest_of_the_file() {
         let file = scratch_file("keeps");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, r#"{"other": 1, "text_size": "normal"}"#).unwrap();
+        fs::write(
+            &file,
+            r#"{"schema_version":1,"other": 1, "text_size": "normal"}"#,
+        )
+        .unwrap();
 
         write_text_size(&file, fonts::FONT_LARGE).unwrap();
 
@@ -640,7 +641,6 @@ pub fn adopt_palette(legacy: Option<&str>) {
         }
         return;
     };
-    let _ = SharedDoc::new(&file).ensure_version();
     let saved = read_palette(&file);
     let key = saved.or_else(|| legacy.map(|k| palette::normalize_ramp(Some(k)).key));
     if let (None, Some(key)) = (saved, key)

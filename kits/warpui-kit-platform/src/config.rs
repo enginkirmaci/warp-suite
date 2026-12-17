@@ -6,8 +6,9 @@
 //! a sidecar lock. `SharedDoc` is the same contract for the shared `ui.json`,
 //! where several apps each own one key and must not drop the others.
 //!
-//! The store never rewrites keys. A file written by an older suite is an
-//! importer's input, not something the live store normalizes.
+//! The store never rewrites keys. Only the current `schema_version` is read;
+//! an older, unversioned or differently shaped document is an error, not an
+//! import source.
 //!
 //! A store that holds user settings can also be told to carry the keys its
 //! type does not know ([`Store::preserving_unknown`]): an older build then
@@ -31,85 +32,6 @@ pub const VERSION_KEY: &str = "schema_version";
 /// The schema version this build writes.
 pub const CURRENT_VERSION: u32 = 1;
 
-/// Normalize one legacy key to the new-app spelling. Brands stay one word
-/// (`GitHub` -> `github`, `OpenCode` -> `opencode`, `SnapIt` -> `snapit`);
-/// the rest splits on camel/Pascal boundaries (`AutoAllowMin` ->
-/// `auto_allow_min`). An already-snake key is returned unchanged.
-pub fn snake_key(key: &str) -> String {
-    if !key.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return key.to_string();
-    }
-    let key = key
-        .replace("VSCode", "Vscode")
-        .replace("OpenCode", "Opencode")
-        .replace("DeepSeek", "Deepseek")
-        .replace("SnapIt", "Snapit")
-        .replace("GitHub", "Github")
-        .replace("AzureDevOps", "AzureDevops");
-    let chars: Vec<char> = key.chars().collect();
-    let mut out = String::with_capacity(key.len() + 4);
-    for (index, ch) in chars.iter().enumerate() {
-        if !ch.is_ascii_uppercase() {
-            out.push(*ch);
-            continue;
-        }
-        let previous = index.checked_sub(1).map(|i| chars[i]);
-        let next = chars.get(index + 1).copied();
-        let boundary = index > 0
-            && (previous.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                || (previous.is_some_and(|c| c.is_ascii_uppercase())
-                    && next.is_some_and(|c| c.is_ascii_lowercase())));
-        if boundary {
-            out.push('_');
-        }
-        out.push(ch.to_ascii_lowercase());
-    }
-    out
-}
-
-/// Rename every object key under `value` with [`snake_key`]. Keys in
-/// `opaque` are renamed but their object values are not walked: those keys
-/// are user data (session ids, folder paths, monitor names).
-///
-/// Returns true when at least one key changed. A collision is refused
-/// (`Err`) so an importer never silently keeps one of two values.
-pub fn rename_legacy_keys(value: &mut Value, opaque: &[&str]) -> Result<bool, String> {
-    fn walk(value: &mut Value, opaque: &[&str], changed: &mut bool) -> Result<(), String> {
-        match value {
-            Value::Object(object) => {
-                let old = std::mem::take(object);
-                let mut renamed = Map::with_capacity(old.len());
-                for (key, mut child) in old {
-                    let next = snake_key(&key);
-                    if next != key {
-                        *changed = true;
-                    }
-                    if renamed.contains_key(&next) {
-                        return Err(format!("key collision: {key} and {next}"));
-                    }
-                    if !opaque.contains(&next.as_str()) {
-                        walk(&mut child, opaque, changed)?;
-                    }
-                    renamed.insert(next, child);
-                }
-                *object = renamed;
-                Ok(())
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, opaque, changed)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    let mut changed = false;
-    walk(value, opaque, &mut changed)?;
-    Ok(changed)
-}
-
 /// A versioned document failure.
 #[derive(Debug)]
 pub enum Error {
@@ -117,7 +39,7 @@ pub enum Error {
     Json(serde_json::Error),
     /// The document is not a JSON object.
     NotAnObject,
-    /// The document has no `schema_version` (a pre-versioning file).
+    /// The document has no `schema_version`.
     Unversioned,
     /// The document was written by an older schema.
     Older {
@@ -129,17 +51,6 @@ pub enum Error {
         found: u64,
         supported: u32,
     },
-}
-
-impl Error {
-    /// True when the file predates versioning or uses an older schema, so an
-    /// importer may translate it.
-    pub fn needs_import(&self) -> bool {
-        matches!(
-            self,
-            Error::Unversioned | Error::Older { .. } | Error::NotAnObject
-        )
-    }
 }
 
 impl fmt::Display for Error {
@@ -225,8 +136,7 @@ where
     /// a strict (`deny_unknown_fields`) type never gets past [`load`].
     ///
     /// Only a document at this store's own `schema_version` is carried: an
-    /// unversioned or older file is importer input, so its keys are the
-    /// importer's to translate and are not resurrected.
+    /// unversioned or older file is not read and has no keys to carry.
     ///
     /// [`load`]: Store::load
     pub fn preserving_unknown(mut self) -> Self {
@@ -238,23 +148,13 @@ where
         &self.path
     }
 
-    /// Load the document. A missing file is the type's default; an old or
-    /// unversioned file is an error so the caller can run its importer first.
+    /// Load the document. A missing file is the type's default; an older or
+    /// unversioned file is unsupported and returns an error.
     pub fn load(&self) -> Result<T, Error> {
         match fs::read_to_string(&self.path) {
             Ok(text) => self.parse(&text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
             Err(err) => Err(Error::Io(err)),
-        }
-    }
-
-    /// Load the document, falling back to the default when it is missing or
-    /// still in the pre-versioning shape. Corrupt JSON is still an error.
-    pub fn load_or_default(&self) -> Result<T, Error> {
-        match self.load() {
-            Ok(value) => Ok(value),
-            Err(err) if err.needs_import() => Ok(T::default()),
-            Err(err) => Err(err),
         }
     }
 
@@ -339,8 +239,7 @@ where
 
 /// Merge the keys the file at `path` holds but `next` does not into `next`.
 /// A missing, corrupt, non-object or differently versioned file carries
-/// nothing: the write is then exactly the typed document, which is what a
-/// first save and an importer's rewrite should be.
+/// nothing: the write is then exactly the typed document.
 fn carry_unknown_keys(path: &Path, version: u32, next: &mut Value) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
@@ -400,7 +299,7 @@ impl SharedDoc {
     }
 
     /// Load the map without the reserved version key. A missing file is an
-    /// empty map; a newer schema is an error, an older one is readable.
+    /// empty map; an unversioned, older or newer schema is an error.
     pub fn load(&self) -> Result<Map<String, Value>, Error> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
@@ -413,8 +312,17 @@ impl SharedDoc {
             Some(version) => version.as_u64().ok_or(Error::Unversioned)?,
             None => 0,
         };
+        if found == 0 {
+            return Err(Error::Unversioned);
+        }
         if found > u64::from(self.version) {
             return Err(Error::Newer {
+                found,
+                supported: self.version,
+            });
+        }
+        if found < u64::from(self.version) {
+            return Err(Error::Older {
                 found,
                 supported: self.version,
             });
@@ -485,25 +393,10 @@ impl SharedDoc {
             Ok(map)
         })
     }
-
-    /// Add the version key to an existing pre-versioning file without
-    /// changing any of its keys.
-    pub fn ensure_version(&self) -> Result<(), Error> {
-        if !self.path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&self.path)?;
-        let value: Value = serde_json::from_str(&text)?;
-        let object = value.as_object().ok_or(Error::NotAnObject)?;
-        if object.contains_key(VERSION_KEY) {
-            return Ok(());
-        }
-        self.save(&object.clone())
-    }
 }
 
 /// A map whose keys are user data (session ids, folder paths, monitor names).
-/// The transparent newtype documents that no casing pass may touch them.
+/// The transparent newtype documents that its keys are never rewritten.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct KeyMap<V>(pub BTreeMap<String, V>);
@@ -639,13 +532,12 @@ mod tests {
     }
 
     #[test]
-    fn unversioned_and_older_documents_need_an_importer() {
-        let dir = scratch("legacy");
+    fn unversioned_documents_are_unsupported() {
+        let dir = scratch("unversioned");
         let path = dir.join("settings.json");
         fs::write(&path, r#"{"name":"alpha"}"#).unwrap();
         let store = Store::<Doc>::new(path.clone());
         assert!(matches!(store.load(), Err(Error::Unversioned)));
-        assert!(store.load().unwrap_err().needs_import());
         fs::write(&path, r#"{"schema_version":0,"name":"alpha"}"#).unwrap();
         assert!(matches!(store.load(), Err(Error::Unversioned)));
         let _ = fs::remove_dir_all(&dir);
@@ -763,10 +655,10 @@ mod tests {
     }
 
     #[test]
-    fn a_preserving_store_does_not_resurrect_a_legacy_key() {
-        let dir = scratch("preserving-legacy");
+    fn a_preserving_store_does_not_carry_keys_from_an_unversioned_file() {
+        let dir = scratch("preserving-unversioned");
         let path = dir.join("settings.json");
-        fs::write(&path, r#"{"name":"alpha","Legacy":true}"#).unwrap();
+        fs::write(&path, r#"{"name":"alpha","Older":true}"#).unwrap();
 
         Store::<LaterDoc>::new(path.clone())
             .preserving_unknown()
@@ -775,8 +667,8 @@ mod tests {
 
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(
-            saved.get("Legacy").is_none(),
-            "an importer drops it: {saved}"
+            saved.get("Older").is_none(),
+            "an unversioned file is not carried: {saved}"
         );
         assert_eq!(saved[VERSION_KEY], 1);
         let _ = fs::remove_dir_all(&dir);
@@ -788,7 +680,7 @@ mod tests {
         let path = dir.join("ui.json");
         fs::write(
             &path,
-            r#"{"text_size":"small","palette":"blue","foreign":{"UPPER":1}}"#,
+            r#"{"schema_version":1,"text_size":"small","palette":"blue","foreign":{"UPPER":1}}"#,
         )
         .unwrap();
         let doc = SharedDoc::new(path.clone());
@@ -807,16 +699,16 @@ mod tests {
     }
 
     #[test]
-    fn shared_doc_adds_a_version_without_touching_keys() {
+    fn shared_doc_requires_the_current_version() {
         let dir = scratch("shared-version");
         let path = dir.join("ui.json");
         fs::write(&path, r#"{"text_size":"small","palette":"blue"}"#).unwrap();
         let doc = SharedDoc::new(path.clone());
-        doc.ensure_version().unwrap();
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved[VERSION_KEY], 1);
-        assert_eq!(saved["text_size"], "small");
-        assert_eq!(saved["palette"], "blue");
+        assert!(matches!(doc.load(), Err(Error::Unversioned)));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"text_size":"small","palette":"blue"}"#
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -843,41 +735,5 @@ mod tests {
         assert!(dir.join("a.txt.lock").is_file());
         assert!(!dir.join("a.json.lock").exists());
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn snake_key_keeps_brands_and_splits_the_rest() {
-        for (old, new) in [
-            ("GitHubExecutable", "github_executable"),
-            ("VSCodeProfile", "vscode_profile"),
-            ("OpenCode", "opencode"),
-            ("DeepSeek", "deepseek"),
-            ("SnapIt", "snapit"),
-            ("AzureDevOpsPat", "azure_devops_pat"),
-            (
-                "AutoAllowDefaultMinSeconds",
-                "auto_allow_default_min_seconds",
-            ),
-            ("DeactivedScreens", "deactived_screens"),
-            ("XButton1", "x_button1"),
-            ("text_size", "text_size"),
-        ] {
-            assert_eq!(snake_key(old), new, "{old}");
-        }
-    }
-
-    #[test]
-    fn renaming_skips_opaque_map_keys_and_refuses_collisions() {
-        let mut value = serde_json::json!({
-            "Pins": {"ses_UPPER": true},
-            "Workspaces": [{"Path": "/x"}]
-        });
-        let changed = rename_legacy_keys(&mut value, &["pins"]).unwrap();
-        assert!(changed);
-        assert_eq!(value["pins"]["ses_UPPER"], true);
-        assert_eq!(value["workspaces"][0]["path"], "/x");
-
-        let mut collision = serde_json::json!({"Name": 1, "name": 2});
-        assert!(rename_legacy_keys(&mut collision, &[]).is_err());
     }
 }

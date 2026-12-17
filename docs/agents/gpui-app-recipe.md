@@ -124,17 +124,13 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 
 fn main() {
-    // 1. legacy layout migrations first: they may move the folder logging
-    //    and settings live in (see `paths.rs` below)
-    // paths::migrate_legacy_layout();
-
-    // 2. logging next — everything after can log. Keep the guard in main
+    // 1. logging first — everything after can log. Keep the guard in main
     //    so the file stays open for the process lifetime.
     let _log_guard = logging::initialize();
-    // 3. panic hook so crashes reach the log
+    // 2. panic hook so crashes reach the log
     services::install_panic_hook();
 
-    // 4. single instance (when it makes sense): a live door owner takes the
+    // 3. single instance (when it makes sense): a live door owner takes the
     //    launch args (a bare liveness probe when there are none) and this
     //    launch exits — see apps/warp-agent/src/ipc.rs
     // if ipc::try_forward(&folders) { return; }
@@ -306,8 +302,8 @@ pub type EmbedAssets = warpui_kit_platform::assets::KitBackedAssets<Assets>;
 ## 5. paths.rs — per-user locations
 
 Suite apps keep everything in one folder under `~/.warp`, one subfolder each,
-with `warpui_kit_platform::paths` owning the layout and its migrations (the
-notes content is the exception, at `~/notes`):
+with `warpui_kit_platform::paths` owning the layout (the notes content is the
+exception, at `~/notes`):
 
 ```rust
 //! Global per-user locations: settings and rolling logs under ~/.warp/myapp.
@@ -338,15 +334,14 @@ Settings are serde JSON loaded from `AppPaths::settings_file()`. warp-agent's
 (outside the suite) shares an `Arc<RwLock<AppConfig>>` across its threads.
 New settings use `warpui_kit_platform::config::Store` and the versioned
 snake_case contract in [`settings-schema.md`](settings-schema.md); the store
-adds `schema_version` and the importer, the app owns the typed document.
+adds and checks `schema_version`, and the app owns the typed document. Only
+the current schema is read: a pre-versioning or older document is not an
+import source, and the app falls back to its defaults while leaving the file
+untouched.
 
-Once a layout has shipped, a moved folder gets a startup migration. The
-platform's `paths` module carries the primitives (`adopt_legacy_dir`,
-`adopt_legacy_logs`, `adopt_notes_store`, `mark_notes_store_adopted`) and each
-app composes them in its own startup migration (`AppPaths::migrate_legacy_layout`
-in notes/agent, the `paths::migrate_*` calls in Warp Station); call it before
-logging and before anything reads the moved folders. Migrations are idempotent
-and the notes-store scan is one-shot behind a marker.
+The layouts and schemas are current-only: there is no startup migration and no
+adoption of older folders. A startup reads the `~/.warp` paths above and
+ignores any older location.
 
 ## 6. Packaging and the suite
 
