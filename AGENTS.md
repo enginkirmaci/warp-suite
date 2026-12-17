@@ -74,8 +74,9 @@ and read [`build-times.md`](docs/agents/build-times.md) before treating a slow
 build as normal.
 
 `cargo fmt --all --check`, clippy with `-D warnings` on the seven kit crates and
-`cargo test` on them are what `.github/workflows/suite-ci.yml` runs, along with
-the manifest, documentation and icon checks; each app's own `ci.yml` runs its fmt,
+the `warp-suite` helper, and `cargo test` on them are what
+`.github/workflows/suite-ci.yml` runs, along with the manifest, documentation
+and icon checks; each app's own `ci.yml` runs its fmt,
 clippy and tests. Run the same gate locally for the crates you touched. Fix
 clippy instead of silencing it; where a lint genuinely does not apply, use
 `#[expect(clippy::..., reason = "...")]` on that one item. Run `cargo fmt --all`
@@ -87,9 +88,9 @@ The apps talk to each other across repositories, and these interfaces must move
 together: land both sides in the same change window, then let the suite pin
 table and each app's CI carry the pair. The full text is in
 [`README.md#cross-app-contracts`](README.md#cross-app-contracts), which is the
-only copy — this file keeps the index: the two doors, SnapIt settings, the notes
-store, Pomodoro, the per-user `~/.warp` layout, settings and caches, the shared
-`ui.json`, and version facts.
+only copy — this file keeps the index: the app registry, the two doors, SnapIt
+settings, the notes store, Pomodoro, the per-user `~/.warp` layout, settings and
+caches, the shared `ui.json`, and version facts.
 
 ## GPUI Kit app conventions
 

@@ -2,11 +2,18 @@
 # Assemble one suite release from the pinned app releases.
 #
 #   suite-assemble.sh --version <suite version> [--artifacts DIR] [--out DIR]
+#                     [--helper-linux PATH] [--helper-windows PATH]
 #
 # Each app release contributes a bundle-ready Linux tarball and a portable
 # Windows ZIP. This script never builds an app: it unpacks, merges and records
 # what it used, then writes one Linux tarball and one Windows ZIP. The suite
-# release workflow calls it after downloading the pinned releases.
+# release workflow calls it after downloading the pinned releases and the
+# helper builds.
+#
+# The warp-suite helper is required: the Linux helper is copied to
+# bin/warp-suite so the bundled installer can register installed apps, the
+# Windows helper to the root of the Windows bundle for bundle-install.ps1.
+# They default to <artifacts>/helper/warp-suite and warp-suite.exe.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,18 +24,24 @@ py=python3
 version=""
 artifacts="$root/artifacts"
 out="$root/dist"
+helper_linux=""
+helper_windows=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --version) version="${2:?--version needs a value}"; shift 2 ;;
         --artifacts) artifacts="${2:?--artifacts needs a value}"; shift 2 ;;
         --out) out="${2:?--out needs a value}"; shift 2 ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        --helper-linux) helper_linux="${2:?--helper-linux needs a value}"; shift 2 ;;
+        --helper-windows) helper_windows="${2:?--helper-windows needs a value}"; shift 2 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
 done
 
 [ -n "$version" ] || { echo "--version is required" >&2; exit 2; }
+helper_linux="${helper_linux:-$artifacts/helper/warp-suite}"
+helper_windows="${helper_windows:-$artifacts/helper/warp-suite.exe}"
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 1; }
 command -v zip >/dev/null || { echo "zip required" >&2; exit 1; }
 command -v unzip >/dev/null || { echo "unzip required" >&2; exit 1; }
@@ -36,6 +49,11 @@ command -v unzip >/dev/null || { echo "unzip required" >&2; exit 1; }
 suite_version="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["suite"]["version"])' "$root/suite.toml")"
 [ "$version" = "$suite_version" ] || {
     echo "version mismatch: --version $version, suite.toml says $suite_version" >&2
+    exit 1
+}
+
+[ -f "$helper_linux" ] || {
+    echo "missing Linux helper: $helper_linux (pass --helper-linux or stage it in <artifacts>/helper)" >&2
     exit 1
 }
 
@@ -90,6 +108,7 @@ done
 
 [ "$linux_seen" = 1 ] || { echo "no Linux bundle in any pinned app release" >&2; exit 1; }
 
+install -m755 "$helper_linux" "$linux/bin/warp-suite"
 install -m755 "$root/scripts/deploy/bundle-install.sh" "$linux/bundle-install.sh"
 {
     echo "suite $version commit $sha channel dev"
@@ -102,6 +121,11 @@ install -m755 "$root/scripts/deploy/bundle-install.sh" "$linux/bundle-install.sh
 tar -czf "$out/linux/warp-suite-$version-linux.tar.gz" -C "$out/linux" "warp-suite-$version-linux"
 
 if [ "$windows_seen" = 1 ]; then
+    [ -f "$helper_windows" ] || {
+        echo "missing Windows helper: $helper_windows (pass --helper-windows or stage it in <artifacts>/helper)" >&2
+        exit 1
+    }
+    install -m755 "$helper_windows" "$windows/warp-suite.exe"
     install -m644 "$root/scripts/deploy/bundle-install.ps1" "$windows/bundle-install.ps1"
     install -m644 "$root/scripts/deploy/bundle-uninstall.ps1" "$windows/bundle-uninstall.ps1"
     install -m644 "$root/scripts/deploy/install.cmd" "$windows/install.cmd"

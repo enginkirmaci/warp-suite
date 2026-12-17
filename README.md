@@ -85,10 +85,15 @@ Every warp app installs the same way, in one bundle:
   `~/.local/share/<path>` (with its licence, when the payload carries one).
   Everything is per-user, no root needed. Uninstall removes exactly the
   recorded files and leaves user data (for example any `~/.warp` state) alone.
+  The installer also runs the bundled `warp-suite` helper to record the
+  installed app paths in `~/.warp/apps.json`; apps read that registry and need
+  no per-app executable settings.
 - **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
   and run `install.cmd`. It installs under
   `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
-  is portable: run the executables under `apps\` without installing.
+  is portable: run the executables under `apps\` without installing. Both
+  paths use the bundled `warp-suite.exe`: the installer registers the prefix,
+  while the portable apps ask it to `ensure` missing entries on demand.
 
 Each app also ships on its own, from its repository's releases: the Linux
 tarball, the Windows portable zip and, where the app has one, the Inno Setup
@@ -96,6 +101,11 @@ installer. An app repository's `release` workflow packages that repository
 alone — it stages the binary, the desktop entry and the hicolor icons into a
 tarball on Linux, and writes the portable zip (and the installer) on Windows,
 from the assets under its `packaging/`.
+
+Cross-app launches use the suite app registry. The combined installer writes
+it and the combined portable bundle ships the helper; a standalone app release
+does not yet ship the helper or register itself, so sibling launches need the
+suite install (or a helper-registered set).
 
 | App | What it adds |
 | --- | --- |
@@ -145,6 +155,8 @@ its own state under `%USERPROFILE%\.warp\scribe` and never reads
 scripts/dev/link-apps.sh                  # once per checkout
 scripts/dev/refresh.sh                    # pull the apps' latest main, then build
 scripts/dev/refresh.sh --app warp-notes   # one app, sync and build
+scripts/dev/register-dev.sh               # build helper + register .build/target/debug
+scripts/dev/register-dev.sh --release     # register .build/target/release
 scripts/build/build.sh                    # Linux bundle + tarball
 scripts/build/build.sh --app warp-notes   # one app, fast loop
 scripts/deploy/deploy.sh --local          # build, then install into ~/.local
@@ -165,6 +177,7 @@ hook or dependency fails the build with the hook's diagnostic.
 ```powershell
 scripts\dev\link-apps.ps1          # junctions on Windows
 scripts\dev\refresh.ps1            # latest main, then a portable build (no installers)
+scripts\dev\register-dev.ps1       # build helper + register .build\target\debug
 scripts\build\build.ps1            # Windows: dist\windows\ zips + installers
 scripts\build\build.ps1 -App warp-notes -NoPackage
 scripts\build\build.ps1 -App warp-scribe -NoPackage   # stages GUI + CLI exes in dist\windows\warp-scribe
@@ -173,8 +186,9 @@ scripts\deploy\deploy.ps1 -Release # install the published Windows ZIP
 scripts\deploy\deploy.ps1 -Uninstall
 ```
 
-`build.ps1` stages every bin target of a package, so multi-bin apps keep their
-whole payload: Warp Scribe stages `warp-scribe.exe` and
+`build.ps1` stages every bin target of a package and the `warp-suite` helper
+at `dist\windows\warp-suite.exe`, so multi-bin apps keep their whole payload:
+Warp Scribe stages `warp-scribe.exe` and
 `warp-scribe-cli.exe` (and Warp Flow keeps `warp-flow-cli.exe` beside the GUI).
 `bundle-install.ps1` creates Start Menu shortcuts only for the GUI executables;
 Warp Scribe's shortcut targets `apps\warp-scribe\warp-scribe.exe`, while the
@@ -187,6 +201,15 @@ then call the platform build with installers off (`build.ps1 -NoPackage` on
 Windows; the Linux build has no installer step). A checkout with uncommitted
 changes, on another branch or with diverged history is reported and left
 alone. `--check` only fetches and reports, `--no-build` stops after the sync.
+
+Both builds compile the `warp-suite` helper and stage it with the apps; the
+combined installer runs `warp-suite register` so the installed apps land in
+`~/.warp/apps.json`, and the portable Windows bundle carries the helper so the
+apps can `ensure` missing entries at runtime. A plain developer build does not
+run an installer: after building the apps you want, run
+`scripts/dev/register-dev.sh` (or `register-dev.ps1`) once to publish the
+shared target's binaries. That script only builds the helper and calls
+`register`; apps never write the registry themselves.
 
 Both builds default the version to `git describe --tags --always
 --first-parent`; CI passes `--version` / `-Version` explicitly.
@@ -206,13 +229,15 @@ Both builds default the version to `git describe --tags --always
 | `scripts/meta/manifest.py` | suite.toml + app.toml reader shared by the scripts + CI |
 | `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` for every app, `kits` and `scripts/build/build.sh` |
 | `kits/` | the seven `warpui-kit-*` crates, members of the kit workspace; their paths live in the root `[workspace.dependencies]` |
+| `tools/warp-suite-cli/` | the `warp-suite` helper: the only writer of `~/.warp/apps.json` (`register`, `ensure`, `set`, `list`, `doctor`) |
 | `scripts/dev/refresh.sh` | pulls each app's latest `main`, then builds without installers (`refresh.ps1` on Windows) |
-| `scripts/build/build.sh` | Linux build: `cargo build --release` each app → `dist/linux/warp-suite-<v>-linux/` + tarball |
-| `scripts/build/build.ps1` | Windows build: every bin target per app → `dist/windows/` portable zips + optional Inno Setup installers |
+| `scripts/dev/register-dev.sh` | builds the helper and registers the shared target's apps (`register-dev.ps1` on Windows) |
+| `scripts/build/build.sh` | Linux build: `cargo build --release` each app plus the helper → `dist/linux/warp-suite-<v>-linux/` + tarball |
+| `scripts/build/build.ps1` | Windows build: every bin target per app plus `warp-suite.exe` → `dist/windows/` portable zips + optional Inno Setup installers |
 | `scripts/deploy/deploy.sh` | Linux install/uninstall: local bundle or published release |
 | `scripts/deploy/deploy.ps1` | Windows install/uninstall: portable locally, the combined ZIP from a release |
-| `scripts/deploy/bundle-install.sh` | runs inside an extracted Linux bundle; installs binaries, desktop entries, icons and `share/` payloads into `~/.local` and records what it wrote; `--uninstall` removes exactly those paths |
-| `scripts/deploy/bundle-install.ps1` | runs inside an extracted Windows bundle; copies every app folder to `%LOCALAPPDATA%\Programs\warp-suite`, creates one Start Menu shortcut per GUI app (Warp Scribe included, targeting `warp-scribe.exe`) and records the files; `bundle-uninstall.ps1` removes what was recorded |
+| `scripts/deploy/bundle-install.sh` | runs inside an extracted Linux bundle; installs binaries, desktop entries, icons and `share/` payloads into `~/.local`, registers the installed apps and records what it wrote; `--uninstall` removes exactly those paths |
+| `scripts/deploy/bundle-install.ps1` | runs inside an extracted Windows bundle; copies every app folder and `warp-suite.exe` to `%LOCALAPPDATA%\Programs\warp-suite`, registers them, creates one Start Menu shortcut per GUI app (Warp Scribe included, targeting `warp-scribe.exe`) and records the files; `bundle-uninstall.ps1` removes what was recorded |
 | `install.sh` | shim over `scripts/deploy/deploy.sh` for the documented one-liner |
 | `.github/workflows/suite-release.yml` | the combined release pipeline |
 
@@ -233,6 +258,19 @@ are deleted once the work lands; an app's plans live in that app's `plans/`.
 The apps talk to each other; these are the interfaces that must move
 together. When one changes, update the other side in the **same** commit.
 
+- **App registry** (`~/.warp/apps.json`): the active suite's app → absolute
+  executable path, versioned snake_case (`schema_version` 1). The
+  `warp-suite` helper is the only writer: the suite installers, dev setup
+  scripts and the portable first-run path call `register`, `ensure` or `set`;
+  apps read it through `warpui-kit-platform::registry`/`sibling` and never
+  write it. A
+  missing or stale entry resolves to nothing — there is no `PATH` or
+  sibling-folder fallback. `ensure` fills only missing or invalid entries,
+  `register` publishes the entries it finds (`--replace` makes them the exact
+  active set), and `doctor` reports stale entries. Warp Station's four
+  suite-app executable settings (agent, notes, pomodoro, SnapIt) are removed;
+  their enable switches, the Notes store path and external-tool paths stay.
+  Old hand-entered executable paths are ignored, not migrated.
 - **warp-agent loopback door** (`~/.warp/agent/ipc.port` + `ipc.token`,
   token-authenticated NDJSON on `127.0.0.1`, protocol **3**): commands `ping`,
   `open-workspace`, `new-chat`, `run-prompt`, `cancel`, `models`, `status`
@@ -283,11 +321,10 @@ together. When one changes, update the other side in the **same** commit.
 - **SnapIt settings**: [warp-snapit](https://github.com/enginkirmaci/warp-snapit)
   and Warp Station read the same versioned snake_case `~/.warp/snapit`
   `settings.json`/layouts. Older .NET-shaped files are not read or imported;
-  `"x,y"` points and `"#AARRGGBB"` colours stay. Warp Station's
-  `snapit.executable` setting names the Rust `warp-snapit.exe` (empty = the
-  packaged exe next to the app), which is a portable-zip deliverable (no
-  installer) and skipped in the Linux bundle (`linux_skip = true` in
-  `warp-snapit/app.toml`).
+  `"x,y"` points and `"#AARRGGBB"` colours stay. Warp Station launches the
+  Rust `warp-snapit.exe` named by the app registry; there is no SnapIt path
+  setting. SnapIt is a portable-zip deliverable (no installer) and skipped in
+  the Linux bundle (`linux_skip = true` in `warp-snapit/app.toml`).
 - **Shared notes store** (default `~/notes`, `notes_store_path` overrides; one
   repo per folder under `projects/`):
   [warp-notes](https://github.com/enginkirmaci/warp-notes) always gets
@@ -311,11 +348,12 @@ together. When one changes, update the other side in the **same** commit.
   toasts over a closed app. A second launch forwards `focus` and exits. The
   durations, the long-break cycle, auto-start, notifications, the alert sound
   and the window mode (full dashboard or mini card) live in the app's own
-  settings; Warp Station keeps only `pomodoro.enable_pomodoro` and
-  `pomodoro.executable`.
+  settings; Warp Station keeps only `pomodoro.enable_pomodoro`, and launches
+  the binary named by the app registry.
 - **Per-user layout** (`~/.warp`): every app's own data sits in its own
   folder — `station/`, `agent/`, `notes/`, `pomodoro/`, `scribe/` — beside the
-  SnapIt settings in `snapit/`, the shared `ui.json` at the root and one
+  SnapIt settings in `snapit/`, the shared `ui.json`, the app registry
+  (`apps.json`, written only by the `warp-suite` helper) at the root and one
   `logs/` for every app's rolling file. Warp Scribe keeps its versioned
   `settings.json`, private `api-key` (`0600`), `history.json` and transient
   `recordings/` under `scribe/`; on Windows the same tree is

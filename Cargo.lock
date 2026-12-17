@@ -8502,15 +8502,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "warp-suite-cli"
+version = "0.2.201"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "warpui-kit-platform",
+]
+
+[[package]]
 name = "warpui-kit-build"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8526,7 +8535,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -8538,7 +8547,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8552,7 +8561,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-picker"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -8561,7 +8570,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8580,7 +8589,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-worktree"
-version = "0.2.200"
+version = "0.2.201"
 dependencies = [
  "anyhow",
  "tempfile",

@@ -2,8 +2,9 @@ name: suite-release
 
 # Assembles one combined suite release from the app releases pinned in
 # suite.toml. It never builds an app: each app was built and published in its
-# own repository at its pinned tag. The job downloads those assets, verifies
-# their checksums, merges the Linux bundles and portable Windows zips into one
+# own repository at its pinned tag. It builds the warp-suite helper for Linux
+# and Windows, downloads the pinned app assets, verifies their checksums,
+# merges the Linux bundles and portable Windows zips plus the helper into one
 # Linux tarball and one Windows ZIP, and publishes the suite release.
 #
 # All app repositories are public; GITHUB_TOKEN is enough.
@@ -26,10 +27,77 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  assemble:
+  helper-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the warp-suite helper
+        run: cargo build --release -p warp-suite-cli
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: warp-suite-helper-linux
+          path: .build/target/release/warp-suite
+          if-no-files-found: error
+          compression-level: 0
+
+  helper-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the warp-suite helper
+        run: cargo build --release -p warp-suite-cli
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: warp-suite-helper-windows
+          path: .build/target/release/warp-suite.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble:
+    needs: [helper-linux, helper-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download the helper builds
+        uses: actions/download-artifact@v8
+        with:
+          name: warp-suite-helper-linux
+          path: artifacts/helper
+
+      - name: Download the Windows helper build
+        uses: actions/download-artifact@v8
+        with:
+          name: warp-suite-helper-windows
+          path: artifacts/helper
 
       - name: Check the suite version and the tag
         run: |
@@ -61,7 +129,11 @@ jobs:
           done
 
       - name: Assemble the suite
-        run: scripts/build/suite-assemble.sh --version "${{ inputs.version }}"
+        run: >-
+          scripts/build/suite-assemble.sh
+          --version "${{ inputs.version }}"
+          --helper-linux artifacts/helper/warp-suite
+          --helper-windows artifacts/helper/warp-suite.exe
 
       - name: Refuse a second release for this tag
         env:
@@ -78,7 +150,8 @@ jobs:
           name: warp-suite v${{ inputs.version }}
           body: |
             One Linux tarball and one Windows ZIP, assembled from the app
-            releases pinned in `suite.toml`; no app is rebuilt here.
+            releases pinned in `suite.toml` plus the `warp-suite` helper built
+            from this repository; no app is rebuilt here.
 
             Linux: extract the tarball and run `bundle-install.sh`, or use
             `./install.sh --release` from this repository. Warp Scribe is
@@ -90,9 +163,10 @@ jobs:
             `apps\` folder. The ZIP contains Warp Station, Warp Agent, Warp
             Flow, Warp Notes, Warp Pomodoro and Warp SnapIt, plus Warp
             Scribe (GUI and console client) when its pinned release carries
-            `warp-scribe-<version>-windows-x64.zip`, and a Start Menu setup
-            and uninstaller. The pinned release's own assets decide whether
-            an app is present; the assembler never builds one.
+            `warp-scribe-<version>-windows-x64.zip`, the `warp-suite.exe`
+            helper at the bundle root, and a Start Menu setup and uninstaller.
+            The pinned release's own assets decide whether an app is present;
+            the assembler never builds an app.
 
             `REVISIONS.txt` inside each package records the kit and app pins.
           files: |

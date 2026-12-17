@@ -45,6 +45,7 @@ current-schema rules that must not drift.
 | `~/.warp/scribe/onboarding.json` | warp-scribe | onboarding completion marker |
 | `~/.warp/scribe/api-key` | warp-scribe | private API key (not JSON; mode `0600` on Linux, current-user DPAPI blob on Windows) |
 | `~/.warp/ui.json` | warpui-kit-core | shared additive map |
+| `~/.warp/apps.json` | warpui-kit-platform / warp-suite helper | app registry (v1) |
 | `~/.warp/snapit/settings.json` | warp-snapit | versioned settings |
 | `~/.warp/snapit/excluded_applications.json` | warp-snapit | versioned exclusions |
 | `~/.warp/snapit/layouts/*.json` | warp-snapit / warp-station | versioned layouts |
@@ -60,6 +61,36 @@ that same `scribe/` folder; the file is not plaintext and a foreign or corrupt
 blob fails closed. Windows state lives under `%USERPROFILE%\.warp\scribe`, not
 under `%APPDATA%` or `%LOCALAPPDATA%`; only the portable/installed program
 files use `%LOCALAPPDATA%\Programs`.
+
+## App registry
+
+`~/.warp/apps.json` names the executable of every suite app in the active
+installation. It is the one source of truth for cross-app launches; there is
+no `PATH` or sibling-folder fallback.
+
+```json
+{
+  "schema_version": 1,
+  "apps": {
+    "warp-agent": "/absolute/path/to/warp-agent",
+    "warp-notes": "/absolute/path/to/warp-notes"
+  }
+}
+```
+
+- Keys are the suite binary stems (`warp-station`, `warp-agent`, `warp-flow`,
+  `warp-notes`, `warp-pomodoro`, `warp-snapit`, `warp-scribe`); values are
+  absolute executable paths.
+- The `warp-suite` helper is the only writer. The suite installers, dev scripts
+  and the portable first-run path call `register`, `ensure` or `set`; apps
+  read the file through `warpui_kit_platform::registry` and never write it.
+- A missing file is the empty current registry. Only `schema_version` 1 is
+  read. A missing, stale or non-executable entry resolves to `None`; the
+  affected launch fails with a repair message instead of guessing.
+- `ensure` fills only missing or invalid entries (portable-safe); `register`
+  replaces the entries it finds, and `--replace` makes the found set the exact
+  active set. `warp-suite doctor` reports stale entries without changing the
+  file.
 
 ## Naming
 
@@ -108,20 +139,22 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
 - `tab_views` / `home_view` entries: `folder`, `tab`.
 - `clipboard_password`: `encrypted_password` (null),
   `enable_clipboard_password` (false).
-- `snapit`: `auto_start` (false), `executable` ("").
+- `snapit`: `auto_start` (false). The SnapIt executable path comes from
+  `~/.warp/apps.json`, not from settings.
 - `palette`: `recent` ([]; the ids of the commands the palette ran, newest
   first, capped at 10). Ids are the rows' own stable strings, never their
   labels, so renaming a command keeps its place.
 - `keep_awake`: `enabled` (false).
 - `opencode`: `enable_opencode` (false), `default_model` ("").
 - `deepseek`: `enable_deepseek` (false).
-- `warp_agent`: `enable_warp_agent` (true), `executable` (`warp-agent`),
-  `harness` (`opencode`), `variant` (null).
-- `warp_notes`: `enable_warp_notes` (true), `executable` (`warp-notes`).
-- `pomodoro`: `enable_pomodoro` (true), `executable` (`warp-pomodoro`). The
-  section only routes the rail page and the launch; the timer's own durations,
-  long-break cycle, auto-start and notification settings live in
-  `~/.warp/pomodoro/settings.json`.
+- `warp_agent`: `enable_warp_agent` (true), `harness` (`opencode`),
+  `variant` (null). The warp-agent path comes from `~/.warp/apps.json`.
+- `warp_notes`: `enable_warp_notes` (true). The warp-notes path comes from
+  `~/.warp/apps.json`.
+- `pomodoro`: `enable_pomodoro` (true). The section only routes the rail page
+  and the launch; the executable path comes from `~/.warp/apps.json`, and the
+  timer's own durations, long-break cycle, auto-start and notification settings
+  live in `~/.warp/pomodoro/settings.json`.
 - `general`: `start_minimized` (false), `start_at_boot` (false),
   `notes_store_path` (""), `show_tooltips` (true), `text_size` (null),
   `reduce_motion` (false).

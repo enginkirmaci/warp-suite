@@ -3,7 +3,7 @@
 # self-contained bundle:
 #
 #   dist/linux/warp-suite-<version>-linux/
-#     bin/                 every bin target of each selected app
+#     bin/                 every bin target of each selected app, and warp-suite
 #     applications/        desktop entries (Exec=__WARP_SUITE_BIN__/<bin>)
 #     icons/hicolor/...    per-app hicolor icons (raster + scalable)
 #     share/               app share/ payloads and linux_extra_build hook output
@@ -72,6 +72,18 @@ mkdir -p "$bundle/bin" "$bundle/applications" "$bundle/icons/hicolor"
 # One shared target dir for the whole suite (see .cargo/config.toml): the
 # GPUI dependency tree is compiled once for every app.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/.build/target}"
+
+# The suite helper ships in every bundle, even a --app subset: the installer
+# runs it to register the installed apps, and the apps call it to repair the
+# registry. Build and stage it before the app loop.
+(cd "$root" && cargo build --release -p warp-suite-cli)
+helper_meta="$(cd "$root" && cargo metadata --no-deps --format-version 1)"
+helper_target="$(jq -r '.target_directory' <<<"$helper_meta")"
+if [ ! -f "$helper_target/release/warp-suite" ]; then
+    echo "helper binary missing: $helper_target/release/warp-suite" >&2
+    exit 1
+fi
+install -m755 "$helper_target/release/warp-suite" "$bundle/bin/warp-suite"
 
 suite_sha=""
 if git -C "$root" rev-parse HEAD >/dev/null 2>&1; then

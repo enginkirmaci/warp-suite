@@ -44,11 +44,14 @@ scripts export; a plain `cargo build` has none, so it reports `dev` /
 which the pre-commit hook keeps in step with `version.toml`; a plain
 `cargo build` in an app checkout therefore reports that app's version.
 
-`warpui_kit_platform::sibling` decides what "installed" means: the executable
-next to the running binary first, then `PATH`. About probes each installed
-sibling's `--version` once per app start, on a background thread, and keeps the
-version, commit and channel it printed; the running app's facts come from its
-own build script, so its row exists on the first frame before that scan lands.
+`warpui_kit_platform::sibling` decides what "installed" means: the suite app
+registry (`~/.warp/apps.json`) must name an executable that still exists. The
+probe reads the registry only; a launch may ask the bundled `warp-suite`
+helper's `ensure` to repair a missing or stale entry, and the app never writes
+the registry. About probes each installed sibling's `--version` once per app
+start, on a background thread, and keeps the version, commit and channel it
+printed; the running app's facts come from its own build script, so its row
+exists on the first frame before that scan lands.
 
 ## One-time setup per clone
 

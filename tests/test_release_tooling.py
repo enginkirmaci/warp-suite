@@ -167,6 +167,7 @@ class BuildFixture:
         self.metadata = {"packages": [], "target_directory": str(self.root / "target")}
         self.apps: list[str] = []
         (self.root / "target/release").mkdir(parents=True)
+        write(self.root / "target/release/warp-suite", "#!/bin/sh\necho warp-suite\n", 0o755)
 
     def add_app(
         self,
@@ -292,6 +293,9 @@ class BuildScriptTest(unittest.TestCase):
             self.assertTrue(path.is_file(), path)
             self.assertTrue(os.access(path, os.X_OK), path)
         self.assertFalse((bundle / "bin/fixture-skip").exists())
+        helper = bundle / "bin/warp-suite"
+        self.assertTrue(helper.is_file(), helper)
+        self.assertTrue(os.access(helper, os.X_OK), helper)
 
         # gui_bin, not the first bin, appears in the desktop entry Exec=.
         new_desktop = (bundle / "applications/app-new.desktop").read_text()
@@ -317,6 +321,24 @@ class BuildScriptTest(unittest.TestCase):
         self.assertIn("app-new ", revisions)
         self.assertIn("app-old ", revisions)
         self.assertNotIn("app-skip", revisions)
+
+    def test_helper_is_built_and_staged_for_an_app_subset(self) -> None:
+        fx = self.fixture
+        fx.add_app("app-new", "fixture-pkg", ["fixture-gui"], gui_bin="fixture-gui")
+        fx.add_app("app-old", "fixture-old", ["fixture-old"])
+
+        result = fx.build("app-old")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        bundle = fx.bundle()
+        self.assertTrue((bundle / "bin/fixture-old").is_file())
+        self.assertFalse((bundle / "bin/fixture-gui").exists())
+        helper = bundle / "bin/warp-suite"
+        self.assertTrue(helper.is_file(), helper)
+        self.assertTrue(os.access(helper, os.X_OK), helper)
+        log = fx.cargo_log.read_text()
+        self.assertIn("build --release -p warp-suite-cli", log)
+        self.assertNotIn("fixture-pkg", log)
 
     def test_missing_hook_is_a_named_failure(self) -> None:
         fx = self.fixture
@@ -429,7 +451,8 @@ class PowerShellBuildSkipTest(unittest.TestCase):
         skipped = self.run_ps1("app-linux")
         self.assertEqual(skipped.returncode, 0, skipped.stderr)
         self.assertIn("skipped on Windows (windows_skip = true)", skipped.stdout)
-        self.assertNotIn("cargo build", skipped.stdout)
+        self.assertNotIn("cargo build --release -p app-linux", skipped.stdout)
+        self.assertIn("+ cargo build --release -p warp-suite-cli", skipped.stdout)
 
         normal = self.run_ps1("app-normal")
         self.assertEqual(normal.returncode, 0, normal.stderr)
@@ -459,6 +482,45 @@ def add_zip(path: Path, files: dict[str, str]) -> None:
             archive.writestr(rel, content)
 
 
+FAKE_HELPER = """#!/usr/bin/env bash
+# Stand-in for the real warp-suite helper in the release-tooling fixtures:
+# scans the bundle for suite apps and writes ~/.warp/apps.json.
+set -euo pipefail
+[ "${1:-}" = "register" ] || { echo "fixture helper: expected register" >&2; exit 2; }
+shift
+bundle=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bundle) bundle="${2:?--bundle needs a value}"; shift 2 ;;
+        *) echo "fixture helper: unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+[ -n "$bundle" ] || bundle="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$HOME/.warp"
+python3 - "$bundle" "$HOME/.warp/apps.json" <<'PY'
+import json, os, sys
+bundle, registry = sys.argv[1], sys.argv[2]
+apps = {}
+for app in ("warp-station", "warp-agent", "warp-flow", "warp-notes", "warp-pomodoro", "warp-snapit", "warp-scribe"):
+    for candidate in (
+        os.path.join(bundle, app),
+        os.path.join(bundle, "bin", app),
+        os.path.join(bundle, "apps", app, app),
+        os.path.join(bundle, app, app),
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            apps[app] = candidate
+            break
+if not apps:
+    sys.exit("fixture helper: no suite apps found")
+with open(registry, "w", encoding="utf-8") as handle:
+    json.dump({"schema_version": 1, "apps": dict(sorted(apps.items()))}, handle, indent=2)
+    handle.write("\\n")
+print("registered", len(apps), "app(s) from", bundle)
+PY
+"""
+
+
 class AssembleFixture:
     def __init__(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="suite-assemble-"))
@@ -478,16 +540,19 @@ class AssembleFixture:
         write(
             self.root / "suite.toml",
             '[suite]\nversion = "0.9.0"\n\n[kits]\ntag = "kits-v0.0.1"\n\n'
-            '[apps.app-new]\nrepo = "example/app-new"\ntag = "v1.1.0"\n\n'
-            '[apps.app-old]\nrepo = "example/app-old"\ntag = "v1.0.0"\n',
+            '[apps.warp-notes]\nrepo = "example/warp-notes"\ntag = "v1.1.0"\n\n'
+            '[apps.warp-pomodoro]\nrepo = "example/warp-pomodoro"\ntag = "v1.0.0"\n',
         )
         self.artifacts = self.root / "artifacts"
         self.out = self.root / "out"
+        self.helper = self.artifacts / "helper"
+        write(self.helper / "warp-suite", FAKE_HELPER, 0o755)
+        write(self.helper / "warp-suite.exe", "MZ fixture helper\n")
         new_files = {
-            "bin/app-new": ("#!/bin/sh\necho new\n", 0o755),
-            "bin/app-new-cli": ("#!/bin/sh\necho new-cli\n", 0o755),
-            "applications/app-new.desktop": (
-                "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/app-new\n",
+            "bin/warp-notes": ("#!/bin/sh\necho new\n", 0o755),
+            "bin/warp-notes-cli": ("#!/bin/sh\necho new-cli\n", 0o755),
+            "applications/warp-notes.desktop": (
+                "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
                 0o644,
             ),
             "icons/hicolor/16x16/apps/new.png": ("newpng", 0o644),
@@ -497,18 +562,29 @@ class AssembleFixture:
             "share/fixture/NOTICE": ("MIT notice\n", 0o644),
         }
         old_files = {
-            "bin/app-old": ("#!/bin/sh\necho old\n", 0o755),
-            "applications/app-old.desktop": (
-                "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/app-old\n",
+            "bin/warp-pomodoro": ("#!/bin/sh\necho old\n", 0o755),
+            "applications/warp-pomodoro.desktop": (
+                "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-pomodoro\n",
                 0o644,
             ),
             "icons/hicolor/16x16/apps/old.png": ("oldpng", 0o644),
         }
-        add_tar(self.artifacts / "app-new/app-new-1.1.0-linux.tar.gz", "app-new-1.1.0-linux", new_files)
-        add_tar(self.artifacts / "app-old/app-old-1.0.0-linux.tar.gz", "app-old-1.0.0-linux", old_files)
-        add_zip(self.artifacts / "app-old/app-old-1.0.0-windows-x64.zip", {"app-old.exe": "exe"})
+        add_tar(
+            self.artifacts / "warp-notes/warp-notes-1.1.0-linux.tar.gz",
+            "warp-notes-1.1.0-linux",
+            new_files,
+        )
+        add_tar(
+            self.artifacts / "warp-pomodoro/warp-pomodoro-1.0.0-linux.tar.gz",
+            "warp-pomodoro-1.0.0-linux",
+            old_files,
+        )
+        add_zip(
+            self.artifacts / "warp-pomodoro/warp-pomodoro-1.0.0-windows-x64.zip",
+            {"warp-pomodoro.exe": "exe"},
+        )
 
-    def assemble(self) -> subprocess.CompletedProcess[str]:
+    def assemble(self, *extra: str) -> subprocess.CompletedProcess[str]:
         return run(
             [
                 "bash",
@@ -519,6 +595,7 @@ class AssembleFixture:
                 str(self.artifacts),
                 "--out",
                 str(self.out),
+                *extra,
             ],
             self.root,
         )
@@ -538,11 +615,13 @@ class AssembleTest(unittest.TestCase):
         linux = self.fixture.linux()
 
         # Existing artifacts keep their bin/applications/icons layout.
-        self.assertTrue((linux / "bin/app-old").is_file())
-        self.assertTrue((linux / "bin/app-new").is_file())
-        self.assertTrue((linux / "bin/app-new-cli").is_file())
-        self.assertTrue((linux / "applications/app-new.desktop").is_file())
-        self.assertTrue((linux / "applications/app-old.desktop").is_file())
+        self.assertTrue((linux / "bin/warp-pomodoro").is_file())
+        self.assertTrue((linux / "bin/warp-notes").is_file())
+        self.assertTrue((linux / "bin/warp-notes-cli").is_file())
+        self.assertTrue((linux / "bin/warp-suite").is_file())
+        self.assertTrue(os.access(linux / "bin/warp-suite", os.X_OK))
+        self.assertTrue((linux / "applications/warp-notes.desktop").is_file())
+        self.assertTrue((linux / "applications/warp-pomodoro.desktop").is_file())
         self.assertTrue((linux / "icons/hicolor/16x16/apps/new.png").is_file())
         self.assertTrue((linux / "icons/hicolor/16x16/apps/old.png").is_file())
 
@@ -561,8 +640,8 @@ class AssembleTest(unittest.TestCase):
             [
                 "suite 0.9.0 commit unknown channel dev",
                 "kits kits-v0.0.1",
-                "app app-new v1.1.0",
-                "app app-old v1.0.0",
+                "app warp-notes v1.1.0",
+                "app warp-pomodoro v1.0.0",
             ],
         )
         self.assertTrue(os.access(linux / "bundle-install.sh", os.X_OK))
@@ -577,14 +656,47 @@ class AssembleTest(unittest.TestCase):
         windows_zip = self.fixture.out / "windows/warp-suite-0.9.0-windows-x64.zip"
         with zipfile.ZipFile(windows_zip) as archive:
             names = archive.namelist()
-            self.assertIn("warp-suite-0.9.0-windows-x64/apps/app-old/app-old.exe", names)
+            self.assertIn("warp-suite-0.9.0-windows-x64/apps/warp-pomodoro/warp-pomodoro.exe", names)
+            self.assertIn("warp-suite-0.9.0-windows-x64/warp-suite.exe", names)
             self.assertIn("warp-suite-0.9.0-windows-x64/REVISIONS.txt", names)
 
     def test_missing_app_release_asset_fails(self) -> None:
-        shutil.rmtree(self.fixture.artifacts / "app-old")
+        shutil.rmtree(self.fixture.artifacts / "warp-pomodoro")
         result = self.fixture.assemble()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing downloaded release", result.stderr)
+
+    def test_linux_helper_is_required(self) -> None:
+        (self.fixture.artifacts / "helper/warp-suite").unlink()
+        result = self.fixture.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing Linux helper", result.stderr)
+
+    def test_windows_helper_is_required_when_windows_assets_exist(self) -> None:
+        (self.fixture.artifacts / "helper/warp-suite.exe").unlink()
+        result = self.fixture.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing Windows helper", result.stderr)
+
+    def test_explicit_helper_paths_are_used(self) -> None:
+        moved = self.fixture.root / "custom-helpers"
+        moved.mkdir()
+        linux_helper = moved / "linux-helper"
+        windows_helper = moved / "windows-helper.exe"
+        shutil.move(str(self.fixture.artifacts / "helper/warp-suite"), str(linux_helper))
+        shutil.move(str(self.fixture.artifacts / "helper/warp-suite.exe"), str(windows_helper))
+
+        result = self.fixture.assemble(
+            "--helper-linux",
+            str(linux_helper),
+            "--helper-windows",
+            str(windows_helper),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.fixture.linux() / "bin/warp-suite").is_file())
+        windows_zip = self.fixture.out / "windows/warp-suite-0.9.0-windows-x64.zip"
+        with zipfile.ZipFile(windows_zip) as archive:
+            self.assertIn("warp-suite-0.9.0-windows-x64/warp-suite.exe", archive.namelist())
 
 
 class InstallerTest(unittest.TestCase):
@@ -606,6 +718,7 @@ class InstallerTest(unittest.TestCase):
         self.env.pop("WARP_SUITE_BIN", None)
         self.env.pop("XDG_BIN_HOME", None)
         self.record = self.data_home / "warp-suite/installed.txt"
+        self.registry = self.home / ".warp/apps.json"
 
     def install(self, *args: str) -> subprocess.CompletedProcess[str]:
         return run(["bash", str(self.bundle / "bundle-install.sh"), *args], self.fixture.root, self.env)
@@ -614,18 +727,28 @@ class InstallerTest(unittest.TestCase):
         first = self.install()
         self.assertEqual(first.returncode, 0, first.stderr)
         bin_root = self.home / ".local/bin"
-        for name in ("app-new", "app-new-cli", "app-old"):
+        for name in ("warp-notes", "warp-notes-cli", "warp-pomodoro", "warp-suite"):
             path = bin_root / name
             self.assertTrue(path.is_file(), path)
             self.assertTrue(os.access(path, os.X_OK), path)
-        desktop = (self.data_home / "applications/app-new.desktop").read_text()
-        self.assertIn(f"Exec={bin_root}/app-new", desktop)
+        desktop = (self.data_home / "applications/warp-notes.desktop").read_text()
+        self.assertIn(f"Exec={bin_root}/warp-notes", desktop)
         self.assertTrue((self.data_home / "icons/hicolor/16x16/apps/new.png").is_file())
         payload = self.data_home / "fixture"
         self.assertEqual((payload / "fcitx5/libfixture.so").read_text(), "library")
         self.assertEqual((payload / "fcitx5/fixture.conf").read_text(), "conf")
         self.assertEqual((payload / "LICENSE").read_text(), "MIT licence\n")
         self.assertEqual((payload / "NOTICE").read_text(), "MIT notice\n")
+
+        registry = json.loads(self.registry.read_text())
+        self.assertEqual(registry["schema_version"], 1)
+        self.assertEqual(
+            registry["apps"],
+            {
+                "warp-notes": str(bin_root / "warp-notes"),
+                "warp-pomodoro": str(bin_root / "warp-pomodoro"),
+            },
+        )
 
         recorded = self.record.read_text().splitlines()
         self.assertEqual(len(recorded), len(set(recorded)))
@@ -635,7 +758,8 @@ class InstallerTest(unittest.TestCase):
             self.assertFalse(line.startswith("/usr"), line)
         self.assertIn(str(payload / "LICENSE"), recorded)
         self.assertIn(str(payload / "fcitx5/fixture.conf"), recorded)
-        self.assertEqual(len(recorded), 11)
+        self.assertNotIn(str(self.registry), recorded)
+        self.assertEqual(len(recorded), 12)
 
         hashes_before = tree_hashes(self.home)
         second = self.install()
@@ -649,16 +773,27 @@ class InstallerTest(unittest.TestCase):
             self.assertFalse(Path(line).exists(), line)
         self.assertFalse(self.record.exists())
         self.assertFalse((payload / "fcitx5").exists())
-        # The unrecorded user file and the ~/.warp data are preserved.
+        # The unrecorded user file and the ~/.warp data are preserved; the
+        # registry is not uninstalled yet.
         self.assertEqual((payload / "user-note.txt").read_text(), "keep me\n")
         self.assertEqual(
             (self.home / ".warp/scribe/settings.json").read_text(), '{"schema_version":1}\n'
         )
+        self.assertTrue(self.registry.is_file())
+        self.assertEqual(json.loads(self.registry.read_text())["apps"]["warp-notes"], str(bin_root / "warp-notes"))
 
     def test_uninstall_without_record_is_a_noop(self) -> None:
         result = self.install("--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing recorded", result.stdout)
+
+    def test_missing_helper_fails_install_before_recording(self) -> None:
+        (self.bundle / "bin/warp-suite").unlink()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bundle has no helper", result.stderr)
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.registry.exists())
 
 
 # ---------------------------------------------------------------------------
@@ -702,7 +837,7 @@ class WindowsBuildTest(unittest.TestCase):
         )
         self.target = self.root / ".build/target"
         (self.target / "release").mkdir(parents=True)
-        for exe in ("scribe-demo.exe", "scribe-demo-cli.exe", "old-app.exe"):
+        for exe in ("scribe-demo.exe", "scribe-demo-cli.exe", "old-app.exe", "warp-suite.exe"):
             (self.target / "release" / exe).write_bytes(b"MZ fake " + exe.encode())
         metadata = {
             "target_directory": str(self.target),
@@ -775,6 +910,7 @@ class WindowsBuildTest(unittest.TestCase):
         revisions = (dist / "REVISIONS.txt").read_text()
         self.assertIn("scribe-demo ", revisions)
         self.assertIn("old-app ", revisions)
+        self.assertTrue((dist / "warp-suite.exe").is_file())
 
     def test_dry_run_lists_every_bin_and_missing_bin_fails(self) -> None:
         dry = self.run_ps1("-DryRun", "-App", "scribe-demo")
@@ -782,6 +918,8 @@ class WindowsBuildTest(unittest.TestCase):
         self.assertIn("+ stage ", dry.stdout)
         self.assertIn("\\release\\scribe-demo.exe ->", dry.stdout)
         self.assertIn("\\release\\scribe-demo-cli.exe ->", dry.stdout)
+        self.assertIn("+ cargo build --release -p warp-suite-cli", dry.stdout)
+        self.assertIn("\\release\\warp-suite.exe ->", dry.stdout)
 
         (self.target / "release/scribe-demo-cli.exe").unlink()
         missing = self.run_ps1("-App", "scribe-demo")
@@ -823,6 +961,69 @@ class WindowsBundleInstallTest(unittest.TestCase):
         self.prefix = self.local / "Programs/warp-suite"
         self.menu = self.roaming / "Microsoft/Windows/Start Menu/Programs/warp-suite"
         self.record = self.local / "warp-suite/installed.txt"
+        self.registry = self.userprofile / ".warp/apps.json"
+        self.compile_helper()
+
+    def compile_helper(self) -> None:
+        # bundle-install.ps1 executes the bundled helper, so the fixture needs
+        # a real Windows executable rather than a text stand-in. Compile a
+        # tiny helper with the framework compiler bundled with PowerShell.
+        code = r"""
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+class Program {
+    static int Main(string[] args) {
+        string bundle = null;
+        for (int i = 0; i < args.Length - 1; i++) {
+            if (args[i] == "--bundle") { bundle = args[i + 1]; }
+        }
+        if (bundle == null) { bundle = Directory.GetCurrentDirectory(); }
+        string[] apps = {
+            "warp-station", "warp-agent", "warp-flow", "warp-notes",
+            "warp-pomodoro", "warp-snapit", "warp-scribe"
+        };
+        List<string> entries = new List<string>();
+        foreach (string app in apps) {
+            string path = Path.Combine(bundle, app, app + ".exe");
+            if (File.Exists(path)) {
+                string escaped = path.Replace("\\", "\\\\").Replace("\"", "\\\"");
+                entries.Add("    \"" + app + "\": \"" + escaped + "\"");
+            }
+        }
+        if (entries.Count == 0) {
+            Console.Error.WriteLine("no suite apps found");
+            return 1;
+        }
+        string home = Environment.GetEnvironmentVariable("USERPROFILE");
+        string dir = Path.Combine(home, ".warp");
+        Directory.CreateDirectory(dir);
+        string text = "{\n  \"schema_version\": 1,\n  \"apps\": {\n"
+            + String.Join(",\n", entries.ToArray()) + "\n  }\n}\n";
+        File.WriteAllText(Path.Combine(dir, "apps.json"), text);
+        Console.WriteLine("registered " + entries.Count + " app(s)");
+        return 0;
+    }
+}
+"""
+        script = (
+            "$code = @'\n" + code + "\n'@\n"
+            "Add-Type -TypeDefinition $code -OutputType ConsoleApplication "
+            "-OutputAssembly $env:WARP_HELPER_OUT"
+        )
+        env = self.env.copy()
+        env["WARP_HELPER_OUT"] = str(self.bundle / "warp-suite.exe")
+        result = run(
+            [self.ps, "-NoLogo", "-NoProfile", "-Command", script],
+            self.root,
+            env,
+        )
+        if result.returncode != 0:
+            self.fail(
+                "could not compile the fixture helper: "
+                f"{result.stdout} {result.stderr}"
+            )
 
     def run_ps1(self, name: str) -> subprocess.CompletedProcess[str]:
         return run(
@@ -858,6 +1059,7 @@ class WindowsBundleInstallTest(unittest.TestCase):
         self.assertTrue((scribe / "warp-scribe.exe").is_file())
         self.assertTrue((scribe / "warp-scribe-cli.exe").is_file())
         self.assertTrue((scribe / "LICENSE").is_file())
+        self.assertTrue((self.prefix / "warp-suite.exe").is_file())
         self.assertEqual(
             self.shortcut_target(self.menu / "Warp Scribe.lnk"),
             str(scribe / "warp-scribe.exe"),
@@ -866,15 +1068,34 @@ class WindowsBundleInstallTest(unittest.TestCase):
         for required in (
             str(scribe / "warp-scribe.exe"),
             str(scribe / "warp-scribe-cli.exe"),
+            str(self.prefix / "warp-suite.exe"),
             str(self.menu / "Warp Scribe.lnk"),
         ):
             self.assertIn(required, recorded)
         self.assertIn(str(self.menu / "Warp Flow.lnk"), recorded)
-        # 9 copied files (6 single-exe apps, Scribe GUI+CLI+LICENSE) + 7 shortcuts.
-        self.assertEqual(len(recorded), 16)
+        # 10 copied files (6 single-exe apps, Scribe GUI+CLI+LICENSE, helper)
+        # + 7 shortcuts.
+        self.assertEqual(len(recorded), 17)
         self.assertEqual(len(recorded), len(set(recorded)))
-        self.assertIn("installed 16 files", installed.stdout)
+        self.assertIn("installed 17 files", installed.stdout)
         self.assertIn("7 Start Menu shortcuts", installed.stdout)
+
+        registry = json.loads(self.registry.read_text())
+        self.assertEqual(registry["schema_version"], 1)
+        for app in (
+            "warp-station",
+            "warp-agent",
+            "warp-flow",
+            "warp-notes",
+            "warp-pomodoro",
+            "warp-snapit",
+            "warp-scribe",
+        ):
+            self.assertEqual(
+                registry["apps"][app],
+                str(self.prefix / app / f"{app}.exe"),
+            )
+        self.assertNotIn(str(self.registry), recorded)
 
         removed = self.run_ps1("bundle-uninstall.ps1")
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
@@ -887,6 +1108,7 @@ class WindowsBundleInstallTest(unittest.TestCase):
             (self.userprofile / ".warp/scribe/settings.json").read_text(),
             '{"schema_version":1}\n',
         )
+        self.assertTrue(self.registry.is_file())
 
 
 if __name__ == "__main__":

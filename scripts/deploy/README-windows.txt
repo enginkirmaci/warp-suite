@@ -15,6 +15,13 @@ Warp Scribe also ships its console client next to the GUI:
 
   apps\warp-scribe\warp-scribe-cli.exe   console client (no Start Menu shortcut)
 
+The bundle root carries the warp-suite helper:
+
+  warp-suite.exe      registers where the suite apps live
+
+The apps find each other through the app registry
+%USERPROFILE%\.warp\apps.json. The helper is the only writer of that file.
+
 Install
 -------
 
@@ -23,8 +30,10 @@ Double-click install.cmd. It installs for the current user under
   %LOCALAPPDATA%\Programs\warp-suite
 
 and adds a "warp-suite" folder to the Start Menu with one shortcut per GUI
-app, including Warp Scribe (which uses warp-scribe.exe, not the CLI). No
-administrator rights are needed.
+app, including Warp Scribe (which uses warp-scribe.exe, not the CLI). It also
+installs warp-suite.exe in that folder and runs
+`warp-suite.exe register --bundle <folder>` so every installed app is in
+%USERPROFILE%\.warp\apps.json. No administrator rights are needed.
 
 Warp Scribe creates its own settings and history under
 %USERPROFILE%\.warp\scribe on first run. It never imports old omarchy-scribe
@@ -43,11 +52,22 @@ client sit together in apps\warp-scribe, so for example:
   apps\warp-scribe\warp-scribe-cli.exe --version
   apps\warp-scribe\warp-scribe-cli.exe doctor
 
+Keep warp-suite.exe at the extracted folder's root beside apps\. When an app
+needs to launch a sibling it asks that bundled helper to ensure the registry,
+or run
+
+  warp-suite.exe register --bundle <extracted folder>
+
+yourself; the registry then points at the portable copies. Without the helper
+the apps cannot create or repair their registry entries, so sibling launches
+only work while an existing entry is valid.
+
 Uninstall
 ---------
 
 Double-click uninstall.cmd. It removes exactly the files the installer wrote.
-User data under %USERPROFILE%\.warp is left alone.
+User data under %USERPROFILE%\.warp is left alone, including the app registry
+%USERPROFILE%\.warp\apps.json; the next install or helper run updates it.
 
 Unsigned builds
 ---------------

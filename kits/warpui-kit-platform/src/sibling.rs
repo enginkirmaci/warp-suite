@@ -1,19 +1,26 @@
 //! Launching and interrogating a sibling suite app.
 //!
-//! The bundle installs every binary in one `bin/`, so a sibling is found next
-//! to `current_exe()` first and on `PATH` second. That is a different question
-//! from warp-station's `exe::locate` (which resolves user-configured CLIs and
-//! probes the user-level install dirs); this module only knows the family's
-//! own executables, which ship together.
+//! The suite's app registry (`~/.warp/apps.json`) is the one source of truth
+//! for where a sibling lives. This module reads it; it never scans `PATH` or
+//! guesses from `current_exe()`. A probe ([`installed`], [`version`]) is a
+//! read only. When a launcher needs an app that is missing or stale, it may
+//! ask the `warp-suite` helper shipped with the bundle to repair the registry;
+//! the app itself never writes the file.
 //!
 //! Std only, so the headless crates can carry it too.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a sibling gets to answer `--version`.
 const VERSION_DEADLINE: Duration = Duration::from_secs(2);
+
+/// A miss may ask the helper to repair the registry once per process; the
+/// helper's `ensure` fills every app it can see, so a second spawn would add
+/// nothing to the same bundle.
+static ENSURE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 /// The executable's file name on this platform.
 pub fn exe_name(app: &str) -> String {
@@ -27,28 +34,33 @@ pub fn exe_name(app: &str) -> String {
     }
 }
 
-/// Where a sibling's binary is, if it is installed.
+/// Where a sibling's binary is, if the registry names a valid one.
 ///
 /// `app` is the binary stem (`warp-station`, `warp-notes`, …), not the display
-/// name. The bundle's own `bin/` wins over a stale copy earlier on `PATH`.
+/// name. This is a pure read: it never repairs the registry and never falls
+/// back to `PATH` or a neighbouring file. Launchers use [`launch_path`].
 pub fn binary(app: &str) -> Option<PathBuf> {
-    let name = exe_name(app);
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from))
-    {
-        let candidate = dir.join(&name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(&name))
-        .find(|candidate| candidate.is_file())
+    crate::registry::resolve(app)
 }
 
-/// Whether this app can offer "Open <sibling>" at all.
+/// Resolve a sibling for launching. A valid registry entry wins; when the
+/// entry is missing or stale, the bundle's helper gets one chance to `ensure`
+/// it before the registry is read again. Only suite apps trigger the helper.
+pub fn launch_path(app: &str) -> Option<PathBuf> {
+    if let Some(path) = binary(app) {
+        return Some(path);
+    }
+    if !crate::registry::is_suite_app(app) {
+        return None;
+    }
+    if !ensure_bundle() {
+        return None;
+    }
+    binary(app)
+}
+
+/// Whether this app can offer "Open <sibling>" at all. A pure registry read:
+/// probes run from render or background scan paths and must not spawn help.
 pub fn installed(app: &str) -> bool {
     binary(app).is_some()
 }
@@ -71,6 +83,72 @@ pub struct VersionInfo {
 /// it does not have to exit on its own.
 pub fn version(app: &str) -> Option<VersionInfo> {
     version_from(&binary(app)?)
+}
+
+/// Ask the helper next to this bundle (or an ancestor) to fill missing or
+/// stale registry entries. The helper is the only writer. This runs at most
+/// once per process; launchers call it implicitly, and an app may call it at
+/// startup before a render-only readiness gate reads the registry.
+pub fn ensure_bundle() -> bool {
+    if ENSURE_ATTEMPTED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let Some(helper) = helper_path() else {
+        tracing::debug!("no warp-suite helper next to this app");
+        return false;
+    };
+    let mut command = command(&helper);
+    command
+        .arg("ensure")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!("could not run {}: {err}", helper.display());
+            return false;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return true,
+            Ok(Some(status)) => {
+                tracing::debug!("warp-suite ensure failed: {status}");
+                return false;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::debug!("warp-suite ensure timed out");
+                return false;
+            }
+            Err(err) => {
+                tracing::debug!("could not wait for warp-suite ensure: {err}");
+                return false;
+            }
+        }
+    }
+}
+
+/// The helper next to the app, then its ancestors: the Linux/dev flat bin, the
+/// installed suite's root, and the portable bundle's root all work.
+fn helper_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?;
+    let name = exe_name("warp-suite");
+    for _ in 0..4 {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 fn version_from(binary: &Path) -> Option<VersionInfo> {
@@ -230,9 +308,9 @@ fn command(binary: &Path) -> Command {
 /// Windows gets `CREATE_NO_WINDOW` so a GUI that is really a console binary
 /// leaves no console behind.
 pub fn open(app: &str) -> Result<(), String> {
-    let Some(binary) = binary(app) else {
+    let Some(binary) = launch_path(app) else {
         return Err(format!(
-            "{app} is not installed next to this app or on PATH"
+            "{app} is not registered; run the suite installer or `warp-suite register`"
         ));
     };
     command(&binary)

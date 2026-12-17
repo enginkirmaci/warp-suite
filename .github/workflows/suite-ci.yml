@@ -4,7 +4,8 @@ name: suite-ci
 # them, but only the app repositories had a workflow: a kit that stopped
 # formatting, a manifest that stopped checking, or a stale pin table went
 # unnoticed until an app's CI failed against it. This job runs the gates
-# AGENTS.md lists for the suite itself, and nothing that needs an app checkout:
+# AGENTS.md lists for the suite itself, including the warp-suite helper, and
+# nothing that needs an app checkout:
 # with no `apps/*` links present the workspace is kit-only, which is exactly
 # what a fresh clone of this repository is.
 #
@@ -106,7 +107,7 @@ jobs:
           cargo clippy --all-targets \
             -p warpui-kit-core -p warpui-kit-diff -p warpui-kit-markdown \
             -p warpui-kit-picker -p warpui-kit-platform -p warpui-kit-worktree \
-            -p warpui-kit-build \
+            -p warpui-kit-build -p warp-suite-cli \
             -- -D warnings
 
       - name: cargo test
@@ -114,4 +115,4 @@ jobs:
           cargo test \
             -p warpui-kit-core -p warpui-kit-diff -p warpui-kit-markdown \
             -p warpui-kit-picker -p warpui-kit-platform -p warpui-kit-worktree \
-            -p warpui-kit-build
+            -p warpui-kit-build -p warp-suite-cli

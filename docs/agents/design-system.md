@@ -764,9 +764,9 @@ every one of them draws the same screen from `warpui_kit_core::about`:
   app appends its `AppId` variant, row, mark/glyph and licence there; the About
   list reads that order, and a titlebar's family row keeps the same relative
   order for the siblings it can launch;
-- the list holds only the members installed next to this binary or on `PATH`,
-  each row with that binary's own version; the row for the app you are in
-  carries a `This app` tag;
+- the list holds only the members the suite app registry (`~/.warp/apps.json`)
+  names and that answer `--version`, each row with that binary's own version;
+  the row for the app you are in carries a `This app` tag;
 - the detail is a hero (mark, channel tag, tagline, Repository / Changelog /
   Report an issue), a **Build** card (version, commit, channel, released on the
   running app, runtime) and a **Legal** card carrying the selected member's own
@@ -776,8 +776,8 @@ every one of them draws the same screen from `warpui_kit_core::about`:
   GPL-3.0;
 - the detail owns one filled primary: `Release notes` on the current app,
   `Open <app>` on a sibling, and `Open controls` (Station) or `Open Station`
-  (a sibling) for SnapIt. SnapIt's row appears only when its binary is
-  installed, which off Windows means never, and it has no primary there;
+  (a sibling) for SnapIt. SnapIt's row appears only when the registry names
+  its binary, which off Windows means never, and it has no primary there;
 - `Copy version` writes the selected member's line,
   `Warp Station 0.1.8 (d904edc) · dev` — one line, the format support asks for.
 

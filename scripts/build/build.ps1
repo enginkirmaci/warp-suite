@@ -5,10 +5,11 @@
 
 .DESCRIPTION
     The only Windows build path: local runs and the suite-release workflow both
-    call this script. Per app it builds the package's release binaries, stages
-    every bin target (plus any packaging\windows\settings seed) under
-    dist\windows\<app>, writes the portable zip, and - when the app ships an
-    Inno Setup script - compiles <app>-<version>-setup-x64.exe.
+    call this script. It builds the suite helper and stages it at
+    dist\windows\warp-suite.exe, then per app builds the package's release
+    binaries, stages every bin target (plus any packaging\windows\settings
+    seed) under dist\windows\<app>, writes the portable zip, and - when the
+    app ships an Inno Setup script - compiles <app>-<version>-setup-x64.exe.
 
 .PARAMETER Version
     Cross-check for the version in version.toml. A mismatch stops the build;
@@ -132,6 +133,32 @@ $released = if ($env:WARP_SUITE_RELEASED) { $env:WARP_SUITE_RELEASED } else { 'n
 $revisions = @(
     "suite $Version commit $env:WARP_SUITE_COMMIT channel $env:WARP_SUITE_CHANNEL released $released"
 )
+
+# The suite helper belongs to every Windows build, even a -App subset: the
+# bundle installer and the local installer use it to register apps. Stage it
+# at the suite root of dist\windows for the combined bundle and local install.
+$helper = Join-Path $dist 'warp-suite.exe'
+$helperMeta = & cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $helperMeta) { throw "cargo metadata failed at $root" }
+if ($DryRun) {
+    Write-Host "+ cargo build --release -p warp-suite-cli (at $root)"
+    Write-Host "+ stage $($helperMeta.target_directory)\release\warp-suite.exe -> $helper"
+} else {
+    Push-Location $root
+    try {
+        # No --locked here: a linked app build extends the kit-only lockfile.
+        & cargo build --release -p warp-suite-cli
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for warp-suite-cli' }
+    } finally {
+        Pop-Location
+    }
+    $helperSource = Join-Path $helperMeta.target_directory 'release\warp-suite.exe'
+    if (-not (Test-Path -LiteralPath $helperSource -PathType Leaf)) {
+        throw "release exe not found: $helperSource"
+    }
+    Copy-Item -LiteralPath $helperSource -Destination $helper -Force
+    Write-Host "helper: $helper"
+}
 
 foreach ($name in $appNames) {
     $dir = Get-Item (Join-Path (Join-Path $root 'apps') $name)

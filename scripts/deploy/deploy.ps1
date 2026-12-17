@@ -5,7 +5,10 @@
 
 .DESCRIPTION
     -Local installs a portable copy of what scripts\build\build.ps1 produced
-    (%LOCALAPPDATA%\Programs\<app> plus a Start Menu shortcut).
+    (%LOCALAPPDATA%\Programs\<app> plus a Start Menu shortcut), installs the
+    warp-suite helper at %LOCALAPPDATA%\Programs\warp-suite\warp-suite.exe and
+    runs `warp-suite set APP PATH` for each installed app so the registry
+    (~/.warp/apps.json) points at the local copies.
 
     -Release downloads the single warp-suite Windows ZIP and runs its
     bundle-install.ps1.
@@ -35,6 +38,8 @@ if ($env:WARP_SUITE_REPO) {
     $repo = if ($url -match 'github\.com[:/](.+?)(\.git)?$') { $Matches[1] } else { 'enginkirmaci/warp-suite' }
 }
 $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+$helperDir = Join-Path $programs 'warp-suite'
+$helperExe = Join-Path $helperDir 'warp-suite.exe'
 $stateDir = Join-Path $env:LOCALAPPDATA 'warp-suite'
 $record = Join-Path $stateDir 'installed.txt'
 $startMenu = [Environment]::GetFolderPath('Programs')
@@ -50,32 +55,92 @@ function Record-Path {
     Add-Content -Path $record -Value $Path
 }
 
+function Find-GuiExe {
+    param([string]$Directory, [string]$App)
+    # The app-named exe is the GUI when an app ships a console client beside
+    # it (Warp Scribe: warp-scribe.exe and warp-scribe-cli.exe).
+    $named = Join-Path $Directory "$App.exe"
+    if (Test-Path -LiteralPath $named -PathType Leaf) { return $named }
+    $exes = @(Get-ChildItem -LiteralPath $Directory -Filter *.exe -File |
+        Sort-Object Name)
+    $gui = $exes | Where-Object { $_.Name -notmatch '-cli\.exe$' } |
+        Select-Object -First 1
+    if ($gui) { return $gui.FullName }
+    if ($exes.Count -gt 0) { return $exes[0].FullName }
+    return $null
+}
+
 function Install-Portable {
     param([string]$Source)
-    $dirs = @(Get-ChildItem $Source -Directory |
-        Where-Object { -not $script:App -or $script:App -contains $_.Name } |
-        Sort-Object Name)
-    if ($dirs.Count -eq 0) { throw "no staged app under $Source" }
-    if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
+    $dirs = @()
+    if (Test-Path -LiteralPath $Source) {
+        $dirs = @(Get-ChildItem -LiteralPath $Source -Directory |
+            Where-Object { -not $script:App -or $script:App -contains $_.Name } |
+            Sort-Object Name)
+    }
+    if ($dirs.Count -eq 0) {
+        if ($DryRun) {
+            Write-Host "+ install $Source -> $programs"
+            Write-Host "+ copy $Source\warp-suite.exe -> $helperExe"
+            Write-Host "+ $helperExe set <app> <installed exe> (one pair per installed app)"
+            return
+        }
+        throw "no staged app under $Source"
+    }
+    $sourceHelper = Join-Path $Source 'warp-suite.exe'
+    if (-not $DryRun -and -not (Test-Path -LiteralPath $sourceHelper -PathType Leaf)) {
+        throw "missing suite helper: $sourceHelper (run scripts\build\build.ps1)"
+    }
+    if (-not $DryRun) {
+        New-Item -ItemType Directory -Force -Path $stateDir, $helperDir | Out-Null
+        Copy-Item -LiteralPath $sourceHelper -Destination $helperExe -Force
+        Record-Path $helperExe
+    }
+    if ($DryRun) {
+        Write-Host "+ install $Source -> $programs"
+        Write-Host "+ copy $sourceHelper -> $helperExe"
+    }
 
+    $setArgs = @('set')
     foreach ($d in $dirs) {
         $target = Join-Path $programs $d.Name
-        if ($DryRun) { Write-Host "+ copy $($d.FullName)\* -> $target"; continue }
+        $sourceExe = Find-GuiExe -Directory $d.FullName -App $d.Name
+        if (-not $sourceExe) { throw "no exe in $($d.FullName)" }
+        $exe = Join-Path $target (Split-Path -Leaf $sourceExe)
+        if ($DryRun) {
+            Write-Host "+ copy $($d.FullName)\* -> $target"
+            Write-Host "+ $helperExe set $($d.Name) $exe"
+            continue
+        }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Copy-Item (Join-Path $d.FullName '*') $target -Recurse -Force
         Get-ChildItem $target -Recurse -File | ForEach-Object { Record-Path $_.FullName }
 
-        $exe = Get-ChildItem $target -Filter *.exe -File | Select-Object -First 1
-        if (-not $exe) { throw "no exe in $target" }
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "no exe in $target" }
         $lnkPath = Join-Path $startMenu "$($d.Name).lnk"
         $shell = New-Object -ComObject WScript.Shell
         $lnk = $shell.CreateShortcut($lnkPath)
-        $lnk.TargetPath = $exe.FullName
+        $lnk.TargetPath = $exe
         $lnk.WorkingDirectory = $target
         $lnk.Save()
         Record-Path $lnkPath
+        $setArgs += @($d.Name, $exe)
         Write-Host "installed $($d.Name) -> $target"
     }
+
+    if ($DryRun -or $setArgs.Count -le 2) { return }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $registration = @(& $helperExe @setArgs 2>&1 | ForEach-Object { "$_" })
+        $registrationCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($registrationCode -ne 0) {
+        throw "warp-suite set failed (exit $registrationCode): $($registration -join ' ')"
+    }
+    Write-Host ($registration -join "`n")
 }
 
 function Install-Release {
@@ -131,7 +196,6 @@ if ($Local) {
     if ($script:App) { $buildArgs['App'] = $script:App }
     if ($DryRun) { $buildArgs['DryRun'] = $true }
     & (Join-Path $here '..\build\build.ps1') @buildArgs
-    if ($DryRun) { Write-Host "+ install $root\dist\windows -> $programs"; return }
     Install-Portable (Join-Path $root 'dist\windows')
 } elseif ($Bundle) {
     if (-not (Test-Path $Bundle)) { throw "no such bundle: $Bundle" }

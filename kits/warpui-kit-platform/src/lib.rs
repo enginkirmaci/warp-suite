@@ -17,6 +17,7 @@ pub mod io;
 pub mod logging;
 pub mod notes;
 pub mod paths;
+pub mod registry;
 pub mod sibling;
 
 #[cfg(feature = "assets")]

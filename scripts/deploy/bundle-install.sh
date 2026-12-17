@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Runs INSIDE an extracted warp-suite bundle (the same layout build.sh stages
-# and the release publishes): installs the Linux deliverables into ~/.local
-# and records every path it wrote, so uninstall (this script's --uninstall, or
-# scripts/deploy/deploy.sh --uninstall) removes exactly those files and
-# nothing else. User data under ~/.warp is never touched.
+# and the release publishes): installs the Linux deliverables into ~/.local,
+# asks the installed warp-suite helper to register the installed apps in
+# ~/.warp/apps.json, and records every path it wrote, so uninstall (this
+# script's --uninstall, or scripts/deploy/deploy.sh --uninstall) removes
+# exactly those files and nothing else. User data under ~/.warp is left alone
+# apart from that registry, which uninstall does not remove yet.
 #
 #   WARP_SUITE_BIN                 install the binaries here (default: ~/.local/bin)
 #   bundle-install.sh --uninstall  remove the recorded install (exact paths)
@@ -67,6 +69,11 @@ if [ "$mode" = uninstall ]; then
     exit 0
 fi
 
+if [ ! -x "$here/bin/warp-suite" ]; then
+    echo "bundle-install.sh: bundle has no helper (bin/warp-suite); rebuild the bundle" >&2
+    exit 1
+fi
+
 mkdir -p "$bin_root" "$state_dir"
 # Keep paths from an earlier install of a different subset (build.sh --app).
 previous="$(cat "$record" 2>/dev/null || true)"
@@ -78,6 +85,10 @@ for f in "$here"/bin/*; do
     install -m755 "$f" "$bin_root/"
     echo "$bin_root/$(basename "$f")" >> "$record"
 done
+
+# The registry is the only place the apps look for their siblings; the helper
+# that shipped in bin/ records every app now installed in bin_root.
+"$bin_root/warp-suite" register --bundle "$bin_root"
 
 app_dir="$data_root/applications"
 mkdir -p "$app_dir"

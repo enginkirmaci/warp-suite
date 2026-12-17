@@ -107,6 +107,8 @@ cargo clippy --locked --all-targets -p warp-agent -- -D warnings
 
 scripts/dev/refresh.sh                     # pull the apps' main, then build
 scripts/dev/refresh.sh --app warp-notes    # one app, sync and build
+scripts/dev/register-dev.sh                # build helper + register .build/target/debug
+scripts/dev/register-dev.sh --release      # register .build/target/release
 scripts/build/build.sh                     # Linux bundle + tarball
 scripts/build/build.sh --app warp-notes    # one app
 scripts/build/kit-build.sh                 # kit release artifacts in dist/kits/
@@ -117,11 +119,20 @@ uses the PowerShell scripts:
 
 ```powershell
 scripts\dev\link-apps.ps1
+scripts\dev\register-dev.ps1                # build helper + register .build\target\debug
+scripts\dev\register-dev.ps1 -Release       # register .build\target\release
 scripts\build\build.ps1 -DryRun
 scripts\build\build.ps1 -App warp-notes -NoPackage
 scripts\build\build.ps1 -App warp-scribe -NoPackage   # both exes + portable zip
 scripts\deploy\deploy.ps1 -Local
 ```
+
+Apps resolve each other through `~/.warp/apps.json`; they do not search `PATH`
+or their own folder. `register-dev.sh` / `register-dev.ps1` build the
+`warp-suite` helper and publish the apps already built into the shared target,
+so a normal development flow is: build the apps you want, then run the one
+register command. The combined bundle's installer writes the same registry,
+and the helper built into the bundle can `ensure` missing entries at runtime.
 
 `build.ps1` finds a Python 3.11+ interpreter (`python3`, `python` or `py -3`),
 asks cargo for the package's bin targets and stages **every** one of them into
@@ -216,8 +227,10 @@ on a dangling path. Delete it to build against the tag again.
 
 1. Create the app repository with `git subtree split` (history kept).
 2. Add the app to `suite.toml` with its tag and repo.
-3. Run `scripts/dev/link-apps.sh`; `--check` must report the new link.
-4. `cargo build -p <app>` from warp-suite to prove the workspace sees it.
+3. Add the app's binary stem to `registry::SUITE_APPS` in
+   `warpui-kit-platform`, so the `warp-suite` helper scans and registers it.
+4. Run `scripts/dev/link-apps.sh`; `--check` must report the new link.
+5. `cargo build -p <app>` from warp-suite to prove the workspace sees it.
 
 ## Removing an app
 

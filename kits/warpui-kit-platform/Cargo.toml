@@ -21,7 +21,7 @@ rand = "0.10"
 # trait only (no derive in this crate); apps derive with their own
 # `debug-embed` feature so dev builds embed assets too
 rust-embed = { workspace = true, optional = true, default-features = false }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true, default-features = false, features = ["std"] }
 tracing-appender = { workspace = true }

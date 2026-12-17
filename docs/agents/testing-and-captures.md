@@ -59,11 +59,12 @@ it through a closure that passes that app's snapshot.
   `debug_bounds`, not eyeballed.
 - A probe that writes shared state runs under a scratch `HOME`
   (`kits/warpui-kit-core/tests/text_size_probe.rs`,
-  `kits/warpui-kit-core/tests/palette_probe.rs`). Set `USERPROFILE` and
-  `XDG_CONFIG_HOME` too when Windows resolves the data root (see
-  `warp-station/tests/settings_probe.rs`), and serialize the HOME swaps behind a
-  lock. Inside core's own tests, process-wide state such as the scale factors
-  takes turns behind `fonts::factor_lock::serial()`.
+  `kits/warpui-kit-core/tests/palette_probe.rs`), including the suite app
+  registry (`~/.warp/apps.json`) that cross-app launch probes seed. Set
+  `USERPROFILE` and `XDG_CONFIG_HOME` too when Windows resolves the data root
+  (see `warp-station/tests/settings_probe.rs`), and serialize the HOME swaps
+  behind a lock. Inside core's own tests, process-wide state such as the scale
+  factors takes turns behind `fonts::factor_lock::serial()`.
 - The kit's own probes cover the shared controls: the text-size and palette
   probes write `~/.warp/ui.json` under their own scratch HOME, and
   `palette_follows_probe` source-scans the kit's drawing code so a fixed ramp

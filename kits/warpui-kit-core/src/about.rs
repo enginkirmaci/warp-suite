@@ -230,9 +230,9 @@ impl Member {
 }
 
 /// The installed members in the table's order: the running app from its own
-/// build facts, every other app that answers `--version` next to this binary or
-/// on `PATH`. A sibling that is present but cannot answer is logged and left
-/// out, so the list never offers a version it could not read.
+/// build facts, every other app the suite's app registry names and that
+/// answers `--version`. A registered sibling that cannot answer is logged and
+/// left out, so the list never offers a version it could not read.
 pub fn detect_installed(current: AppId, build: &Build) -> Vec<Member> {
     detect_installed_with(current, build, |binary| {
         if !warpui_kit_platform::sibling::installed(binary) {
