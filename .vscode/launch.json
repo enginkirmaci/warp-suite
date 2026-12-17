@@ -59,6 +59,14 @@
             "preLaunchTask": "cargo build (warp-flow)"
         },
         {
+            "name": "Rust: warp-scribe (Linux — gdb)",
+            "type": "gdb",
+            "request": "launch",
+            "target": "${workspaceFolder}/.build/target/debug/warp-scribe",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cargo build (warp-scribe)"
+        },
+        {
             "name": "Rust: warp-station (Windows — cppvsdbg)",
             "type": "cppvsdbg",
             "request": "launch",
@@ -102,6 +110,15 @@
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "preLaunchTask": "cargo build (warp-flow)"
+        },
+        {
+            "name": "Rust: warp-scribe (Windows — cppvsdbg)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/.build/target/debug/warp-scribe.exe",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo build (warp-scribe)"
         },
         {
             "name": "Rust: warp-snapit (Windows — cppvsdbg)",

@@ -52,6 +52,15 @@
             "problemMatcher": "$rustc"
         },
         {
+            "label": "cargo build (warp-scribe)",
+            "type": "shell",
+            "command": "cargo",
+            "args": ["build", "-p", "warp-scribe"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": "build",
+            "problemMatcher": "$rustc"
+        },
+        {
             "label": "cargo build (warp-snapit)",
             "type": "shell",
             "command": "cargo",
