@@ -402,7 +402,7 @@ ignores any older location.
 
 ## 7. UI tests recap
 
-- `gpui-kit = { version = "0.9", features = ["test-support"] }` under
+- `gpui-kit = { version = "1.0", features = ["test-support"] }` under
   `[dev-dependencies]` only.
 - `tests/<name>_probe.rs`, `#[gpui_kit::gpui::test]`,
   `cx.update(gpui_kit::init)` plus the app's `theme::apply_kit_theme`, real views

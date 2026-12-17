@@ -17,7 +17,7 @@ Currently in the suite:
 | warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on warp-agent's door (Rust/GPUI) |
 | warp-notes | [warp-notes](https://github.com/enginkirmaci/warp-notes) | Per-repo markdown notes with a live editor (Rust/GPUI) |
 | warp-pomodoro | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | Pomodoro focus timer with a live Station rail page, a countdown ring and a mini always-on-top card (Rust/GPUI) |
-| warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first dictation at the cursor with a live overlay, History, Settings and (Linux) an fcitx5 addon (Rust/GPUI); the Windows slice is implemented in the repository, with no Windows release published yet |
+| warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first dictation at the cursor with a live overlay, History, Settings and (Linux) an fcitx5 addon (Rust/GPUI); its Windows slice (GUI + console client, native Windows backends) ships in the pinned release |
 
 The C#/.NET SnapIt repo ([enginkirmaci/SnapIt](https://github.com/enginkirmaci/SnapIt))
 stays excluded — the Rust port above is the suite's zone snapper.
@@ -115,7 +115,7 @@ suite install (or a helper-registered set).
 | [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
 | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
 | [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper (not in the Linux bundle) |
-| [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | the dictation app: hold/toggle voice input, live overlay, History/re-paste, Settings/onboarding, a console client and, on Linux, the fcitx5 addon. The Windows slice is implemented in the repository (GUI + console client, native Windows backends); it is not published yet, so the current pin has no Windows asset |
+| [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | the dictation app: hold/toggle voice input, live overlay, History/re-paste, Settings/onboarding, a console client and, on Linux, the fcitx5 addon. The Windows slice (GUI + console client, native Windows backends) ships as a Windows portable ZIP and installer from the pinned release |
 
 ## Install on a Linux machine
 
@@ -137,11 +137,9 @@ with one shortcut per app, and records what it wrote for `uninstall.cmd`.
 
 The same ZIP is portable: run the executables under `apps\` directly without
 installing. It contains Warp Station, Warp Agent, Warp Flow, Warp Notes, Warp
-Pomodoro and Warp SnapIt. Warp Scribe joins the Windows ZIP only when the
-pinned app release ships `warp-scribe-<version>-windows-x64.zip`; the current
-`v0.1.42` pin predates its Windows slice, so it is absent until a
-Windows-capable release is published and pinned (T45, owner-gated). The
-published suite release predates that slice too.
+Pomodoro, Warp SnapIt and Warp Scribe. Warp Scribe joins the Windows ZIP when
+its pinned release ships `warp-scribe-<version>-windows-x64.zip`; the pinned
+release does.
 
 Windows builds are unsigned unless a release notes otherwise, so SmartScreen
 may warn on first run. Warp Scribe's fcitx5 addon and Hyprland Right Alt
