@@ -5,10 +5,10 @@
 
 .DESCRIPTION
     The only Windows build path: local runs and the suite-release workflow both
-    call this script. Per app it builds the release exe, stages it (plus any
-    packaging\windows\settings seed) under dist\windows\<app>, writes the
-    portable zip, and - when the app ships an Inno Setup script - compiles
-    <app>-<version>-setup-x64.exe.
+    call this script. Per app it builds the package's release binaries, stages
+    every bin target (plus any packaging\windows\settings seed) under
+    dist\windows\<app>, writes the portable zip, and - when the app ships an
+    Inno Setup script - compiles <app>-<version>-setup-x64.exe.
 
 .PARAMETER Version
     Cross-check for the version in version.toml. A mismatch stops the build;
@@ -162,8 +162,8 @@ foreach ($name in $appNames) {
     if (-not $pkg) { throw "$name (package $package) is not a workspace member" }
     $bins = @($pkg.targets | Where-Object { $_.kind -contains 'bin' } | ForEach-Object { $_.name })
     if ($bins.Count -eq 0) { throw "$name has no bin target" }
-    # The bin target may differ from the package name.
-    $bin = if ($bins -contains $package) { $package } else { $bins[0] }
+    # Stage every bin target, not just the package-named or first one: a
+    # multi-bin app (Warp Scribe: GUI + console client) ships all of them.
 
     $stage = Join-Path $dist $name
     $zip = Join-Path $dist "$name-$Version-windows-portable.zip"
@@ -172,7 +172,9 @@ foreach ($name in $appNames) {
 
     if ($DryRun) {
         Write-Host "+ cargo build --release -p $package (at $root)"
-        Write-Host "+ stage $($meta.target_directory)\release\${bin}.exe -> $stage"
+        foreach ($bin in $bins) {
+            Write-Host "+ stage $($meta.target_directory)\release\${bin}.exe -> $stage"
+        }
         Write-Host "+ Compress-Archive $stage\* -> $zip"
         if ($hasInstaller) {
             Write-Host "+ iscc /DMyAppVersion=$Version /DMySourceDir=$stage /DMyOutputDir=$dist $iss"
@@ -190,14 +192,43 @@ foreach ($name in $appNames) {
         Pop-Location
     }
 
-    $exe = Join-Path $meta.target_directory "release\${bin}.exe"
-    if (-not (Test-Path $exe)) { throw "release exe not found: $exe" }
+    $exes = @()
+    foreach ($bin in $bins) {
+        $exe = Join-Path $meta.target_directory "release\${bin}.exe"
+        if (-not (Test-Path $exe)) { throw "release exe not found: $exe" }
+        $exes += $exe
+    }
 
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Get-ChildItem $stage -Force | Remove-Item -Recurse -Force
-    Copy-Item $exe $stage
+    foreach ($exe in $exes) {
+        Copy-Item $exe $stage
+    }
     $extra = Join-Path $dir.FullName 'packaging\windows\settings'
     if (Test-Path $extra) { Copy-Item $extra $stage -Recurse }
+    # Preserve licence/provenance notices beside the executables. Apps that
+    # carry notices at their repository root get them staged generically;
+    # Warp Scribe's notices are required, never silently optional.
+    foreach ($notice in @('LICENSE', 'NOTICE')) {
+        $noticePath = Join-Path $dir.FullName $notice
+        if (Test-Path -LiteralPath $noticePath -PathType Leaf) {
+            Copy-Item -LiteralPath $noticePath -Destination $stage
+        } elseif ($name -eq 'warp-scribe') {
+            throw "required notice missing for ${name}: $noticePath"
+        }
+    }
+    if ($name -eq 'warp-scribe') {
+        foreach ($payload in @(
+                @{ Source = 'packaging\windows\warp-scribe.ico'; Name = 'warp-scribe.ico' },
+                @{ Source = 'packaging\windows\README.txt'; Name = 'README.txt' }
+            )) {
+            $payloadPath = Join-Path $dir.FullName $payload.Source
+            if (-not (Test-Path -LiteralPath $payloadPath -PathType Leaf)) {
+                throw "required Windows payload missing for ${name}: $payloadPath"
+            }
+            Copy-Item -LiteralPath $payloadPath -Destination (Join-Path $stage $payload.Name)
+        }
+    }
 
     Remove-Item $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip

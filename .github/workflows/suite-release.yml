@@ -82,13 +82,17 @@ jobs:
 
             Linux: extract the tarball and run `bundle-install.sh`, or use
             `./install.sh --release` from this repository. Warp Scribe is
-            included with its fcitx5 addon payload; it is Linux-only in v0.1.
+            included with its fcitx5 addon payload; that addon and the
+            Hyprland Right Alt snippet are Linux-only.
 
             Windows: extract `warp-suite-<version>-windows-x64.zip` and run
             `install.cmd`, or run the apps directly from the extracted
             `apps\` folder. The ZIP contains Warp Station, Warp Agent, Warp
-            Flow, Warp Notes, Warp Pomodoro and Warp SnapIt plus a Start Menu
-            setup and uninstaller. Warp Scribe is not in the Windows ZIP.
+            Flow, Warp Notes, Warp Pomodoro and Warp SnapIt, plus Warp
+            Scribe (GUI and console client) when its pinned release carries
+            `warp-scribe-<version>-windows-x64.zip`, and a Start Menu setup
+            and uninstaller. The pinned release's own assets decide whether
+            an app is present; the assembler never builds one.
 
             `REVISIONS.txt` inside each package records the kit and app pins.
           files: |

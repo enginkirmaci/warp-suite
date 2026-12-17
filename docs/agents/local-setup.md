@@ -112,6 +112,33 @@ scripts/build/build.sh --app warp-notes    # one app
 scripts/build/kit-build.sh                 # kit release artifacts in dist/kits/
 ```
 
+On Windows (Windows PowerShell 5.1+ or PowerShell 7) the same linked workspace
+uses the PowerShell scripts:
+
+```powershell
+scripts\dev\link-apps.ps1
+scripts\build\build.ps1 -DryRun
+scripts\build\build.ps1 -App warp-notes -NoPackage
+scripts\build\build.ps1 -App warp-scribe -NoPackage   # both exes + portable zip
+scripts\deploy\deploy.ps1 -Local
+```
+
+`build.ps1` finds a Python 3.11+ interpreter (`python3`, `python` or `py -3`),
+asks cargo for the package's bin targets and stages **every** one of them into
+`dist\windows\<app>\`. That matters for Warp Scribe (`warp-scribe.exe` GUI and
+`warp-scribe-cli.exe` console) and Warp Flow (`warp-flow.exe` plus its CLI);
+single-bin apps stage exactly the same exe as before. It also copies an app's
+`packaging\windows\settings` payload when present. Warp Scribe's Linux fcitx5
+addon hook (`linux_extra_build`) is never run by the Windows build: the addon
+and Hyprland snippet are Linux-only, while the Windows slice has native
+backends. `-NoPackage` skips Inno Setup for a portable-only local build; an app
+with `packaging\windows\<app>.iss` otherwise needs `iscc` on PATH, and a
+missing `iscc` stops a full build with a clear error. Warp Scribe's own release
+staging (`scripts\stage-release.ps1` in the app repository) is more lenient:
+it always writes the portable ZIP and builds its optional per-user installer
+only when `iscc` is available. The app's `windows_skip` knob remains for a
+Linux-only app, but Warp Scribe no longer sets it.
+
 `scripts/build/build.sh` stages every bin target of a package, any top-level
 `share/` payload, and runs an app's declared `linux_extra_build` hook with the
 bundle root. A hook's prerequisites belong to the Linux build: CMake plus the

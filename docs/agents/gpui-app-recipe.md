@@ -7,9 +7,11 @@ one, with the headless-state-machine split and a loopback door another app
 reads). Everything below is conventions they already follow — match them rather
 than inventing variants. `apps/warp-snapit` is the exception: a Windows-only
 Win32 binary that does not link the kit and does not follow this recipe.
-`apps/warp-scribe` is the Linux-only specialist: a tray-first GPUI host over a
-headless `warp-scribe-core` crate, with a raw layer-shell overlay and an
-fcitx5 addon hook; its README and `AGENTS.md` own those specifics.
+`apps/warp-scribe` is the Linux + Windows specialist: a tray-first GPUI host
+over a headless `warp-scribe-core` crate, with a raw layer-shell overlay and
+fcitx5 addon hook on Linux and native Windows tray/overlay/input/audio backends
+for its Windows slice. Its README, `AGENTS.md` and `docs/adr/0007-windows-platform.md`
+own those specifics.
 
 The blocks build together on **gpui-kit 0.9.0 + gpui-pre `=0.3.11`** (the pins
 in this checkout) and pass the gates; `logging.rs` and `paths.rs` are thin
@@ -355,8 +357,12 @@ and the notes-store scan is one-shot behind a marker.
   and `packaging/windows/` (`.iss`, `.ico`, `settings/`); there is no
   `install.sh` or `build.ps1` in an app. The suite owns every build and install
   step: `scripts/build/build.sh` (Linux bundle + tarball), `scripts/build/build.ps1`
-  (Windows zips + Inno Setup), `scripts/deploy.{sh,ps1}`,
-  `scripts/deploy/bundle-install.sh`. `scripts/build/build.sh` rewrites the desktop entry's
+  (Windows zips + optional Inno Setup), `scripts/deploy.{sh,ps1}`,
+  `scripts/deploy/bundle-install.{sh,ps1}`. The app repository owns its release
+  workflow and its app-level release staging
+  (`scripts/stage-release` on Linux, `scripts/stage-release.ps1` on Windows for
+  portable ZIP, optional per-user Inno Setup installer and `SHA256SUMS`).
+  `scripts/build/build.sh` rewrites the desktop entry's
   `Exec=` line with the `__WARP_SUITE_BIN__` placeholder resolved at install
   time, so a `.desktop` file must keep that placeholder.
 - A shipped app lives in `apps/<name>/` and carries build knobs in its own
@@ -381,10 +387,18 @@ and the notes-store scan is one-shot behind a marker.
   addon: fcitx5 5.1.x development headers). A clean kit-only/CI build that does
   not request that app does not run the hook.
 - Windows builds an installer only when `packaging/windows/<app>.iss` exists;
-  without one, `build.ps1` ships a portable zip. A Windows-only app sets
+  without one, `build.ps1` ships a portable zip. Like Linux, `build.ps1` stages
+  **every** bin target of the package into `dist\windows\<app>\` (plus
+  `packaging\windows\settings` when present), so a GUI + console app keeps both
+  exes: Warp Scribe ships `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp
+  Flow keeps `warp-flow-cli.exe`. `-NoPackage` skips installer compilation for
+  a portable-only build; otherwise a shipped `.iss` needs `iscc` on PATH and a
+  missing compiler is a named failure. A Windows-only app sets
   `linux_skip = true` (see `apps/warp-snapit` in its `app.toml`); a Linux-only
-  app sets `windows_skip = true` and the local Windows build reports it as
-  skipped instead of failing. Neither flag affects the other platform's build.
+  app may set `windows_skip = true` and the local Windows build then reports it
+  as skipped instead of failing (no current app does: Warp Scribe removed it
+  when its Windows slice landed). Neither flag affects the other platform's
+  build.
 - Linux system tray: `ksni` with `blocking`/`async-io` features
   (`KwmSwitcher/src/tray.rs`, outside the suite).
 - Autostart: FreeDesktop `.desktop` entry in the user autostart dir

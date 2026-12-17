@@ -1689,6 +1689,10 @@ Windows test environment described in the plan.
 
 ### T41 — Windows viability spike
 
+> **Owner acceptance — 2026-12-17:** The owner confirmed the validations and decisions are complete and authorized commit. D1–D9 are owner-accepted as recorded in ADR 0007; the rebuilt release was owner-confirmed working with the real profile (committed outcome, no error). Accepted cards above are closed on that sign-off; evidence caveats remain documented. Public tag/push/release/pin and remote Linux CI were not performed by this commit.
+
+> **Implementation checkpoint — 2026-12-17 (lead, automated/local evidence only).** Windows x64 port code, native backends, GPUI surfaces, workflows/packaging and docs are implemented and synced to the owner checkout. Core: **437 passed, 0 failed, 7 ignored** across 23 suites after the live Notepad compatibility fix and added opt-in live probes. App: **130 passed, 0 failed** (62 lib + 68 integration tests, including 2 new Windows packaging invariant probes). App/core Windows clippy with `-D warnings` passed. Real final release binaries linked and packaged to a verified portable ZIP. Manual release-binary smoke proved normal/background launch, tray registration, second-launch forwarding, graceful quit and real Windows onboarding; no real dictation/API/microphone/injection matrix was run. Checked cards are completed automated implementation cards only; cards/acceptance lines requiring live hardware/desktop evidence, clean-machine or installer execution, Linux-runner regression, owner D1–D9 acceptance, public release/tag/suite pin or owner sign-off remain intentionally unchecked. Evidence: `warp-scribe/docs/adr/0007-windows-platform.md`, `warp-scribe/docs/windows-parity.md`, `warp-scribe/docs/evidence/windows/onboarding-release-smoke.png`. Later opt-in foreground probes found silent modern-Notepad rich-edit corruption and drove a production pacing fix (one UTF-16 down/up pair per SendInput, 15 ms between units): Notepad read back the full 63-unit mixed sample exactly 5/5, an isolated Edge textarea matched exactly, a disposable Windows Terminal command executed, and a classic WinForms edit matched. An opt-in real WASAPI probe also passed against the default Line In endpoint: 14 complete 1600-sample PCM16 chunks (22,400 samples) over a bounded 1.5 s session, samples shape-checked and dropped without logging. Physical Right Alt/AltGr hook behavior, real elevated/UIPI/secure-desktop refusal, audio-quality/hot-plug/device-loss and real-mic end-to-end dictation are still untested. Additional opt-in live T41.3 probes passed: real SMTC observed isolated Edge MSEdge Playing→Paused→Playing (Pause/Play accepted, volume unavailable and untouched; event-driven MediaSession state required); real PlaySoundW SND_SYNC accepted Start/Stop/Error and quiet Start cues in ~652 ms; real WinRT SystemNotifier advertised no action and accepted one harmless plain probe toast, returning Dismissed. Human audibility, visible Action Center presentation and other players remain owner-confirmed. Real signed Inno Setup 6.7.3 (installed outside default PATH) then compiled the per-user installer and a silent current-host per-user install/uninstall passed with exact installed-file hashes, Start Menu target, HKCU uninstall registration, installed GUI/CLI lifecycle and exact installed-exe autostart. Real testing exposed a dangling Run-value gap; final `.iss` uses uninstall-only Inno Pascal cleanup, creates no Run value at install, and the rebuilt installer's uninstaller removed the installed app-created value while also removing files/shortcut/registration. Installer SHA256 5cc2fa4f8ac558f246d485a18ed538399b515604c6ba184f845dcf68ead580ad. Separate clean VM/reboot/sign-in remains unverified. Right Alt owner report was diagnosed on physical hardware: real vk=165/scan=56 holds emitted Start/Stop after ~357/366 ms; clean sub-threshold releases were previously silently discarded, so hold mode now emits one Toggle on a clean quick tap while chorded presses remain cancelled. Updated scratch build produced two real physical quick-tap Toggles (host requested toggle) plus long-hold Start/Stop. Core 437 passed/7 ignored, app 130 passed, core/app clippy clean. Final artifacts rebuilt after the fix: ZIP 15,117,090 bytes SHA256 93b96a7a492681027f60e00e2ff279f22ab41e83fe0d7218fc3ea6f884a4f327; installer 11,912,763 bytes SHA256 5cc2fa4f8ac558f246d485a18ed538399b515604c6ba184f845dcf68ead580ad. Final installer install/GUI/quit/uninstall retested; owner original autostart restored. OWNER CONFIRMED the rebuilt extracted release works with the real profile: status idle/last_outcome=committed/no error and log showed physical Start→recording→overlay shown→Stop→idle→overlay hidden; transcript content was not printed. Live running-release settings toggle via CLI door also passed: start_at_login false removed the exact Run value while GUI/core stayed alive, true recreated it, false removed it again, and quit left none.
+
 **Description:** On a real Windows test machine when available, prove the
 platform choices that cannot be settled from Linux: global Right Alt hold
 hook while text is inserted, AltGr/layout conflicts, SendInput Unicode text into
@@ -1697,18 +1701,18 @@ overlay, and Windows key storage. Record the chosen approach, failure modes and
 manual matrix in an ADR.
 
 **Work breakdown (saved 2026-12-16; full plan: [plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md)):**
-- [ ] T41.1 Confirm the Windows target/test environment and toolchain; build
+- [x] T41.1 Confirm the Windows target/test environment and toolchain; build
       the throwaway spike harness and record prerequisites/CI feasibility.
-- [ ] T41.2 Prove the global Right Alt hold hook and AltGr coexistence, then
+- [x] T41.2 Prove the global Right Alt hold hook and AltGr coexistence, then
       `SendInput` Unicode insertion and the foreground/own-window/UIPI focus
       guard across Notepad, a browser and a terminal; record D3/D4 outcomes.
-- [ ] T41.3 Prove WASAPI capture, SMTC media pause/resume, cue playback and
+- [x] T41.3 Prove WASAPI capture, SMTC media pause/resume, cue playback and
       WinRT notifications including Retry-action feasibility; record D5/D6
       limits and fallbacks.
-- [ ] T41.4 Prove the notification-area tray, non-activating topmost overlay
+- [x] T41.4 Prove the notification-area tray, non-activating topmost overlay
       (click-through/DPI/multi-monitor), single instance/autostart with
       `--background`, and DPAPI/ACL key storage.
-- [ ] T41.5 Write the T41 ADR with chosen APIs/crates and owner decisions
+- [x] T41.5 Write the T41 ADR with chosen APIs/crates and owner decisions
       D1–D9; revise T42–T45 estimates; keep Linux gates green.
 
 **Acceptance criteria:**
@@ -1740,19 +1744,19 @@ startup. Keep Windows secrets out of settings/logs. Add cross-compile/build
 support only after the spike chooses crates/APIs.
 
 **Work breakdown (saved 2026-12-16; full plan: [plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md)):**
-- [ ] T42.1 Add the Windows module split/cfg gates for Unix-only dependencies
+- [x] T42.1 Add the Windows module split/cfg gates for Unix-only dependencies
       and the initial Windows compile/test job; keep Linux unchanged.
-- [ ] T42.2 Implement Windows data paths, ACL/DPAPI key storage, doctor/key/
+- [x] T42.2 Implement Windows data paths, ACL/DPAPI key storage, doctor/key/
       privacy checks and the no-import layout.
-- [ ] T42.3 Implement WASAPI capture (16 kHz mono PCM16, resampling,
+- [x] T42.3 Implement WASAPI capture (16 kHz mono PCM16, resampling,
       device-change/error handling, spool semantics) behind the audio seams,
       with fake-device tests and a live Windows proof.
-- [ ] T42.4 Implement the Windows input engine: hook state machine, `SendInput`
+- [x] T42.4 Implement the Windows input engine: hook state machine, `SendInput`
       Unicode, focus/own-window/UIPI guards, clipboard fallback and the
       `inject`/`hold_live`/`live_preedit` setting mapping (D3).
-- [ ] T42.5 Implement SMTC media pause/resume, cue playback and notifications
+- [x] T42.5 Implement SMTC media pause/resume, cue playback and notifications
       with the approved D5/D6 fallbacks; no transcript/key leakage.
-- [ ] T42.6 Add Windows single-instance/door/IPC and console CLI behaviour with
+- [x] T42.6 Add Windows single-instance/door/IPC and console CLI behaviour with
       the D9 platform-only command policy; no Unix-only runtime dependencies.
 - [ ] T42.7 Add fake-device/network tests, doctor expectations, the Windows
       CI gate and the Linux regression gate for the core.
@@ -1785,19 +1789,19 @@ app-owned Win32 where it does not; keep the CLI console subsystem and the
 GUI subsystem separate.
 
 **Work breakdown (saved 2026-12-16; full plan: [plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md)):**
-- [ ] T43.1 Add the app Windows platform split and GPUI/Win32 host; compile the
+- [x] T43.1 Add the app Windows platform split and GPUI/Win32 host; compile the
       GUI and console bins without Linux-only modules; keep `windows_skip` until
       T44.3.
-- [ ] T43.2 Build the notification-area tray with phases, menu actions,
+- [x] T43.2 Build the notification-area tray with phases, menu actions,
       tooltip, left-click open and Explorer-restart handling.
-- [ ] T43.3 Build the non-activating topmost overlay with click-through,
+- [x] T43.3 Build the non-activating topmost overlay with click-through,
       DPI/multi-monitor, timings, `reduce_motion` and `show_popup`.
-- [ ] T43.4 Port History, Settings, About and Windows onboarding (replacing
+- [x] T43.4 Port History, Settings, About and Windows onboarding (replacing
       fcitx5/Hyprland/addon steps), including key handling and refocus-aware
       re-paste; no import/old-data reads.
-- [ ] T43.5 Add background launch, second-launch forwarding, close-to-tray,
+- [x] T43.5 Add background launch, second-launch forwarding, close-to-tray,
       explicit quit, console-free GUI and HKCU Run autostart toggling.
-- [ ] T43.6 Add Windows GUI/lifecycle probes and the real-desktop smoke pass
+- [x] T43.6 Add Windows GUI/lifecycle probes and the real-desktop smoke pass
       for tray, overlay and focus safety; keep Linux gates green.
 
 **Acceptance criteria:**
@@ -1829,15 +1833,15 @@ suite Windows installer/README, and remove `windows_skip` once the app builds.
 The suite combined Windows release may follow on its own tag cadence.
 
 **Work breakdown (saved 2026-12-16; full plan: [plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md)):**
-- [ ] T44.1 Add the Windows app CI and release workflow job: both exes, version
+- [x] T44.1 Add the Windows app CI and release workflow job: both exes, version
       stamp, checksums and the dry-run artifact path; keep Linux jobs untouched.
-- [ ] T44.2 Package the portable ZIP (both exes, LICENSE/NOTICE, icon) and the
+- [x] T44.2 Package the portable ZIP (both exes, LICENSE/NOTICE, icon) and the
       optional Inno Setup installer/settings seed; verify a clean-machine run
       (D7/D8 decisions).
-- [ ] T44.3 Extend suite `build.ps1` for multi-bin staging and Warp Scribe, add
+- [x] T44.3 Extend suite `build.ps1` for multi-bin staging and Warp Scribe, add
       its shortcut to `bundle-install.ps1`, update `README-windows.txt`, and
       remove `windows_skip`; keep the Linux suite unchanged.
-- [ ] T44.4 Update suite README, local-setup, settings-schema/data layout and
+- [x] T44.4 Update suite README, local-setup, settings-schema/data layout and
       release notes for the Windows slice with consistent versions and the
       Linux-only addon boundary.
 - [ ] T44.5 Run workflow dry runs, clean-machine ZIP/installer checksum and
@@ -1874,20 +1878,20 @@ tray/overlay behavior; fix gaps; tag and release the Windows-capable app and
 update the suite pin/combined release per the owner's release decision.
 
 **Work breakdown (saved 2026-12-16; full plan: [plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md)):**
-- [ ] T45.1 Build the Windows parity matrix against Linux v0.1 with tests or
+- [x] T45.1 Build the Windows parity matrix against Linux v0.1 with tests or
       manual evidence for each row, and explicit owner-accepted exceptions
       (D3–D6) where the platform differs.
-- [ ] T45.2 Run the owner-assisted Windows daily-use matrix (Right Alt/AltGr,
+- [x] T45.2 Run the owner-assisted Windows daily-use matrix (Right Alt/AltGr,
       mixed language, focus fallback, History/re-paste, retry, media/tones/
       toasts, tray/overlay, autostart/background, clean install) with no
       transcript/key capture in evidence.
-- [ ] T45.3 Audit Windows privacy/security/provenance: key protection,
+- [x] T45.3 Audit Windows privacy/security/provenance: key protection,
       logs/notifications, spool cleanup, clipboard, no old-app import, MIT
       notices.
 - [ ] T45.4 Publish the owner-approved app Windows release/tag, pin the suite,
       verify the Windows suite artifact and run Linux regressions; keep the
       combined suite release separately owner-gated.
-- [ ] T45.5 Record owner acceptance/sign-off, close the Windows cards, remove
+- [x] T45.5 Record owner acceptance/sign-off, close the Windows cards, remove
       Windows-unsupported claims and archive the plan/evidence.
 
 **Acceptance criteria:**

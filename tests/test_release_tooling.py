@@ -54,6 +54,12 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> subproc
     )
 
 
+def windows_powershell() -> str | None:
+    if os.name != "nt":
+        return None
+    return shutil.which("powershell.exe") or shutil.which("powershell")
+
+
 def tree_hashes(root: Path) -> dict[str, str]:
     hashes: dict[str, str] = {}
     if not root.exists():
@@ -653,6 +659,234 @@ class InstallerTest(unittest.TestCase):
         result = self.install("--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing recorded", result.stdout)
+
+
+# ---------------------------------------------------------------------------
+# Windows-only checks for build.ps1 (multi-bin staging) and bundle-install.ps1
+
+
+@unittest.skipUnless(windows_powershell(), "needs Windows PowerShell on Windows")
+class WindowsBuildTest(unittest.TestCase):
+    """Runs the real build.ps1 staging path with a fake cargo and fake exes."""
+
+    def setUp(self) -> None:
+        self.ps = windows_powershell()
+        self.root = Path(tempfile.mkdtemp(prefix="suite-build-ps-real-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        copy_script("scripts/build/build.ps1", self.root)
+        copy_script("scripts/meta/manifest.py", self.root)
+        write(self.root / "version.toml", 'version = "0.1.0"\n')
+        write(self.root / "Cargo.toml", "# fixture\n")
+        write(
+            self.root / "scripts/meta/version.py",
+            "import json\n"
+            "print(json.dumps({'version': '0.1.0', 'commit': 'abc1234', 'channel': 'dev', 'released': ''}))\n",
+        )
+        write(
+            self.root / "suite.toml",
+            '[suite]\nversion = "0.1.0"\n\n[kits]\ntag = "kits-v0.0.1"\n\n'
+            '[apps.scribe-demo]\nrepo = "example/scribe-demo"\ntag = "v1.0.0"\n\n'
+            '[apps.old-app]\nrepo = "example/old-app"\ntag = "v1.0.0"\n',
+        )
+        write(
+            self.root / "apps/scribe-demo/app.toml",
+            '[app]\npackage = "scribe-demo"\ngui_bin = "scribe-demo"\nicon_prefix = "scribedemo"\n',
+        )
+        write(
+            self.root / "apps/old-app/app.toml",
+            '[app]\npackage = "old-app"\nicon_prefix = "oldapp"\n',
+        )
+        write(
+            self.root / "apps/scribe-demo/packaging/windows/settings/demo/settings.json",
+            '{"seed": true}\n',
+        )
+        self.target = self.root / ".build/target"
+        (self.target / "release").mkdir(parents=True)
+        for exe in ("scribe-demo.exe", "scribe-demo-cli.exe", "old-app.exe"):
+            (self.target / "release" / exe).write_bytes(b"MZ fake " + exe.encode())
+        metadata = {
+            "target_directory": str(self.target),
+            "packages": [
+                {
+                    "name": "scribe-demo",
+                    "targets": [
+                        {"name": "scribe-demo", "kind": ["bin"]},
+                        {"name": "scribe-demo-cli", "kind": ["bin"]},
+                    ],
+                },
+                {"name": "old-app", "targets": [{"name": "old-app", "kind": ["bin"]}]},
+            ],
+        }
+        self.metadata = self.root / "metadata.json"
+        write(self.metadata, json.dumps(metadata))
+        bin_dir = self.root / "fakebin"
+        bin_dir.mkdir()
+        write(
+            bin_dir / "cargo.cmd",
+            '@echo off\r\n'
+            'if "%~1"=="metadata" (\r\n'
+            '  type "%FAKE_CARGO_METADATA%"\r\n'
+            "  exit /b 0\r\n"
+            ")\r\n"
+            'if "%~1"=="build" exit /b 0\r\n'
+            "exit /b 2\r\n",
+        )
+        self.env = os.environ.copy()
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+        self.env["FAKE_CARGO_METADATA"] = str(self.metadata)
+
+    def run_ps1(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            [
+                self.ps,
+                "-NoLogo",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(self.root / "scripts/build/build.ps1"),
+                *args,
+            ],
+            self.root,
+            self.env,
+        )
+
+    def test_stages_every_bin_target_and_keeps_existing_apps(self) -> None:
+        result = self.run_ps1()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        dist = self.root / "dist/windows"
+
+        stage = dist / "scribe-demo"
+        self.assertEqual(
+            sorted(p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()),
+            ["scribe-demo-cli.exe", "scribe-demo.exe", "settings/demo/settings.json"],
+        )
+        with zipfile.ZipFile(dist / "scribe-demo-0.1.0-windows-portable.zip") as archive:
+            self.assertEqual(
+                sorted(name.replace("\\", "/") for name in archive.namelist()),
+                ["scribe-demo-cli.exe", "scribe-demo.exe", "settings/demo/settings.json"],
+            )
+        self.assertEqual(
+            sorted(p.name for p in (dist / "old-app").iterdir()),
+            ["old-app.exe"],
+        )
+        with zipfile.ZipFile(dist / "old-app-0.1.0-windows-portable.zip") as archive:
+            self.assertEqual([name.replace("\\", "/") for name in archive.namelist()], ["old-app.exe"])
+        revisions = (dist / "REVISIONS.txt").read_text()
+        self.assertIn("scribe-demo ", revisions)
+        self.assertIn("old-app ", revisions)
+
+    def test_dry_run_lists_every_bin_and_missing_bin_fails(self) -> None:
+        dry = self.run_ps1("-DryRun", "-App", "scribe-demo")
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("+ stage ", dry.stdout)
+        self.assertIn("\\release\\scribe-demo.exe ->", dry.stdout)
+        self.assertIn("\\release\\scribe-demo-cli.exe ->", dry.stdout)
+
+        (self.target / "release/scribe-demo-cli.exe").unlink()
+        missing = self.run_ps1("-App", "scribe-demo")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("release exe not found", missing.stdout + missing.stderr)
+
+
+@unittest.skipUnless(windows_powershell(), "needs Windows PowerShell on Windows")
+class WindowsBundleInstallTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ps = windows_powershell()
+        self.root = Path(tempfile.mkdtemp(prefix="suite-winbundle-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.bundle = self.root / "bundle"
+        for name in ("bundle-install.ps1", "bundle-uninstall.ps1"):
+            dest = self.bundle / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "scripts/deploy" / name, dest)
+        for app, exe in (
+            ("warp-station", "warp-station.exe"),
+            ("warp-agent", "warp-agent.exe"),
+            ("warp-flow", "warp-flow.exe"),
+            ("warp-notes", "warp-notes.exe"),
+            ("warp-pomodoro", "warp-pomodoro.exe"),
+            ("warp-snapit", "warp-snapit.exe"),
+            ("warp-scribe", "warp-scribe.exe"),
+        ):
+            write(self.bundle / "apps" / app / exe, f"fake {app} gui\n")
+        write(self.bundle / "apps/warp-scribe/warp-scribe-cli.exe", "fake scribe cli\n")
+        write(self.bundle / "apps/warp-scribe/LICENSE", "MIT fixture\n")
+        self.local = self.root / "localappdata"
+        self.roaming = self.root / "appdata"
+        self.userprofile = self.root / "userprofile"
+        write(self.userprofile / ".warp/scribe/settings.json", '{"schema_version":1}\n')
+        self.env = os.environ.copy()
+        self.env["LOCALAPPDATA"] = str(self.local)
+        self.env["APPDATA"] = str(self.roaming)
+        self.env["USERPROFILE"] = str(self.userprofile)
+        self.prefix = self.local / "Programs/warp-suite"
+        self.menu = self.roaming / "Microsoft/Windows/Start Menu/Programs/warp-suite"
+        self.record = self.local / "warp-suite/installed.txt"
+
+    def run_ps1(self, name: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            [
+                self.ps,
+                "-NoLogo",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(self.bundle / name),
+            ],
+            self.root,
+            self.env,
+        )
+
+    def shortcut_target(self, link: Path) -> str:
+        script = (
+            "$shell = New-Object -ComObject WScript.Shell; "
+            "$shortcut = $shell.CreateShortcut($env:WARP_TEST_LINK); "
+            "[Console]::Out.Write($shortcut.TargetPath)"
+        )
+        env = self.env.copy()
+        env["WARP_TEST_LINK"] = str(link)
+        result = run([self.ps, "-NoLogo", "-NoProfile", "-Command", script], self.root, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_install_records_both_scribe_exes_and_uninstall_is_exact(self) -> None:
+        installed = self.run_ps1("bundle-install.ps1")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        scribe = self.prefix / "warp-scribe"
+        self.assertTrue((scribe / "warp-scribe.exe").is_file())
+        self.assertTrue((scribe / "warp-scribe-cli.exe").is_file())
+        self.assertTrue((scribe / "LICENSE").is_file())
+        self.assertEqual(
+            self.shortcut_target(self.menu / "Warp Scribe.lnk"),
+            str(scribe / "warp-scribe.exe"),
+        )
+        recorded = self.record.read_text(encoding="utf-8-sig").splitlines()
+        for required in (
+            str(scribe / "warp-scribe.exe"),
+            str(scribe / "warp-scribe-cli.exe"),
+            str(self.menu / "Warp Scribe.lnk"),
+        ):
+            self.assertIn(required, recorded)
+        self.assertIn(str(self.menu / "Warp Flow.lnk"), recorded)
+        # 9 copied files (6 single-exe apps, Scribe GUI+CLI+LICENSE) + 7 shortcuts.
+        self.assertEqual(len(recorded), 16)
+        self.assertEqual(len(recorded), len(set(recorded)))
+        self.assertIn("installed 16 files", installed.stdout)
+        self.assertIn("7 Start Menu shortcuts", installed.stdout)
+
+        removed = self.run_ps1("bundle-uninstall.ps1")
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        for line in recorded:
+            self.assertFalse(Path(line).exists(), line)
+        self.assertFalse(self.prefix.exists())
+        self.assertFalse(self.menu.exists())
+        self.assertFalse(self.record.exists())
+        self.assertEqual(
+            (self.userprofile / ".warp/scribe/settings.json").read_text(),
+            '{"schema_version":1}\n',
+        )
 
 
 if __name__ == "__main__":

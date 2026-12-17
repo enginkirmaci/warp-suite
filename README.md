@@ -17,7 +17,7 @@ Currently in the suite:
 | warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on warp-agent's door (Rust/GPUI) |
 | warp-notes | [warp-notes](https://github.com/enginkirmaci/warp-notes) | Per-repo markdown notes with a live editor (Rust/GPUI) |
 | warp-pomodoro | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | Pomodoro focus timer with a live Station rail page, a countdown ring and a mini always-on-top card (Rust/GPUI) |
-| warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first Linux dictation at the cursor with a live overlay, History, Settings and an fcitx5 addon (Rust/GPUI) |
+| warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first dictation at the cursor with a live overlay, History, Settings and (Linux) an fcitx5 addon (Rust/GPUI); the Windows slice is implemented in the repository, with no Windows release published yet |
 
 The C#/.NET SnapIt repo ([enginkirmaci/SnapIt](https://github.com/enginkirmaci/SnapIt))
 stays excluded — the Rust port above is the suite's zone snapper.
@@ -105,7 +105,7 @@ from the assets under its `packaging/`.
 | [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
 | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
 | [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper (not in the Linux bundle) |
-| [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | the Linux dictation app: hold/toggle voice input, live overlay, History/re-paste, Settings/onboarding and the fcitx5 addon (Linux-only in v0.1; no Windows asset) |
+| [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | the dictation app: hold/toggle voice input, live overlay, History/re-paste, Settings/onboarding, a console client and, on Linux, the fcitx5 addon. The Windows slice is implemented in the repository (GUI + console client, native Windows backends); it is not published yet, so the current pin has no Windows asset |
 
 ## Install on a Linux machine
 
@@ -127,7 +127,17 @@ with one shortcut per app, and records what it wrote for `uninstall.cmd`.
 
 The same ZIP is portable: run the executables under `apps\` directly without
 installing. It contains Warp Station, Warp Agent, Warp Flow, Warp Notes, Warp
-Pomodoro and Warp SnapIt.
+Pomodoro and Warp SnapIt. Warp Scribe joins the Windows ZIP only when the
+pinned app release ships `warp-scribe-<version>-windows-x64.zip`; the current
+`v0.1.42` pin predates its Windows slice, so it is absent until a
+Windows-capable release is published and pinned (T45, owner-gated). The
+published suite release predates that slice too.
+
+Windows builds are unsigned unless a release notes otherwise, so SmartScreen
+may warn on first run. Warp Scribe's fcitx5 addon and Hyprland Right Alt
+snippet are Linux-only; the Windows app uses native Windows backends, keeps
+its own state under `%USERPROFILE%\.warp\scribe` and never reads
+`omarchy-scribe` data.
 
 ## Build and deploy locally
 
@@ -157,10 +167,20 @@ scripts\dev\link-apps.ps1          # junctions on Windows
 scripts\dev\refresh.ps1            # latest main, then a portable build (no installers)
 scripts\build\build.ps1            # Windows: dist\windows\ zips + installers
 scripts\build\build.ps1 -App warp-notes -NoPackage
+scripts\build\build.ps1 -App warp-scribe -NoPackage   # stages GUI + CLI exes in dist\windows\warp-scribe
 scripts\deploy\deploy.ps1 -Local   # build, then install a portable copy
 scripts\deploy\deploy.ps1 -Release # install the published Windows ZIP
 scripts\deploy\deploy.ps1 -Uninstall
 ```
+
+`build.ps1` stages every bin target of a package, so multi-bin apps keep their
+whole payload: Warp Scribe stages `warp-scribe.exe` and
+`warp-scribe-cli.exe` (and Warp Flow keeps `warp-flow-cli.exe` beside the GUI).
+`bundle-install.ps1` creates Start Menu shortcuts only for the GUI executables;
+Warp Scribe's shortcut targets `apps\warp-scribe\warp-scribe.exe`, while the
+console client is installed beside it without a shortcut. The Linux fcitx5
+addon hook never runs in the Windows build; `packaging\windows\settings` is
+copied when an app ships one.
 
 `refresh.sh` / `refresh.ps1` fetch each app's `origin`, fast-forward `main` and
 then call the platform build with installers off (`build.ps1 -NoPackage` on
@@ -188,10 +208,11 @@ Both builds default the version to `git describe --tags --always
 | `kits/` | the seven `warpui-kit-*` crates, members of the kit workspace; their paths live in the root `[workspace.dependencies]` |
 | `scripts/dev/refresh.sh` | pulls each app's latest `main`, then builds without installers (`refresh.ps1` on Windows) |
 | `scripts/build/build.sh` | Linux build: `cargo build --release` each app → `dist/linux/warp-suite-<v>-linux/` + tarball |
-| `scripts/build/build.ps1` | Windows build: `dist/windows/` portable zips + Inno Setup installers |
+| `scripts/build/build.ps1` | Windows build: every bin target per app → `dist/windows/` portable zips + optional Inno Setup installers |
 | `scripts/deploy/deploy.sh` | Linux install/uninstall: local bundle or published release |
 | `scripts/deploy/deploy.ps1` | Windows install/uninstall: portable locally, the combined ZIP from a release |
-| `scripts/deploy/bundle-install.sh` | runs inside an extracted bundle; installs binaries, desktop entries, icons and `share/` payloads into `~/.local` and records what it wrote; `--uninstall` removes exactly those paths |
+| `scripts/deploy/bundle-install.sh` | runs inside an extracted Linux bundle; installs binaries, desktop entries, icons and `share/` payloads into `~/.local` and records what it wrote; `--uninstall` removes exactly those paths |
+| `scripts/deploy/bundle-install.ps1` | runs inside an extracted Windows bundle; copies every app folder to `%LOCALAPPDATA%\Programs\warp-suite`, creates one Start Menu shortcut per GUI app (Warp Scribe included, targeting `warp-scribe.exe`) and records the files; `bundle-uninstall.ps1` removes what was recorded |
 | `install.sh` | shim over `scripts/deploy/deploy.sh` for the documented one-liner |
 | `.github/workflows/suite-release.yml` | the combined release pipeline |
 
@@ -299,7 +320,10 @@ together. When one changes, update the other side in the **same** commit.
   SnapIt settings in `snapit/`, the shared `ui.json` at the root and one
   `logs/` for every app's rolling file. Warp Scribe keeps its versioned
   `settings.json`, private `api-key` (`0600`), `history.json` and transient
-  `recordings/` under `scribe/`; it never imports the old `omarchy-scribe`
+  `recordings/` under `scribe/`; on Windows the same tree is
+  `%USERPROFILE%\.warp` (Warp Scribe resolves `USERPROFILE` before `HOME`) and
+  private files get an owner-only DACL, with the API key protected per user
+  rather than stored as plaintext. It never imports the old `omarchy-scribe`
   data. Station and agent keep regenerable caches in
   `<app>/cache/`; deleting one loses no user setting or repo tag. The notes
   store is user content, not app data, so it stays outside at `~/notes`.
@@ -341,11 +365,18 @@ The app's `app.toml` carries the build knobs (`package`, `linux_build`,
 existing apps may omit the optional keys. Linux stages **every** bin target of
 the package, merges the app's top-level `share/` payload into the bundle's
 `share/` tree, and runs `linux_extra_build` with the bundle root when declared.
-`gui_bin` names the binary in the desktop entry's `Exec=` line (default: the
-package-named bin, else the first bin). `windows_skip = true` skips a
-Linux-only app on the local Windows build without failing it; it never skips a
-Linux build. `linux_skip = true` does the reverse for a Windows-only app.
-Windows compiles an installer only when `packaging/windows/<app>.iss` exists.
+`gui_bin` names the binary in the Linux desktop entry's `Exec=` line (default:
+the package-named bin, else the first bin). Windows `build.ps1` also stages
+**every** bin target of the package into `dist\windows\<app>\` (plus
+`packaging\windows\settings` when present), so Warp Scribe ships both
+`warp-scribe.exe` and `warp-scribe-cli.exe` and Warp Flow keeps its CLI.
+`windows_skip = true` remains available for a Linux-only app and makes the
+local Windows build report it as skipped without failing; it never skips a
+Linux build, and no current app sets it (Warp Scribe removed it for its Windows
+slice). `linux_skip = true` does the reverse for the Windows-only SnapIt.
+Windows `build.ps1` compiles an installer only when
+`packaging/windows/<app>.iss` exists and `-NoPackage` was not passed; apps
+without one, and every app with `-NoPackage`, still get a portable zip.
 
 ## Notes
 

@@ -1,12 +1,51 @@
 # Implementation Plan: warp-scribe Windows (T41–T45)
 
-Status: planning saved 2026-12-16; implementation **not started**. Linux v0.1 is
-released as 0.1.42. No Windows code, Windows CI job, release asset or suite
-entry exists; `app.toml` keeps `windows_skip = true`. The acceptance contract is
-the T41–T45 cards in [todo.md](../tasks/todo.md); those cards now carry the
-subtask checklists T41.1–T45.5. This file records the scope, technical approach,
-order, gates, evidence and owner decisions still to settle.
+Status: **owner accepted — 2026-12-17.** The owner explicitly confirmed that
+the validations and decisions are complete and authorized committing the
+implementation. D1–D9 are owner-accepted decisions. Physical Right Alt
+quick-tap/hold was diagnosed and fixed with the owner; the rebuilt release
+running in the owner's real profile produced committed takes without error.
+Linux v0.1.42 remains the released public baseline: this acceptance and its
+commits do not create a tag, push, public release, signing identity, suite pin
+or combined suite dispatch. Evidence still distinguishes executed automated/
+real-API checks from owner-confirmed checks and caveats not independently run
+(such as a separate clean VM and remote Linux CI).
+Automated evidence recorded on the Windows 11 x64 build host: core **437 passed,
+0 failed, 7 ignored** across 23 suites after the live Notepad/WASAPI/SMTC/cue/toast probes; app
+**130 passed, 0 failed** (62 library + 68 integration; includes 2 new pure packaging invariant tests);
+Windows app/core clippy `-D warnings` passed; final release binaries rebuilt
+after that fix and staged into a portable ZIP with verified entries/checksums/
+PE subsystems. The user's signed local Inno Setup 6.7.3 compiler was found outside PATH; with its directory prepended, the real stage script also compiled the per-user installer. Silent current-user install/uninstall on this host passed, including installed GUI/CLI lifecycle and Start Menu/uninstall registration. A found dangling-autostart gap was fixed with uninstall-only Inno Pascal cleanup; rebuilt installer created no Run value at install and its uninstaller removed the app-created HKCU Run value. Installer SHA256 5cc2fa4f8ac558f246d485a18ed538399b515604c6ba184f845dcf68ead580ad. A separate clean VM/reboot is not yet verified. Live CLI-door settings toggles on the running final release removed/recreated/removed the exact HKCU Run value while the host stayed alive; graceful quit with it disabled left none. Following the owner's physical Right Alt report, diagnostics proved vk=165/scan=56 long holds already emitted Start/Stop (~357/366 ms) while quick clean taps were silently dropped below 350 ms. Hold mode now also emits one Toggle on a clean quick tap; chords still cancel. The owner physically confirmed two quick-tap Toggles and long-hold Start/Stop on the updated diagnostic build. Core 437/7 ignored and app 130 passed, clippy clean; final ZIP/installer rebuilt and retested, hashes recorded in ADR. Owner then confirmed the rebuilt extracted release works with their real profile; status showed committed outcome with no error and logs recorded Start→recording→Stop→idle. Residual GPUI non-fatal move/resize RefCell diagnostics still appear when the overlay is shown and need cleanup/interactive verification. Opt-in live probes using the production engine found silent
+Notepad rich-text burst corruption, fixed it with per-UTF-16-unit SendInput
+pacing (15 ms), and then read back the exact mixed sample from modern Notepad
+5/5 and an isolated Edge textarea; a disposable Windows Terminal command ran
+and a classic WinForms edit matched. An opt-in live WASAPI probe also captured 14 complete 1600-sample PCM16 chunks
+(22,400 samples) from the default Line In endpoint in a bounded 1.5 s session;
+samples were shape-checked and dropped without logging. Real physical Right
+Alt/AltGr, real UIPI refusal, audio-quality/hot-plug/device-loss and
+real-microphone end-to-end dictation remain untested for the live desktop matrix.
+Further opt-in T41.3 probes passed: real SMTC enumerated a playing isolated
+Edge MSEdge session and observed Playing→Paused→Playing with volume untouched;
+real PlaySoundW accepted all generated cues plus the quiet path (~652 ms);
+the real WinRT SystemNotifier accepted one plain harmless toast with no action.
+Human audibility, visible Action Center presentation and other players remain
+owner-confirmed. Real release-binary smoke covered
+normal/background launch, onboarding window, hook startup, notification-area
+registration, second-launch forwarding and explicit quit. A read-only privacy/
+security audit was completed and its high/medium findings were fixed
+(CSPRNG IPC bearer, unconditional elevated/UIAccess refusal, honest cleanup
+failure handling, sanitized remote error controls, notices in local suite
+staging). Details: `warp-scribe/docs/adr/0007-windows-platform.md` and
+`warp-scribe/docs/windows-parity.md`.
 
+Still owner-assisted/gated: physical microphone/API dictation and hot-plug,
+real Notepad/Edge/terminal AltGr/SendInput/focus/UIPI checks, real clipboard,
+SMTC players/toasts/audible cues, tray clicks/menu/Explorer restart, overlay
+visual click-through/non-activation/multi-monitor, installed autostart sign-in,
+second-user DPAPI/ACL checks, real Inno compile/clean-machine install, GitHub
+Actions execution/Linux-runner regression, D1–D9 owner acceptance, version/
+tag/release/pin. Checked todo breakdown cards mean their automated implementation
+is complete, not that these owner gates were waived.
 ## Decisions to settle (owner / T41 spike)
 
 | ID | Decision | Proposed default until decided | When / owner |

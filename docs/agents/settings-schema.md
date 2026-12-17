@@ -40,11 +40,23 @@ compatibility rules that must not drift.
 | `~/.warp/scribe/settings.json` | warp-scribe | versioned settings |
 | `~/.warp/scribe/history.json` | warp-scribe | versioned transcript history with metadata |
 | `~/.warp/scribe/onboarding.json` | warp-scribe | onboarding completion marker |
-| `~/.warp/scribe/api-key` | warp-scribe | private API key (not JSON; mode `0600`) |
+| `~/.warp/scribe/api-key` | warp-scribe | private API key (not JSON; mode `0600` on Linux, current-user DPAPI blob on Windows) |
 | `~/.warp/ui.json` | warpui-kit-core | shared additive map |
 | `~/.warp/snapit/settings.json` | warp-snapit | versioned settings |
 | `~/.warp/snapit/excluded_applications.json` | warp-snapit | versioned exclusions |
 | `~/.warp/snapit/layouts/*.json` | warp-snapit / warp-station | versioned layouts |
+
+`~/.warp` is the per-user home on both platforms. On Windows it is
+`%USERPROFILE%\.warp` (the kit paths and Warp Scribe resolve `USERPROFILE`
+before `HOME`, so a POSIX-style `HOME` inherited from Git Bash does not move
+the tree); the folder names, JSON schemas and no-import rules below are the
+same. Private directories and files use an owner-only protected DACL on
+Windows where Linux uses `0700`/`0600` mode bits. Warp Scribe's Windows slice
+stores its API key as a current-user DPAPI blob with application entropy under
+that same `scribe/` folder; the file is not plaintext and a foreign or corrupt
+blob fails closed. Windows state lives under `%USERPROFILE%\.warp\scribe`, not
+under `%APPDATA%` or `%LOCALAPPDATA%`; only the portable/installed program
+files use `%LOCALAPPDATA%\Programs`.
 
 ## Naming
 
@@ -268,12 +280,14 @@ default true except `filter_background_audio`, `multilang_mode`,
 ranges in the app's `docs/configuration.md`. Unknown keys from a newer build
 survive a save; a newer `schema_version` is left untouched.
 
-`api-key` is a separate private key file (`0600`), never part of
-`settings.json`. `history.json` holds the versioned transcript text and
-metadata; `recordings/` holds only transient failed-take WAVs and is not user
-settings. Warp Scribe never reads or imports the old `omarchy-scribe`
-config/key/history/language files (owner decision, 2026-12-16); old installs
-are not a migration source.
+`api-key` is a separate private key file (`0600` on Linux; on Windows an
+owner-only ACL protects a current-user DPAPI blob), never part of
+`settings.json`. The same schema applies on Windows under
+`%USERPROFILE%\.warp\scribe`. `history.json` holds the versioned transcript
+text and metadata; `recordings/` holds only transient failed-take WAVs and is
+not user settings. Warp Scribe never reads or imports the old
+`omarchy-scribe` config/key/history/language files (owner decision,
+2026-12-16); old installs are not a migration source.
 
 ## warp-station Pomodoro snapshot
 
@@ -355,4 +369,6 @@ rewritten without them.
   rewritten.
 - Warp Scribe is self-contained: it has no importer and never reads old
   `omarchy-scribe` data. Its settings/onboarding/history stay in
-  `~/.warp/scribe`; the API key is a separate `0600` file, not JSON.
+  `~/.warp/scribe` (on Windows `%USERPROFILE%\.warp\scribe`); the API key is a
+  separate private file, not JSON: `0600` on Linux, a current-user DPAPI blob
+  with an owner-only DACL on Windows.
