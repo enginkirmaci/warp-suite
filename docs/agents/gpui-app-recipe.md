@@ -13,7 +13,7 @@ fcitx5 addon hook on Linux and native Windows tray/overlay/input/audio backends
 for its Windows slice. Its README, `AGENTS.md` and `docs/adr/0007-windows-platform.md`
 own those specifics.
 
-The blocks build together on **gpui-kit 0.9.0 + gpui-pre `=0.3.11`** (the pins
+The blocks build together on **gpui-kit 1.0.0 + official `gpui = "=0.3.0"`** (the pins
 in this checkout) and pass the gates; `logging.rs` and `paths.rs` are thin
 wrappers over `warpui-kit-platform` and can be copied from
 `apps/warp-notes/src/`.
@@ -73,12 +73,13 @@ Notes:
   `[workspace.dependencies]`; a member writes `{ workspace = true }` and adds
   only the features it needs. Adding a crate to the suite is an edit there,
   not per app.
-- `gpui-pre` + `gpui-pre-platform` must match the kit exactly. The suite pins
-  them once, in `[workspace.dependencies]`: a new member joins the existing
-  pin, it does not introduce a second snapshot. Bump the three together in
-  that table, or the workspace fails to resolve.
-- Never add the real crates.io `gpui`. The `gpui` key above is the `gpui-pre`
-  remap, and `gpui_kit::application`, `gpui_kit::gpui::…` work without it.
+- `gpui` and `gpui_platform` must match the kit exactly. gpui-kit 1.0 pins
+  official `gpui = "=0.3.0"`; the suite pins `gpui` and `gpui-kit` once in
+  `[workspace.dependencies]`, and an app repository repeats both plus
+  `gpui_platform` because it builds standalone. Move them together, or the
+  graph resolves two GPUI versions and the types do not unify.
+- `gpui` is the real crates.io `gpui` (0.3.0), not a `gpui-pre` remap. Do not
+  add `gpui-pre` or `gpui-pre-platform`.
 - Windows-only deps go under `[target.'cfg(windows)'.dependencies]`
   (e.g. the `windows` crate with explicit features, as in
   `apps/warp-snapit/Cargo.toml`).

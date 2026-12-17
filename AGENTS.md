@@ -32,10 +32,10 @@ are linked. The app table, the repositories and the tags are in
 
 Three traps. First, cargo resolves the whole suite from the root `Cargo.toml`,
 the `apps/*` member glob and the `[patch]` table, so an app checkout carries no
-`[workspace]` table of its own on purpose. Second, pin `gpui` (`gpui-pre`),
-`gpui-pre-platform` where an app uses it, and `gpui-kit` together in the root
-`[workspace.dependencies]`, or the linked build will not resolve; the crates.io
-`gpui` is stale, never add it. Third, every app's `[profile.dev] debug` must
+`[workspace]` table of its own on purpose. Second, pin the official crates.io
+`gpui` and `gpui-kit` together in the root `[workspace.dependencies]`, and keep
+`gpui_platform` in step in any app that uses it, or the linked build will not
+resolve. Third, every app's `[profile.dev] debug` must
 match this repo's root profile, or the shared graph compiles twice.
 
 One [`Cargo.lock`](Cargo.lock) serves the kits and the linked apps; a linked app

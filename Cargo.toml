@@ -2,7 +2,7 @@
 #
 # Every app under apps/ and every kit crate under kits/ is a member, so the
 # suite resolves ONE dependency graph from ONE Cargo.lock and builds into one
-# target dir (.cargo/config.toml). That is what lets a single gpui-pre compile
+# target dir (.cargo/config.toml). That is what lets a single GPUI compile
 # serve all five desktop apps: cargo fingerprints a crate over its whole
 # dependency graph, so separate workspaces that resolve different versions (or
 # enable different features on a shared leaf) each paid for their own 228 MB
@@ -37,7 +37,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.202"
+version = "0.2.203"
 edition = "2024"
 # Apps inherit GPL-3.0; every kit overrides this with "MIT" in its own
 # manifest. The publishable kits inherit the suite URL the same way.
@@ -51,10 +51,10 @@ repository = "https://github.com/enginkirmaci/warp-suite"
 # below swaps that source for these paths when an app is built through apps/.
 # `gpui` and `gpui-kit` are one snapshot, so bump them together.
 [workspace.dependencies]
-# the gpui stack: crates.io snapshots of zed's gpui, pinned to the exact rev
-# gpui-kit 0.9 is built against. App repositories repeat the same pins.
-gpui = { package = "gpui-pre", version = "=0.3.11" }
-gpui-kit = "0.9"
+# the gpui stack: zed's official crates.io gpui family, pinned exactly to the
+# version gpui-kit 1.0 is built against. App repositories repeat the same pins.
+gpui = "=0.3.0"
+gpui-kit = "1.0"
 
 # the suite's own crates
 warpui-kit-core = { path = "kits/warpui-kit-core" }

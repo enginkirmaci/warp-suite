@@ -58,7 +58,7 @@ absolute path instead of the relative sibling.
 
 ## Requirements
 
-- Rust: the channel pinned in `rust-toolchain.toml` (1.99). `rustup` reads it
+- Rust: the channel pinned in `rust-toolchain.toml` (1.100). `rustup` reads it
   from the checkout.
 - Python 3.11+ (`tomllib`) for `scripts/meta/version.py`, `scripts/meta/manifest.py` and
   `scripts/dev/link_apps.py`.

@@ -133,7 +133,7 @@ own gutter.
 
 ## Dependencies
 
-GPUI comes through gpui-kit; the matching `gpui-pre` snapshot rev is pinned there — bump gpui-kit and gpui-pre together.
+GPUI comes through gpui-kit; the matching official `gpui` stack is pinned there — bump gpui-kit and gpui together.
 
 ## License
 

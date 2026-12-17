@@ -1512,14 +1512,16 @@ fn a_selection_washes_the_code_chips_it_crosses(tcx: &mut TestAppContext) {
 
     let colors = h.cx.read(LiveColors::from_theme);
     let quads = h.cx.update(|window, _| window.painted_quads());
-    let of = |want: gpui::Hsla| -> Vec<(u32, gpui::Bounds<f32>)> {
+    let of = |want: gpui::Hsla| -> Vec<(u32, usize, gpui::Bounds<f32>)> {
         quads
             .iter()
-            .filter_map(|quad| {
+            .enumerate()
+            .filter_map(|(index, quad)| {
                 let color = quad.background.as_solid()?;
                 (color == want).then_some({
                     (
                         quad.order,
+                        index,
                         gpui::Bounds {
                             origin: gpui::Point {
                                 x: quad.bounds.origin.x.0,
@@ -1537,8 +1539,9 @@ fn a_selection_washes_the_code_chips_it_crosses(tcx: &mut TestAppContext) {
     };
     let selections = of(colors.selection);
     let pills = of(colors.code_pill);
-    let (selection_order, selection) = *selections.first().expect("the drag painted a wash");
-    let (pill_order, pill) = *pills.first().expect("inline code painted its pill");
+    let (selection_order, selection_index, selection) =
+        *selections.first().expect("the drag painted a wash");
+    let (pill_order, pill_index, pill) = *pills.first().expect("inline code painted its pill");
 
     // the two must actually overlap: otherwise the order assertion proves
     // nothing about a chip under a drag
@@ -1548,9 +1551,10 @@ fn a_selection_washes_the_code_chips_it_crosses(tcx: &mut TestAppContext) {
         "the wash and the chip share a row: {selection:?} vs {pill:?}"
     );
     assert!(
-        selection_order > pill_order,
+        (selection_order, selection_index) > (pill_order, pill_index),
         "the wash must paint over the chip it crosses, not under it \
-         (wash order {selection_order}, pill order {pill_order})"
+         (wash order {selection_order} at {selection_index}, \
+          pill order {pill_order} at {pill_index})"
     );
     assert!(
         selection.origin.x <= pill.origin.x + 0.5

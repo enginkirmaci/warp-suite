@@ -770,14 +770,6 @@ struct LiveSurface {
     state: Entity<LiveEditorState>,
 }
 
-impl IntoElement for LiveSurface {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// What paint needs from prepaint.
 struct Prepared {
     frame: Rc<Frame>,

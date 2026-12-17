@@ -649,8 +649,7 @@ impl Frame {
         let first = doc.line_at(range.start);
         let first = self.lines[first].view.host.unwrap_or(first);
         let last = doc.line_at(range.end);
-        for index in first..=last {
-            let line = &self.lines[index];
+        for line in self.lines.iter().take(last + 1).skip(first) {
             if line.top + line.height < visible.start {
                 continue;
             }

@@ -17,8 +17,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Point,
-    SharedString, StyledText, Window, transparent_black,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, SharedString,
+    StyledText, Window, transparent_black,
 };
 use gpui_kit::base::{
     TextSelectionEvent, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
@@ -128,14 +128,6 @@ fn index_at(layout: &gpui::TextLayout, point: Point<Pixels>) -> usize {
     layout
         .index_for_position(point)
         .unwrap_or_else(|index| index)
-}
-
-impl IntoElement for SelectableText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for SelectableText {
