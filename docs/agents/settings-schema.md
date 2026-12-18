@@ -124,9 +124,11 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   `azure_devops_pat` (""), `azure_devops_url` (""), `excluded_folders` (null),
   `sort_mode` (0), `sort_ascending` (null), `group_repos_by_root` (null),
   `group_root_depth` (null; levels above each repo, 1 = the folder containing
-  it), `auto_refresh_on_focus` (true), `auto_refresh_minutes` (null; 0 or
-  absent = off), `merge_max_kb` (2048; the largest side or result the merge
-  editor opens as a text merge, clamped to at least 64), `collapsed_groups` (null),
+  it), `auto_refresh_on_focus` (true), `auto_tag_with_ai` (false; gates only
+  the README AI tags, never the folder/root/language/platform tags),
+  `auto_refresh_minutes` (null; 0 or absent = off), `merge_max_kb` (2048; the
+  largest side or result the merge editor opens as a text merge, clamped to
+  at least 64), `collapsed_groups` (null),
   `enable_code_search` (null), `code_search_executable` (null),
   `max_scan_depth` (3; levels below each scan root, clamped to 1-8, used by
   both the list scan and the Add-Repositories dialog), `branch_name_prefix`,
@@ -134,8 +136,10 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   `repo_tabs` (null), `list_width` (null), `show_archived` (null),
   `selected_repo` (null), `open_tab` (null), `tab_views` (null),
   `home_view` (null).
-- `repo_tags` is the one home of user tags (`favorites`, `archived`, user
-  tags), keyed by folder path. The cache never writes them.
+- `repo_tags` is the one home of the persistent tags: user tags (`favorites`,
+  `archived`, manual tags), AI README tags and the folder, root and language
+  tags a scan derives, keyed by folder path. The platform tag is scan-only and
+  never reaches settings. The cache never writes tags.
 - `tab_views` / `home_view` entries: `folder`, `tab`.
 - `clipboard_password`: `encrypted_password` (null),
   `enable_clipboard_password` (false).
