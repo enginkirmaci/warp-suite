@@ -46,7 +46,6 @@ SKIP_FILES = {
 TEXT_SUFFIXES = {
     ".cmd",
     ".desktop",
-    ".iss",
     ".json",
     ".md",
     ".ps1",

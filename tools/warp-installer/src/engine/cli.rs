@@ -23,9 +23,9 @@ warp-installer engine commands:
         clone missing app repositories, link them into apps/, and repair target and kit links
   sync [--root DIR] [--app NAME]... [--check] [--dry-run]
         fast-forward the linked app checkouts
-  build [--root DIR] [--app NAME]... [--changed] [--allow-dirty] [--no-installer]
+  build [--root DIR] [--app NAME]... [--changed] [--allow-dirty]
         build apps and write their canonical payloads and platform packages
-  build --standalone [--root APP_DIR] [--allow-dirty] [--no-installer]
+  build --standalone [--root APP_DIR] [--allow-dirty]
         build one app from its own repository (used by the app release workflow)
   channel list
   channel set <name> <repo> [--branch BRANCH] [--default] [--platform PLATFORM]...
@@ -37,8 +37,10 @@ warp-installer engine commands:
         fetch only artifacts whose digest differs from the installed state and install them
   install [--bundle DIR]
         install an extracted combined suite bundle for the current user
+  install --local [--root DIR] [--app NAME]... [--dry-run]
+        install locally built suite apps from dist/<platform>/<app>/
   uninstall [--app NAME]... | --all
-        remove channel-managed apps and their recorded files
+        remove channel- or locally-installed apps and their recorded files
   uninstall --bundle
         remove the combined suite bundle installed by `install --bundle`
   status
@@ -209,7 +211,6 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     let mut apps = Vec::new();
     let mut standalone = false;
     let mut allow_dirty = false;
-    let mut no_installer = false;
     let mut changed = false;
     let mut index = 0;
     while index < args.len() {
@@ -218,7 +219,6 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
             "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
             "--standalone" => standalone = true,
             "--allow-dirty" => allow_dirty = true,
-            "--no-installer" => no_installer = true,
             "--changed" => changed = true,
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -230,7 +230,6 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     }
     let platform = host_platform();
     let options = BuildOptions {
-        installer: !no_installer,
         require_clean: !allow_dirty,
     };
     if standalone {
@@ -340,9 +339,6 @@ fn print_package(info: &build::PackageInfo) {
         info.app_id, info.version, info.platform
     );
     println!("  archive    {} ({})", info.archive.display(), info.digest);
-    if let Some(installer) = &info.installer {
-        println!("  installer  {}", installer.display());
-    }
 }
 
 fn channel_command(args: &[String]) -> anyhow::Result<()> {
@@ -673,12 +669,20 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
 
 fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
     let mut bundle = None;
+    let mut local = false;
+    let mut apps = Vec::new();
+    let mut root = None;
+    let mut dry_run = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--bundle" => {
                 bundle = Some(PathBuf::from(value(args, &mut index, "--bundle")?));
             }
+            "--local" => local = true,
+            "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
+            "--dry-run" => dry_run = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -686,6 +690,49 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             other => bail!("unknown option `{other}` for install\n\n{}", usage()),
         }
         index += 1;
+    }
+    if local {
+        if bundle.is_some() {
+            bail!("pick --bundle or --local, not both");
+        }
+        if !install::load_bundle_state(&install::bundle_state_file())?
+            .apps
+            .is_empty()
+        {
+            bail!(
+                "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
+                 before installing local builds"
+            );
+        }
+        let root = suite_root(root.as_deref())?;
+        let summary = install::install_local(
+            &root,
+            &apps,
+            dry_run,
+            registry_path,
+            &install::InstallRoots::from_env(),
+            &install::state_file(),
+        )?;
+        println!(
+            "local install: {} installed, {} updated, {} skipped",
+            summary.installed.len(),
+            summary.updated.len(),
+            summary.skipped.len()
+        );
+        return Ok(());
+    }
+    if !apps.is_empty() || root.is_some() || dry_run {
+        bail!("--app, --root and --dry-run require --local");
+    }
+    if let Some((name, _)) = install::load_state(&install::state_file())?
+        .apps
+        .iter()
+        .find(|(_, installed)| installed.channel == "local")
+    {
+        bail!(
+            "local build for `{name}` is installed; run `warp-installer uninstall --app {name}` \
+             (or `--all`) before installing a combined bundle"
+        );
     }
     let bundle = bundle.unwrap_or(std::env::current_dir().context("read current directory")?);
     let state = install::install_bundle(

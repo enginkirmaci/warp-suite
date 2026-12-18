@@ -113,9 +113,8 @@ workflows in this repository:
 - `.github/workflows/app-release.yml` checks the tag against `version.toml`,
   builds the app with `warp-installer build --standalone` from an engine
   checkout under the app's gitignored `target/`, writes one `SHA256SUMS` and publishes
-  the independent GitHub release. It uploads the Linux tarball, Windows
-  portable ZIP and, where `app.toml` declares `windows_app_id`, the Inno Setup
-  installer; Warp Scribe keeps its manual dry-run dispatch.
+  the independent GitHub release. It uploads the Linux tarball and Windows
+  portable ZIP; Warp Scribe keeps its manual dry-run dispatch.
 
 The reusable workflows are referenced from the app repositories at `@main`, so
 they become callable once the suite changes land on `main`. The app checkout
@@ -191,7 +190,8 @@ version, commit, digest, format, mode, executable and recorded files). A digest
 that matches is not downloaded or reinstalled; a different digest updates the
 app. Unmanaged registry entries are skipped unless `--adopt`. The manifest is
 the only mutable ref and the last three retained versions are the rollback
-window.
+window. Locally built apps installed with `install --local` use the same state
+with channel and mode `local`.
 
 ### Combined suite release
 
@@ -238,10 +238,10 @@ enough.
   `warp-installer.exe` at the bundle root serves `register` and `ensure`.
 
 Each app also ships on its own from its repository's release: the Linux
-tarball, the Windows portable ZIP and, where `app.toml` declares
-`windows_app_id`, the Inno Setup installer. A standalone app release does not
-ship `warp-installer` or register itself, so sibling launches need the combined
-install (or an engine-registered set).
+tarball and the Windows portable ZIP. A standalone app release does not ship
+`warp-installer` or register itself, so Windows users install through the
+combined suite, the team channel or `install --local`; the portable ZIP can be
+extracted and run without installing.
 
 ### Development setup
 
@@ -286,27 +286,51 @@ register the binaries for app-to-app launches with
 `.build/target/debug`); a plain `cargo build` does not do that. The combined
 bundle's installer and the channel updater register the apps themselves.
 
+### Install locally built apps
+
+`warp-installer build` writes suite-local payloads under
+`dist/<platform>/<app>/`. Install what you just built into `~/.local` (and the
+app menu) with:
+
+```sh
+warp-installer build --app warp-notes --allow-dirty
+warp-installer install --local --app warp-notes
+
+# Or install every app that has a matching local build:
+warp-installer install --local
+```
+
+`install --local` reads the archive for the current app version, copies the
+binaries, desktop entries, icons and `share/` payload into `~/.local`, records
+`LICENSE`/`NOTICE` under `~/.local/share/doc/<app>/`, registers the apps and
+records them in the installed state with channel `local`. `--dry-run` previews,
+`--app NAME` narrows the selection, and `--root DIR` points at another suite
+checkout. The apps can then be launched from the menu or `~/.local/bin`; remove
+them with `warp-installer uninstall --app <app>` or `uninstall --all`.
+
+Local installs are separate from the combined bundle. Uninstall a combined
+bundle (`warp-installer uninstall --bundle`) before using `install --local`; an
+app already managed by a channel must be uninstalled before its local build is
+installed. This command installs suite-local builds; standalone
+`build --standalone` output under an app's own `dist/` is not picked up.
+
 ### Packaging rules
 
 The app repository owns its assets (`packaging/linux/<app>.desktop`, icons;
 `packaging/windows/` `.ico`, `settings/`) and its `app.toml` knobs:
 `package`, `display_name`, `linux_build`, `linux_skip`, `linux_extra_build`,
-`gui_bin`, `windows_skip`, `windows_extra`, `windows_app_id`,
-`windows_installer_code`, `icon_prefix`, `scalable_svg`.
+`gui_bin`, `windows_skip`, `windows_extra`, `icon_prefix`, `scalable_svg`.
 The shared engine performs the build and packaging: `warp-installer build` stages
 every bin target, copies `share/` and the desktop entry (keeping the
 `Exec=__WARP_SUITE_BIN__/...` placeholder for install time), renders icons,
 runs `linux_extra_build` with the payload root, and creates the tarball. On
 Windows it stages every bin target, `windows_extra` and
-`packaging/windows/settings`, creates the portable ZIP, and invokes `iscc`
-with a script generated from the shared
-[installer template](tools/warp-installer/templates/windows-installer.iss) when
-`windows_app_id` is set and installers are enabled. The installer installs the
-whole payload, the icon comes from `packaging/windows/<app>.ico`, and
-`windows_installer_code` appends any app-specific Pascal (Warp Scribe uses it
-to clean its autostart value on uninstall). Linux tarballs and Windows ZIPs
-both include the app's `LICENSE`/`NOTICE` when present. A missing declared
-hook or extra asset fails the build; a build never silently omits one.
+`packaging/windows/settings` and creates the portable ZIP; no per-app Inno
+setup `.exe` is built. Windows installation, shortcuts and uninstall go
+through `warp-installer` (combined suite, team channel or `install --local`).
+Linux tarballs and Windows ZIPs both include the app's `LICENSE`/`NOTICE` when
+present. A missing declared hook or extra asset fails the build; a build never
+silently omits one.
 
 `warp-installer build` in the suite home writes `dist/<platform>/<app>/`; the
 standalone form (used by app releases) writes flat assets under the app's
@@ -330,7 +354,6 @@ fingerprint; the combined suite assembler never runs cargo.
 | `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` |
 | `kits/` | the seven `warpui-kit-*` crates |
 | `tools/warp-installer/` | the `warp-installer` engine: registry commands and the delivery engine (`setup`, `sync`, `build`, `channel`, `update`, `install`, `uninstall`, `status`, `suite assemble`, `kit build`) |
-| `tools/warp-installer/templates/windows-installer.iss` | the one Inno Setup shell; the engine fills app metadata from `app.toml` |
 | `.github/workflows/app-ci.yml` | reusable app CI gate |
 | `.github/workflows/app-release.yml` | reusable app release (standalone engine build, one `SHA256SUMS`, GitHub release) |
 | `.github/workflows/suite-release.yml` | combined suite release: pinned app releases plus engine `suite assemble` |
@@ -511,9 +534,8 @@ ships both `warp-scribe.exe` and `warp-scribe-cli.exe` and Warp Flow keeps its
 CLI. `windows_skip = true` keeps an app out of a Windows host build and
 `linux_skip = true` out of a Linux host build (currently only the
 Windows-only SnapIt); platform support is per host, and the combined suite
-simply has no artifact for a skipped platform. The engine compiles an Inno
-installer only when `app.toml` declares `windows_app_id` and installers are
-enabled; apps without one still get the portable ZIP.
+simply has no artifact for a skipped platform. The engine writes a portable
+ZIP for Windows; there is no per-app setup exe.
 
 ## Notes
 

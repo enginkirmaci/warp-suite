@@ -125,6 +125,7 @@ warp-installer sync --dry-run
 warp-installer build --app warp-notes                 # suite-local build + package
 warp-installer build --changed                        # only apps whose fingerprint changed
 warp-installer build --standalone --root ../warp-notes  # app-repo release build
+warp-installer install --local --app warp-notes        # install a built app into ~/.local
 warp-installer register --bundle .build/target/release   # local app-to-app launches
 warp-installer kit build                               # kit snapshot in dist/kits/
 warp-installer status
@@ -136,11 +137,12 @@ the app's own `dist/` and is what the reusable app release calls. Suite mode
 stages every bin target, copies the top-level `share/` and the desktop entry
 (keeping the `Exec=__WARP_SUITE_BIN__/...` placeholder for install time), runs
 a declared `linux_extra_build` with the payload root, and on Windows copies
-`windows_extra` and `packaging/windows/settings` and runs Inno Setup with the
-shared generated script when `app.toml` declares `windows_app_id` and
-installers are enabled. A missing or failing declared hook or extra asset is
-an error, never silently skipped. The app `app.toml` owns these knobs; see the
-packaging rules in [`README.md`](../../README.md#packaging-rules).
+`windows_extra` and `packaging/windows/settings` into a portable ZIP. Windows
+installation, shortcuts and uninstall go through `warp-installer` (combined
+suite, team channel or `install --local`); there is no per-app setup exe. A
+missing or failing declared hook or extra asset is an error, never silently
+skipped. The app `app.toml` owns these knobs; see the packaging rules in
+[`README.md`](../../README.md#packaging-rules).
 
 `sync` never merges, rebases, resets or stashes: an uncommitted tree, a feature
 branch or diverged history is reported and left alone. `--check` only fetches
@@ -155,6 +157,17 @@ building the apps you want into the shared target, run
 `warp-installer register --bundle .build/target/release` (use `.build/target/debug`
 for debug binaries) to publish them. The combined bundle's installer, the
 channel updater and the portable bundle's `warp-installer` all write the same registry.
+
+`warp-installer install --local` installs the payloads that `warp-installer
+build` wrote under `dist/<platform>/<app>/`: binaries, desktop entries, icons
+and `share/` go to `~/.local`, `LICENSE`/`NOTICE` go to `~/.local/share/doc/<app>/`,
+and the apps are recorded in `~/.warp/channel-state.json` with channel `local`.
+Use `--app NAME` for one app, `--root DIR` from outside the suite, or
+`--dry-run` to preview. Uninstall a combined bundle first
+(`warp-installer uninstall --bundle`), and uninstall a channel-managed app
+before installing its local build. Remove local apps with
+`warp-installer uninstall --app <app>` or `--all`. Standalone
+`build --standalone` output under an app's own `dist/` is not picked up.
 
 ## Team machine (channel consumer)
 

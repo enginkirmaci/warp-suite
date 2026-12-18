@@ -807,7 +807,6 @@ pub fn publish(
             continue;
         }
         let build_options = BuildOptions {
-            installer: false,
             require_clean: true,
         };
         match build::build_suite_app(suite, app, &build_options) {

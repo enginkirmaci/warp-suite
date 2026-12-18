@@ -66,14 +66,6 @@ pub struct AppConfig {
     /// icon the installer also uses). Paths are relative to the app checkout.
     #[serde(default)]
     pub windows_extra: Vec<String>,
-    /// Bare GUID for the per-user Inno Setup AppId. The engine generates the
-    /// shared installer script when this is set; absent means portable zip only.
-    #[serde(default)]
-    pub windows_app_id: Option<String>,
-    /// Optional Inno Setup Pascal code appended to the shared installer shell
-    /// (for example, cleaning an app-owned autostart value on uninstall).
-    #[serde(default)]
-    pub windows_installer_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -330,9 +322,7 @@ mod tests {
         );
         write(
             &dir.path().join("apps/warp-notes/app.toml"),
-            "[app]\npackage = \"warp-notes\"\ndisplay_name = \"Warp Notes\"\n\
-             windows_app_id = \"7C41E3D8-52A6-4B19-9F0E-2D8B6A5C4E11\"\n\
-             windows_installer_code = '''\n[Code]\nend;\n'''\n",
+            "[app]\npackage = \"warp-notes\"\ndisplay_name = \"Warp Notes\"\n",
         );
         write(
             &dir.path().join("apps/warp-notes/version.toml"),
@@ -346,17 +336,6 @@ mod tests {
         let notes = suite.app("warp-notes").expect("notes");
         assert_eq!(notes.package(), "warp-notes");
         assert_eq!(notes.display_name(), "Warp Notes");
-        assert_eq!(
-            notes.manifest.windows_app_id.as_deref(),
-            Some("7C41E3D8-52A6-4B19-9F0E-2D8B6A5C4E11")
-        );
-        assert!(
-            notes
-                .manifest
-                .windows_installer_code
-                .as_deref()
-                .is_some_and(|code| code.contains("[Code]"))
-        );
         assert_eq!(notes.version().expect("version"), "0.1.2");
         let station = suite.app("warp-station").expect("station");
         assert!(!station.dir.exists());

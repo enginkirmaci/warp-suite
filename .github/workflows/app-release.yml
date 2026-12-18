@@ -23,9 +23,8 @@ name: app-release
 # The engine writes flat assets under the app's dist/:
 #   dist/<app>-<version>-linux.tar.gz
 #   dist/<app>-<version>-windows-x64.zip
-#   dist/<app>-<version>-setup-x64.exe   (when app.toml declares windows_app_id)
 # plus the unpacked payload directories, which are not uploaded. The release
-# job downloads only the archives/installer, writes one SHA256SUMS over exactly
+# job downloads only the archives, writes one SHA256SUMS over exactly
 # those attached files, and publishes unless this is a dry-run dispatch.
 
 on:
@@ -37,11 +36,6 @@ on:
         type: string
       linux:
         description: 'Build the Linux tarball; false for a Windows-only app'
-        required: false
-        type: boolean
-        default: true
-      installer:
-        description: 'Install Inno Setup and build the installer when app.toml declares windows_app_id'
         required: false
         type: boolean
         default: true
@@ -81,7 +75,7 @@ on:
         type: string
         default: 'release-linux'
       windows_artifact:
-        description: 'Actions artifact name for the Windows zip and installer'
+        description: 'Actions artifact name for the Windows zip'
         required: false
         type: string
         default: 'release-windows'
@@ -211,16 +205,11 @@ jobs:
           path: target/warp-installer-helper
 
       - name: Build and package the release
-        env:
-          INSTALLER: ${{ inputs.installer }}
         working-directory: target/warp-installer-helper
         run: |
           set -euo pipefail
-          args=(build --standalone --root "$GITHUB_WORKSPACE")
-          if [ "$INSTALLER" != "true" ]; then
-            args+=(--no-installer)
-          fi
-          cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- "${args[@]}"
+          cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- \
+            build --standalone --root "$GITHUB_WORKSPACE"
 
       - name: Upload the release artifact
         uses: actions/upload-artifact@v7
@@ -310,35 +299,11 @@ jobs:
           ref: main
           path: target/warp-installer-helper
 
-      - name: Install Inno Setup
-        if: ${{ inputs.installer }}
-        run: |
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
-            choco install innosetup -y --no-progress
-          }
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
-            $found = @(
-              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-            if (-not $found) {
-              $found = Get-ChildItem "$env:ProgramFiles", "${env:ProgramFiles(x86)}" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue |
-                Select-Object -First 1 -ExpandProperty FullName
-            }
-            if (-not $found) { throw 'iscc not found after installing Inno Setup' }
-            Split-Path $found | Out-File -FilePath $env:GITHUB_PATH -Append
-          }
-
       - name: Build and package the release
-        env:
-          INSTALLER: ${{ inputs.installer }}
         working-directory: target/warp-installer-helper
         run: |
-          if ($env:INSTALLER -ne 'true') {
-            cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- build --standalone --root $env:GITHUB_WORKSPACE --no-installer
-          } else {
-            cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- build --standalone --root $env:GITHUB_WORKSPACE
-          }
+          cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- \
+            build --standalone --root $env:GITHUB_WORKSPACE
 
       - name: Upload the release artifact
         uses: actions/upload-artifact@v7
@@ -346,7 +311,6 @@ jobs:
           name: ${{ inputs.windows_artifact }}
           path: |
             dist/*.zip
-            dist/*-setup-x64.exe
           if-no-files-found: error
           compression-level: 0
 
@@ -373,22 +337,17 @@ jobs:
         shell: bash
         env:
           LINUX: ${{ inputs.linux }}
-          INSTALLER: ${{ inputs.installer }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/assets
           shopt -s nullglob
           linux_tarballs=(artifacts/linux/*.tar.gz)
           windows_zips=(artifacts/windows/*.zip)
-          installers=(artifacts/windows/*-setup-x64.exe)
           if [ "$LINUX" = "true" ]; then
             test "${#linux_tarballs[@]}" -gt 0 || { echo "::error::missing the Linux tarball artifact"; exit 1; }
           fi
           test "${#windows_zips[@]}" -gt 0 || { echo "::error::missing the Windows portable ZIP artifact"; exit 1; }
-          if [ "$INSTALLER" = "true" ]; then
-            test "${#installers[@]}" -gt 0 || { echo "::error::missing the Windows installer artifact"; exit 1; }
-          fi
-          files=("${linux_tarballs[@]}" "${windows_zips[@]}" "${installers[@]}")
+          files=("${linux_tarballs[@]}" "${windows_zips[@]}")
           for file in "${files[@]}"; do
             mv "$file" artifacts/assets/
           done
@@ -405,18 +364,15 @@ jobs:
         env:
           BODY: ${{ inputs.release_body }}
           LINUX: ${{ inputs.linux }}
-          INSTALLER: ${{ inputs.installer }}
           APP: ${{ inputs.app }}
           TAG: ${{ github.ref_name }}
         run: |
           if [ -n "$BODY" ]; then
             printf '%s\n' "$BODY" > release-body.md
-          elif [ "$LINUX" = "true" ] && [ "$INSTALLER" = "true" ]; then
-            printf 'Linux bundle (binary, desktop entry, hicolor icons) and the Windows portable zip plus the Inno Setup installer.\n\n`SHA256SUMS` covers every attached file.\n' > release-body.md
           elif [ "$LINUX" = "true" ]; then
             printf 'Linux bundle (binary, desktop entry, hicolor icons) and the Windows portable zip.\n\n`SHA256SUMS` covers every attached file.\n' > release-body.md
           else
-            printf 'Portable Windows build of %s %s. Extract the zip; no installer.\n\n`SHA256SUMS` covers the attached zip.\n' "$APP" "$TAG" > release-body.md
+            printf 'Portable Windows build of %s %s. Extract the zip; install it through the combined suite or team channel for shortcuts and updates.\n\n`SHA256SUMS` covers the attached zip.\n' "$APP" "$TAG" > release-body.md
           fi
 
       - name: Upload the release checksums

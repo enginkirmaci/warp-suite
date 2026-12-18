@@ -23,8 +23,6 @@ use super::support::{
 /// fingerprint and forces a rebuild after a packaging change.
 pub const FINGERPRINT_VERSION: &str = "warp-suite-packages-v1";
 
-const WINDOWS_INSTALLER_TEMPLATE: &str = include_str!("../../templates/windows-installer.iss");
-
 #[derive(Clone, Debug)]
 pub struct SourceFingerprint {
     pub value: String,
@@ -34,7 +32,6 @@ pub struct SourceFingerprint {
 
 #[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
-    pub installer: bool,
     /// Reference builds must come from a clean commit. Local development can
     /// clear this to build a dirty checkout on purpose.
     pub require_clean: bool,
@@ -57,7 +54,6 @@ pub struct PackageInfo {
     pub gui_bin: String,
     pub fingerprint: String,
     pub kit: Option<String>,
-    pub installer: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,7 +408,6 @@ pub fn build_suite_app(
             fingerprint,
         },
         cargo,
-        options,
     )
 }
 
@@ -453,7 +448,6 @@ pub fn build_standalone_app(
             fingerprint,
         },
         cargo,
-        options,
     )
 }
 
@@ -471,11 +465,7 @@ struct BuildInput<'a> {
     fingerprint: SourceFingerprint,
 }
 
-fn build_app(
-    input: BuildInput<'_>,
-    cargo: CargoInfo,
-    options: &BuildOptions,
-) -> anyhow::Result<PackageInfo> {
+fn build_app(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<PackageInfo> {
     let platform = host_platform();
     let supported = match platform {
         "windows-x64" => !input.manifest.windows_skip,
@@ -585,21 +575,6 @@ fn build_app(
     let size = fs::metadata(&archive)
         .with_context(|| format!("stat {}", archive.display()))?
         .len();
-    let installer = if platform == "windows-x64" && options.installer {
-        build_windows_installer(&InstallerRequest {
-            source_dir: &input.source_dir,
-            app_id: input.app_id,
-            display_name: &input.display_name,
-            gui_file: &gui_file,
-            version: &input.version,
-            manifest: &input.manifest,
-            payload_dir: &payload_dir,
-            out_dir: &out_dir,
-        })?
-    } else {
-        None
-    };
-
     Ok(PackageInfo {
         app_id: input.app_id.to_string(),
         version: input.version,
@@ -616,7 +591,6 @@ fn build_app(
         gui_bin: gui_file,
         fingerprint: input.fingerprint.value,
         kit: input.kit,
-        installer,
     })
 }
 
@@ -793,127 +767,6 @@ fn stage_linux_payload(
     Ok(())
 }
 
-struct InstallerRequest<'a> {
-    source_dir: &'a Path,
-    app_id: &'a str,
-    display_name: &'a str,
-    gui_file: &'a str,
-    version: &'a str,
-    manifest: &'a AppConfig,
-    payload_dir: &'a Path,
-    out_dir: &'a Path,
-}
-
-fn build_windows_installer(request: &InstallerRequest<'_>) -> anyhow::Result<Option<PathBuf>> {
-    let InstallerRequest {
-        source_dir,
-        app_id,
-        display_name,
-        gui_file,
-        version,
-        manifest,
-        payload_dir,
-        out_dir,
-    } = request;
-    let Some(app_guid) = manifest.windows_app_id.as_deref() else {
-        return Ok(None);
-    };
-    if !is_inno_guid(app_guid) {
-        bail!(
-            "{app_id}: windows_app_id `{app_guid}` is not a bare GUID \
-             (XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX)"
-        );
-    }
-    let icon_source = source_dir
-        .join("packaging")
-        .join("windows")
-        .join(format!("{app_id}.ico"));
-    if !icon_source.is_file() {
-        bail!(
-            "{app_id}: windows_app_id is set but the installer icon is missing: {}",
-            icon_source.display()
-        );
-    }
-    let icon_name = format!("{app_id}.ico");
-    let temp = tempfile::tempdir().context("create Windows installer temp directory")?;
-    copy_file(&icon_source, &temp.path().join(&icon_name))?;
-    let script = render_windows_installer_script(
-        app_id,
-        app_guid,
-        display_name,
-        gui_file,
-        &icon_name,
-        manifest.windows_installer_code.as_deref(),
-    );
-    let script_path = temp.path().join(format!("{app_id}.iss"));
-    write_text(&script_path, &script)?;
-    let payload_dir = std::path::absolute(payload_dir)
-        .with_context(|| format!("resolve {}", payload_dir.display()))?;
-    let out_dir =
-        std::path::absolute(out_dir).with_context(|| format!("resolve {}", out_dir.display()))?;
-    let mut command = Command::new("iscc");
-    command.current_dir(temp.path());
-    command
-        .arg(format!("/DMyAppVersion={version}"))
-        .arg(format!("/DMySourceDir={}", payload_dir.display()))
-        .arg(format!("/DMyOutputDir={}", out_dir.display()))
-        .arg(&script);
-    let output = support::output_of(command, "Inno Setup compiler (iscc)")?;
-    support::require_success(output, "Inno Setup compiler (iscc)")?;
-    let mut installers = Vec::new();
-    for entry in fs::read_dir(&out_dir).with_context(|| format!("read {}", out_dir.display()))? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with("-setup-x64.exe") {
-            installers.push(entry.path());
-        }
-    }
-    if installers.len() > 1 {
-        bail!(
-            "iscc wrote more than one installer under {}: {}",
-            out_dir.display(),
-            installers
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    Ok(installers.pop())
-}
-
-fn is_inno_guid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
-}
-
-fn render_windows_installer_script(
-    app_key: &str,
-    app_guid: &str,
-    display_name: &str,
-    gui_exe: &str,
-    icon_file: &str,
-    extra_code: Option<&str>,
-) -> String {
-    WINDOWS_INSTALLER_TEMPLATE
-        .replace("@APP_KEY@", app_key)
-        .replace("@APP_GUID@", app_guid)
-        .replace("@DISPLAY_NAME@", display_name)
-        .replace("@GUI_EXE@", gui_exe)
-        .replace("@ICON_FILE@", icon_file)
-        .replace(
-            "@EXTRA_CODE@",
-            extra_code.map(str::trim_end).unwrap_or_default(),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,82 +874,5 @@ mod tests {
         let committed = fingerprint_suite(&suite, &app).expect("fingerprint");
         assert!(!committed.dirty);
         assert_ne!(before, committed.value);
-    }
-
-    #[test]
-    fn shared_installer_template_consumes_app_metadata() {
-        let guid = "38C4E2B5-E78B-47BE-8243-65CB710D75AA";
-        let code = "[Code]\nprocedure RemoveOwnedValue;\nbegin\nend;";
-        let script = render_windows_installer_script(
-            "warp-scribe",
-            guid,
-            "Warp Scribe",
-            "warp-scribe.exe",
-            "warp-scribe.ico",
-            Some(code),
-        );
-        assert!(script.contains(&format!("AppId={{{{{guid}}}")), "{script}");
-        assert!(script.contains("AppName=Warp Scribe"), "{script}");
-        assert!(
-            script.contains("OutputBaseFilename=warp-scribe-{#MyAppVersion}-setup-x64"),
-            "{script}"
-        );
-        assert!(script.contains("SetupIconFile=warp-scribe.ico"), "{script}");
-        assert!(
-            script.contains("Source: \"{#MySourceDir}\\*\"; DestDir: \"{app}\"; Flags: ignoreversion recursesubdirs createallsubdirs"),
-            "{script}"
-        );
-        assert!(script.contains(code), "{script}");
-        assert!(!script.contains("@APP_"), "{script}");
-        assert!(!script.contains("@EXTRA_CODE@"), "{script}");
-
-        let plain = render_windows_installer_script(
-            "warp-notes",
-            "7C41E3D8-52A6-4B19-9F0E-2D8B6A5C4E11",
-            "Warp Notes",
-            "warp-notes.exe",
-            "warp-notes.ico",
-            None,
-        );
-        assert!(!plain.contains("[Code]"), "{plain}");
-        assert!(!plain.contains("@EXTRA_CODE@"), "{plain}");
-        assert!(is_inno_guid(guid));
-        assert!(!is_inno_guid(&format!("{{{guid}}}")));
-        assert!(!is_inno_guid("not-a-guid"));
-    }
-
-    #[test]
-    fn installer_is_only_built_for_a_valid_windows_app_id() {
-        let manifest = AppConfig::default();
-        let none = build_windows_installer(&InstallerRequest {
-            source_dir: Path::new("."),
-            app_id: "warp-pomodoro",
-            display_name: "Warp Pomodoro",
-            gui_file: "warp-pomodoro.exe",
-            version: "1.0.0",
-            manifest: &manifest,
-            payload_dir: Path::new("."),
-            out_dir: Path::new("."),
-        })
-        .expect("no installer declaration");
-        assert!(none.is_none());
-
-        let invalid = AppConfig {
-            windows_app_id: Some("{not-a-guid}".to_string()),
-            ..AppConfig::default()
-        };
-        let error = build_windows_installer(&InstallerRequest {
-            source_dir: Path::new("."),
-            app_id: "warp-pomodoro",
-            display_name: "Warp Pomodoro",
-            gui_file: "warp-pomodoro.exe",
-            version: "1.0.0",
-            manifest: &invalid,
-            payload_dir: Path::new("."),
-            out_dir: Path::new("."),
-        })
-        .expect_err("invalid installer id")
-        .to_string();
-        assert!(error.contains("windows_app_id"), "{error}");
     }
 }

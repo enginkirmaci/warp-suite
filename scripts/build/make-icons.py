@@ -4,7 +4,7 @@
 Source of truth is each app's `app.toml` (`icon_prefix`, `scalable_svg`), the
 same fields the warp-installer engine's build reads: `scalable_svg` is rendered into the Linux
 hicolor PNG set and into the Windows `.ico` that `build.rs` embeds into the
-exe and the Inno Setup scripts use for the installer. An app with no
+exe. An app with no
 `scalable_svg` falls back to `packaging/linux/icons/<icon_prefix>.svg`, which
 is how warp-snapit (Windows-only, no hicolor set) still gets an icon.
 

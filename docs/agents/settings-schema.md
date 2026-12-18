@@ -126,7 +126,8 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   `sort_mode` (0), `sort_ascending` (null), `group_repos_by_root` (null),
   `group_root_depth` (null; levels above each repo, 1 = the folder containing
   it), `auto_refresh_on_focus` (true), `auto_tag_with_ai` (false; gates only
-  the README AI tags, never the folder/root/language/platform tags),
+  the README AI tags, at a repo's first add and the Status card's action,
+  never the folder/root/language/platform tags),
   `auto_refresh_minutes` (null; 0 or absent = off), `merge_max_kb` (2048; the
   largest side or result the merge editor opens as a text merge, clamped to
   at least 64), `collapsed_groups` (null),
@@ -137,10 +138,12 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   `repo_tabs` (null), `list_width` (null), `show_archived` (null),
   `selected_repo` (null), `open_tab` (null), `tab_views` (null),
   `home_view` (null).
-- `repo_tags` is the one home of the persistent tags: user tags (`favorites`,
-  `archived`, manual tags), AI README tags and the folder, root and language
-  tags a scan derives, keyed by folder path. The platform tag is scan-only and
-  never reaches settings. The cache never writes tags.
+- `repo_tags` is the one home of the tags, keyed by folder path: `favorites`,
+  `archived`, manual tags, AI README tags and the folder, root, language and
+  platform tags assigned when a repository is first added. Later scans keep
+  them verbatim; the Settings **Tag all repositories** approval replaces every
+  non-marker tag with the proposed set and keeps `favorites`/`archived`. The
+  cache never writes tags.
 - `tab_views` / `home_view` entries: `folder`, `tab`.
 - `clipboard_password`: `encrypted_password` (null),
   `enable_clipboard_password` (false).

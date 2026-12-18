@@ -362,8 +362,8 @@ ignores any older location.
 - A shipped app lives in `apps/<name>/` and carries build knobs in its own
   `app.toml` (`package`, `linux_build`, `linux_skip`, `linux_extra_build`,
   `gui_bin`, `windows_skip`, `windows_extra`, `display_name`, `icon_prefix`,
-  `windows_app_id`, `windows_installer_code`, `scalable_svg`); it documents its
-  contracts under *Cross-app contracts* in the suite README and carries its own
+  `scalable_svg`); it documents its contracts under *Cross-app contracts* in
+  the suite README and carries its own
   `AGENTS.md`; the suite-wide rules are in the root `AGENTS.md` and the deep
   guides live in `docs/agents/`. Existing apps may omit the optional keys; the
   engine falls back to the package name / first bin and never installs a hook's
@@ -381,20 +381,14 @@ ignores any older location.
   hook are CMake plus the headers it builds against (Warp Scribe's fcitx5
   addon: fcitx5 5.1.x development headers). A kit-only or CI build that does
   not request that app does not run the hook.
-- Windows builds an installer only when `app.toml` declares `windows_app_id`;
-  without one, the engine ships a portable ZIP. The engine generates the
-  installer script from
-  `tools/warp-installer/templates/windows-installer.iss`; the app supplies the
-  bare GUID, its `packaging/windows/<app>.ico` setup icon, and optional Pascal
-  in `windows_installer_code`. The generated `[Files]` section installs the
-  whole payload. Like Linux, the engine stages
+- Windows packages a portable ZIP only; there is no per-app setup `.exe`.
+  Windows installation, shortcuts and uninstall go through `warp-installer`
+  (combined suite, team channel or `install --local`). Like Linux, the engine
+  stages
   **every** bin target of the package (plus `packaging/windows/settings` and
   `windows_extra` when present), so a GUI + console app keeps both exes: Warp
   Scribe ships `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp Flow keeps
-  `warp-flow-cli.exe`. `warp-installer build --standalone --no-installer` (and the
-  automated channel path) skips installer compilation for a portable-only
-  build; otherwise a declared installer needs `iscc` on PATH and a missing
-  compiler is a named failure. A Windows-only app sets `linux_skip = true` (see
+  `warp-flow-cli.exe`. A Windows-only app sets `linux_skip = true` (see
   `apps/warp-snapit` in its `app.toml`); a Linux-only app may set
   `windows_skip = true` and is skipped for a Windows host build instead of
   failing (no current app does: Warp Scribe removed it when its Windows slice

@@ -131,8 +131,8 @@ Each app repository owns its packaging assets
 and its build knobs (`app.toml`). Its `ci.yml` and `release.yml` are thin calls
 to `.github/workflows/app-ci.yml` and `app-release.yml`; they no longer contain
 packaging logic. The shared engine owns the build and packages: Linux tarball,
-Windows portable ZIP and, where `app.toml` declares `windows_app_id`, the Inno
-Setup installer generated from the engine's shared template. The
+Windows portable ZIP. Windows installation, shortcuts and uninstall go through
+`warp-installer`; single-app Windows releases ship no setup exe. The
 reusable app release checks out this repository at `main` and runs
 `warp-installer build --standalone`. The combined release
 (`suite-release.yml`) runs `warp-installer suite assemble` over the pinned app
