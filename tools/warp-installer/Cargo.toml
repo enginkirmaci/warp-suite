@@ -1,17 +1,25 @@
 [package]
-name = "warp-suite-cli"
+name = "warp-installer"
 version.workspace = true
 edition.workspace = true
-description = "The warp-suite helper: the only writer of ~/.warp/apps.json"
+description = "The warp-installer engine: build, release and ~/.warp/apps.json helper"
 license = "GPL-3.0"
 repository.workspace = true
 
 [[bin]]
-name = "warp-suite"
+name = "warp-installer"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+flate2 = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tar = "0.4"
+tempfile = { workspace = true }
+toml = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 # The gpui-free platform half: the registry schema and atomic file writes.
 warpui-kit-platform = { path = "../../kits/warpui-kit-platform", default-features = false }
 

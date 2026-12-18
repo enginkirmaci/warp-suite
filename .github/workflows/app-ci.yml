@@ -1,0 +1,200 @@
+name: app-ci
+
+# Reusable CI gate for the app repositories. An app's `.github/workflows/ci.yml`
+# calls it with
+# `uses: enginkirmaci/warp-suite/.github/workflows/app-ci.yml@main` and passes
+# only its app-specific differences through `with:`. The suite ref is `main`
+# because that is the only ref carrying the unreleased reusable workflow; the
+# app CI becomes runnable once those suite changes are pushed. The caller keeps
+# its own triggers, permissions and concurrency; `workflow_call` only carries
+# the jobs below.
+#
+# The Linux job is the common Rust gate: version consistency, formatting,
+# clippy and tests on the app, an optional extra headless crate (warp-flow-core,
+# warp-scribe-core), an optional locked build of every binary, and the per-app
+# extra apt packages and environment. The Windows job is the same gate for the
+# Windows-capable apps (warp-scribe, warp-snapit), with optional libclang
+# discovery for bindgen. The fcitx5 addon job stays inline in warp-scribe's own
+# ci.yml because it is Linux-only and app-specific.
+
+on:
+  workflow_call:
+    inputs:
+      core_crate:
+        description: 'Extra headless crate (fmt, clippy, tests) that is not a workspace member'
+        required: false
+        type: string
+        default: ''
+      linux_extra_packages:
+        description: 'Extra apt packages the Linux job needs (space separated)'
+        required: false
+        type: string
+        default: ''
+      linux_env:
+        description: 'Additional GITHUB_ENV lines for the Linux job (KEY=VALUE per line)'
+        required: false
+        type: string
+        default: ''
+      build_bins:
+        description: 'Also run the locked debug build of every binary target'
+        required: false
+        type: boolean
+        default: false
+      fetch_depth:
+        description: 'Checkout depth; 0 fetches the full history for probes that read it'
+        required: false
+        type: number
+        default: 1
+      windows:
+        description: 'Run the gate on windows-latest too'
+        required: false
+        type: boolean
+        default: false
+      windows_libclang:
+        description: 'Windows job locates libclang.dll for bindgen'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  linux:
+    name: Linux Rust gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ inputs.fetch_depth }}
+
+      - name: Install GPUI build dependencies
+        uses: enginkirmaci/warp-suite/.github/actions/gpui-deps@main
+        with:
+          extra_packages: ${{ inputs.linux_extra_packages }}
+
+      - name: Apply app-specific environment
+        if: ${{ inputs.linux_env != '' }}
+        env:
+          APP_ENV: ${{ inputs.linux_env }}
+        run: printf '%s\n' "$APP_ENV" >> "$GITHUB_ENV"
+
+      - name: Read the pinned channel
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version consistency
+        run: python3 scripts/version.py check
+
+      - name: Format check (app)
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        if: ${{ inputs.core_crate != '' }}
+        run: cargo fmt --all --manifest-path crates/${{ inputs.core_crate }}/Cargo.toml --check
+
+      - name: Clippy (app)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        if: ${{ inputs.core_crate != '' }}
+        run: cargo clippy --locked --all-targets -p ${{ inputs.core_crate }} -- -D warnings
+
+      - name: Tests (app)
+        run: cargo test --locked
+
+      - name: Tests (core)
+        if: ${{ inputs.core_crate != '' }}
+        run: cargo test --locked -p ${{ inputs.core_crate }}
+
+      - name: Locked build of every binary
+        if: ${{ inputs.build_bins }}
+        run: cargo build --locked --bins
+
+  windows:
+    name: Windows Rust gate
+    if: ${{ inputs.windows }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ inputs.fetch_depth }}
+
+      - name: Read the pinned channel from rust-toolchain.toml
+        id: toolchain
+        run: |
+          $match = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'rust-toolchain.toml has no channel' }
+          $channel = $match.Matches[0].Groups[1].Value
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Locate libclang for bindgen
+        if: ${{ inputs.windows_libclang }}
+        # The checked-in bindings are Linux/glibc; Windows generates its own.
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "${env:ProgramFiles(x86)}\LLVM\bin"
+          )
+          $dir = $candidates |
+            Where-Object { $_ -and (Test-Path (Join-Path $_ 'libclang.dll')) } |
+            Select-Object -First 1
+          if (-not $dir) {
+            $dll = Get-ChildItem 'C:\Program Files\LLVM' -Recurse -Filter libclang.dll -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $dll) { throw 'libclang.dll not found; install LLVM for bindgen' }
+            $dir = $dll.DirectoryName
+          }
+          "LIBCLANG_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "LIBCLANG_PATH=$dir"
+
+      - name: Version consistency
+        run: python scripts/version.py check
+
+      - name: Format check (app)
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        if: ${{ inputs.core_crate != '' }}
+        run: cargo fmt --all --manifest-path crates/${{ inputs.core_crate }}/Cargo.toml --check
+
+      - name: Clippy (app)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        if: ${{ inputs.core_crate != '' }}
+        run: cargo clippy --locked --all-targets -p ${{ inputs.core_crate }} -- -D warnings
+
+      - name: Tests (app)
+        run: cargo test --locked
+
+      - name: Tests (core)
+        if: ${{ inputs.core_crate != '' }}
+        run: cargo test --locked -p ${{ inputs.core_crate }}
+
+      - name: Locked build of every binary
+        if: ${{ inputs.build_bins }}
+        run: cargo build --locked --bins

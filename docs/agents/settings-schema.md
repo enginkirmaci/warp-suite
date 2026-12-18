@@ -45,7 +45,7 @@ current-schema rules that must not drift.
 | `~/.warp/scribe/onboarding.json` | warp-scribe | onboarding completion marker |
 | `~/.warp/scribe/api-key` | warp-scribe | private API key (not JSON; mode `0600` on Linux, current-user DPAPI blob on Windows) |
 | `~/.warp/ui.json` | warpui-kit-core | shared additive map |
-| `~/.warp/apps.json` | warpui-kit-platform / warp-suite helper | app registry (v1) |
+| `~/.warp/apps.json` | warpui-kit-platform / warp-installer engine | app registry (v1) |
 | `~/.warp/snapit/settings.json` | warp-snapit | versioned settings |
 | `~/.warp/snapit/excluded_applications.json` | warp-snapit | versioned exclusions |
 | `~/.warp/snapit/layouts/*.json` | warp-snapit / warp-station | versioned layouts |
@@ -81,15 +81,16 @@ no `PATH` or sibling-folder fallback.
 - Keys are the suite binary stems (`warp-station`, `warp-agent`, `warp-flow`,
   `warp-notes`, `warp-pomodoro`, `warp-snapit`, `warp-scribe`); values are
   absolute executable paths.
-- The `warp-suite` helper is the only writer. The suite installers, dev scripts
-  and the portable first-run path call `register`, `ensure` or `set`; apps
-  read the file through `warpui_kit_platform::registry` and never write it.
+- The `warp-installer` engine is the only writer. The combined installer, channel
+  updater, development `register` command and portable first-run path call
+  `register`, `ensure` or `set`; apps read the file through
+  `warpui_kit_platform::registry` and never write it.
 - A missing file is the empty current registry. Only `schema_version` 1 is
   read. A missing, stale or non-executable entry resolves to `None`; the
   affected launch fails with a repair message instead of guessing.
 - `ensure` fills only missing or invalid entries (portable-safe); `register`
   replaces the entries it finds, and `--replace` makes the found set the exact
-  active set. `warp-suite doctor` reports stale entries without changing the
+  active set. `warp-installer doctor` reports stale entries without changing the
   file.
 
 ## Naming

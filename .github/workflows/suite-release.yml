@@ -2,9 +2,9 @@ name: suite-release
 
 # Assembles one combined suite release from the app releases pinned in
 # suite.toml. It never builds an app: each app was built and published in its
-# own repository at its pinned tag. It builds the warp-suite helper for Linux
-# and Windows, downloads the pinned app assets, verifies their checksums,
-# merges the Linux bundles and portable Windows zips plus the helper into one
+# own repository at its pinned tag. It builds the warp-installer engine for
+# Linux and Windows, downloads the pinned app assets, verifies their checksums,
+# merges the Linux bundles and portable Windows zips plus the engine into one
 # Linux tarball and one Windows ZIP, and publishes the suite release.
 #
 # All app repositories are public; GITHUB_TOKEN is enough.
@@ -42,13 +42,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build the warp-suite helper
-        run: cargo build --release -p warp-suite-cli
+      - name: Build the warp-installer engine
+        run: cargo build --release -p warp-installer
 
       - uses: actions/upload-artifact@v7
         with:
-          name: warp-suite-helper-linux
-          path: .build/target/release/warp-suite
+          name: warp-installer-linux
+          path: .build/target/release/warp-installer
           if-no-files-found: error
           compression-level: 0
 
@@ -71,13 +71,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build the warp-suite helper
-        run: cargo build --release -p warp-suite-cli
+      - name: Build the warp-installer engine
+        run: cargo build --release -p warp-installer
 
       - uses: actions/upload-artifact@v7
         with:
-          name: warp-suite-helper-windows
-          path: .build/target/release/warp-suite.exe
+          name: warp-installer-windows
+          path: .build/target/release/warp-installer.exe
           if-no-files-found: error
           compression-level: 0
 
@@ -90,13 +90,13 @@ jobs:
       - name: Download the helper builds
         uses: actions/download-artifact@v8
         with:
-          name: warp-suite-helper-linux
+          name: warp-installer-linux
           path: artifacts/helper
 
       - name: Download the Windows helper build
         uses: actions/download-artifact@v8
         with:
-          name: warp-suite-helper-windows
+          name: warp-installer-windows
           path: artifacts/helper
 
       - name: Check the suite version and the tag
@@ -129,11 +129,12 @@ jobs:
           done
 
       - name: Assemble the suite
-        run: >-
-          scripts/build/suite-assemble.sh
-          --version "${{ inputs.version }}"
-          --helper-linux artifacts/helper/warp-suite
-          --helper-windows artifacts/helper/warp-suite.exe
+        run: |
+          chmod +x artifacts/helper/warp-installer
+          artifacts/helper/warp-installer suite assemble \
+            --version "${{ inputs.version }}" \
+            --helper-linux artifacts/helper/warp-installer \
+            --helper-windows artifacts/helper/warp-installer.exe
 
       - name: Refuse a second release for this tag
         env:
@@ -150,11 +151,20 @@ jobs:
           name: warp-suite v${{ inputs.version }}
           body: |
             One Linux tarball and one Windows ZIP, assembled from the app
-            releases pinned in `suite.toml` plus the `warp-suite` helper built
-            from this repository; no app is rebuilt here.
+            releases pinned in `suite.toml` plus the `warp-installer` engine
+            built from this repository; no app is rebuilt here.
 
-            Linux: extract the tarball and run `bundle-install.sh`, or use
-            `./install.sh --release` from this repository. Warp Scribe is
+            A clean team machine that only needs the updater can download the
+            standalone helper from this release instead of the combined
+            bundle: `warp-installer-<version>-windows-x64.exe` (rename it to
+            `warp-installer.exe`) or `warp-installer-<version>-linux-x64`. Put
+            it on `PATH`, then run `warp-installer channel set` and
+            `warp-installer update`. The engine needs Git only, not Rust.
+
+            Linux: extract the tarball and run `bundle-install.sh`. It hands
+            the install to the bundled `warp-installer`, which records what it wrote;
+            `bundle-install.sh --uninstall` (or the installed
+            `warp-installer uninstall --bundle`) removes it. Warp Scribe is
             included with its fcitx5 addon payload; that addon and the
             Hyprland Right Alt snippet are Linux-only.
 
@@ -162,14 +172,16 @@ jobs:
             `install.cmd`, or run the apps directly from the extracted
             `apps\` folder. The ZIP contains Warp Station, Warp Agent, Warp
             Flow, Warp Notes, Warp Pomodoro and Warp SnapIt, plus Warp
-            Scribe (GUI and console client) when its pinned release carries
-            `warp-scribe-<version>-windows-x64.zip`, the `warp-suite.exe`
-            helper at the bundle root, and a Start Menu setup and uninstaller.
-            The pinned release's own assets decide whether an app is present;
-            the assembler never builds an app.
+            Scribe (GUI and console client), the `warp-installer.exe` engine
+            at the bundle root (with a `warp-suite.exe` compatibility alias
+            for existing app builds), and install/uninstall entry points.
+            Install uses the engine, which writes Start Menu shortcuts and records the
+            installed files. The pinned release's own assets decide whether an
+            app is present; the assembler never builds an app.
 
             `REVISIONS.txt` inside each package records the kit and app pins.
           files: |
+            dist/helper/*
             dist/linux/*.tar.gz
             dist/windows/*
             dist/SHA256SUMS

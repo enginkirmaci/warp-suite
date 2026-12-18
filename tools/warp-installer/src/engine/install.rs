@@ -1,0 +1,1144 @@
+//! Per-user installation of channel payloads and the state that lets a team
+//! machine skip what it already has.
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::{lock_registry, register_at, scan_bundle};
+use warpui_kit_platform::{paths, registry};
+
+use super::git::remove_file_if_exists;
+use super::package;
+use super::support::{copy_file, copy_tree, walk_files, write_text};
+
+const STATE_SCHEMA_VERSION: u32 = 1;
+const BUNDLE_STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelState {
+    #[serde(default = "state_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub apps: BTreeMap<String, InstalledApp>,
+}
+
+fn state_schema() -> u32 {
+    STATE_SCHEMA_VERSION
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub channel: String,
+    pub platform: String,
+    pub version: String,
+    pub commit: String,
+    pub digest: String,
+    pub format: String,
+    pub mode: String,
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+}
+
+pub fn state_file() -> PathBuf {
+    paths::suite_root().join("channel-state.json")
+}
+
+pub fn load_state(path: &Path) -> anyhow::Result<ChannelState> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ChannelState::default());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let state: ChannelState =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    if state.schema_version != STATE_SCHEMA_VERSION {
+        bail!(
+            "{} has schema_version {}, not the current {STATE_SCHEMA_VERSION}",
+            path.display(),
+            state.schema_version
+        );
+    }
+    Ok(state)
+}
+
+pub fn save_state(path: &Path, state: &ChannelState) -> anyhow::Result<()> {
+    let mut text = serde_json::to_string_pretty(state).context("serialize channel state")?;
+    text.push('\n');
+    write_text(path, &text)
+}
+
+/// What a combined-suite install wrote. This is separate from the channel
+/// state: a combined bundle carries no per-app artifact digests.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BundleInstallState {
+    #[serde(default = "bundle_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    #[serde(default)]
+    pub apps: BTreeMap<String, PathBuf>,
+}
+
+fn bundle_schema() -> u32 {
+    BUNDLE_STATE_SCHEMA_VERSION
+}
+
+impl Default for BundleInstallState {
+    fn default() -> Self {
+        Self {
+            schema_version: BUNDLE_STATE_SCHEMA_VERSION,
+            platform: String::new(),
+            files: Vec::new(),
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn bundle_state_file() -> PathBuf {
+    paths::suite_root().join("bundle-install.json")
+}
+
+pub fn load_bundle_state(path: &Path) -> anyhow::Result<BundleInstallState> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BundleInstallState::default());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let state: BundleInstallState =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    if state.schema_version != BUNDLE_STATE_SCHEMA_VERSION {
+        bail!(
+            "{} has schema_version {}, not the current {BUNDLE_STATE_SCHEMA_VERSION}",
+            path.display(),
+            state.schema_version
+        );
+    }
+    Ok(state)
+}
+
+pub fn save_bundle_state(path: &Path, state: &BundleInstallState) -> anyhow::Result<()> {
+    let mut text = serde_json::to_string_pretty(state).context("serialize bundle-install state")?;
+    text.push('\n');
+    write_text(path, &text)
+}
+
+/// Where an install puts its files. The command uses environment defaults;
+/// tests pass a temporary tree so nothing touches a real home directory.
+#[derive(Clone, Debug)]
+pub struct InstallRoots {
+    pub windows_prefix: PathBuf,
+    pub bin_root: PathBuf,
+    pub data_root: PathBuf,
+    pub appdata: PathBuf,
+}
+
+impl InstallRoots {
+    pub fn from_env() -> Self {
+        let home = paths::home();
+        let windows_prefix = std::env::var_os("WARP_SUITE_PREFIX")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|root| PathBuf::from(root).join("Programs").join("warp-suite"))
+            })
+            .unwrap_or_else(|| {
+                home.join("AppData")
+                    .join("Local")
+                    .join("Programs")
+                    .join("warp-suite")
+            });
+        let bin_root = std::env::var_os("WARP_SUITE_BIN")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("XDG_BIN_HOME").map(PathBuf::from))
+            .unwrap_or_else(|| home.join(".local").join("bin"));
+        let data_root = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"));
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        Self {
+            windows_prefix,
+            bin_root,
+            data_root,
+            appdata,
+        }
+    }
+}
+
+pub struct PayloadInfo<'a> {
+    pub app_id: &'a str,
+    pub platform: &'a str,
+    pub version: &'a str,
+    pub commit: &'a str,
+    pub digest: &'a str,
+    pub format: &'a str,
+    pub bins: &'a [String],
+    pub gui_bin: &'a str,
+    pub display_name: &'a str,
+    pub channel: &'a str,
+}
+
+/// Install one verified payload. With `previous`, files the old version owned
+/// but the new one does not are removed; the replace itself is stage-then-swap
+/// on the per-app Windows directory and a recorded copy on Linux.
+pub fn install_archive(
+    archive: &Path,
+    info: &PayloadInfo<'_>,
+    previous: Option<&InstalledApp>,
+    registry_path: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<InstalledApp> {
+    let tmp = tempfile::tempdir().context("create payload staging directory")?;
+    let extracted = tmp.path().join("extracted");
+    match info.format {
+        "zip" => package::extract_zip(archive, &extracted)?,
+        "tar.gz" => package::extract_tar_gz(archive, &extracted)?,
+        other => bail!("unsupported payload format `{other}`"),
+    }
+    let payload = package::payload_root(&extracted)?;
+    for bin in info.bins {
+        let path = if info.platform == "windows-x64" {
+            payload.join(bin)
+        } else {
+            payload.join("bin").join(bin)
+        };
+        if !path.is_file() {
+            bail!("{} payload is missing {bin}", info.app_id);
+        }
+    }
+    let (executable, files) = if info.platform == "windows-x64" {
+        install_windows(&payload, info, roots, registry_path)?
+    } else if info.platform == "linux-x64" {
+        install_linux(&payload, info, roots, registry_path)?
+    } else {
+        bail!("unsupported install platform `{}`", info.platform);
+    };
+
+    let installed = InstalledApp {
+        channel: info.channel.to_string(),
+        platform: info.platform.to_string(),
+        version: info.version.to_string(),
+        commit: info.commit.to_string(),
+        digest: info.digest.to_string(),
+        format: info.format.to_string(),
+        mode: "installed".to_string(),
+        executable,
+        files,
+    };
+
+    if let Some(previous) = previous {
+        let current: BTreeSet<&Path> = installed.files.iter().map(PathBuf::as_path).collect();
+        for old in &previous.files {
+            if !current.contains(old.as_path()) {
+                let _ = remove_file_if_exists(old);
+            }
+        }
+    }
+    Ok(installed)
+}
+
+fn install_windows(
+    payload: &Path,
+    info: &PayloadInfo<'_>,
+    roots: &InstallRoots,
+    registry_path: &Path,
+) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+    if info.gui_bin.is_empty() {
+        bail!("{} has no GUI executable name in the manifest", info.app_id);
+    }
+    if !payload.join(info.gui_bin).is_file() {
+        bail!(
+            "{} payload has no {}",
+            info.app_id,
+            payload.join(info.gui_bin).display()
+        );
+    }
+    let prefix = &roots.windows_prefix;
+    fs::create_dir_all(prefix).with_context(|| format!("create {}", prefix.display()))?;
+    let app_dir = prefix.join(info.app_id);
+    let staging = prefix.join(format!(
+        ".warp-suite-stage-{}-{}",
+        info.app_id,
+        std::process::id()
+    ));
+    let backup = prefix.join(format!(
+        ".warp-suite-old-{}-{}",
+        info.app_id,
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&backup);
+    copy_tree(payload, &staging)?;
+
+    let had_old = app_dir.exists();
+    if had_old {
+        fs::rename(&app_dir, &backup).with_context(|| {
+            format!("move old {} aside (is the app running?)", app_dir.display())
+        })?;
+    }
+    if let Err(error) = fs::rename(&staging, &app_dir) {
+        if had_old {
+            let _ = fs::rename(&backup, &app_dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).with_context(|| {
+            format!(
+                "replace {} with the staged payload; is the app running?",
+                app_dir.display()
+            )
+        });
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+    }
+
+    let executable = app_dir.join(info.gui_bin);
+    let mut files = walk_files(&app_dir, &[])?
+        .into_iter()
+        .map(|relative| app_dir.join(relative))
+        .collect::<Vec<_>>();
+    files.sort();
+    if !files.contains(&executable) {
+        // walk_files is relative to the app directory, so the executable is in
+        // the list; this is a defensive check for a broken payload copy.
+        bail!("installed payload has no {}", executable.display());
+    }
+    registry_set(registry_path, info.app_id, &executable)?;
+    if let Some(shortcut) = create_start_menu_shortcut(info, &executable, &roots.appdata) {
+        files.push(shortcut);
+    }
+    Ok((executable, files))
+}
+
+fn install_linux(
+    payload: &Path,
+    info: &PayloadInfo<'_>,
+    roots: &InstallRoots,
+    registry_path: &Path,
+) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+    let gui_source = payload.join("bin").join(info.gui_bin);
+    if !gui_source.is_file() {
+        bail!("{} payload has no bin/{}", info.app_id, info.gui_bin);
+    }
+    for entry in fs::read_dir(payload).with_context(|| format!("read {}", payload.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let known = matches!(
+            name.to_str(),
+            Some("bin" | "applications" | "icons" | "share")
+        );
+        if !known {
+            bail!(
+                "unexpected payload entry {}/{}",
+                payload.display(),
+                name.to_string_lossy()
+            );
+        }
+    }
+
+    let mut files = BTreeSet::new();
+    let bin_dir = payload.join("bin");
+    for relative in walk_files(&bin_dir, &[])? {
+        let source = bin_dir.join(&relative);
+        let destination = roots.bin_root.join(&relative);
+        copy_file(&source, &destination)?;
+        make_executable(&destination)?;
+        files.insert(destination);
+    }
+    let applications = payload.join("applications");
+    for relative in walk_files(&applications, &[])? {
+        let source = applications.join(&relative);
+        let text =
+            fs::read_to_string(&source).with_context(|| format!("read {}", source.display()))?;
+        let text = text.replace("__WARP_SUITE_BIN__", &roots.bin_root.to_string_lossy());
+        let destination = roots.data_root.join("applications").join(&relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        write_text(&destination, &text)?;
+        files.insert(destination);
+    }
+    let icons = payload.join("icons");
+    for relative in walk_files(&icons, &[])? {
+        let source = icons.join(&relative);
+        let destination = roots.data_root.join("icons").join(&relative);
+        copy_file(&source, &destination)?;
+        files.insert(destination);
+    }
+    let share = payload.join("share");
+    for relative in walk_files(&share, &[])? {
+        let source = share.join(&relative);
+        let destination = roots.data_root.join(&relative);
+        copy_file(&source, &destination)?;
+        files.insert(destination);
+    }
+
+    let executable = roots.bin_root.join(info.gui_bin);
+    registry_set(registry_path, info.app_id, &executable)?;
+    refresh_desktop_caches(&roots.data_root);
+    Ok((executable, files.into_iter().collect()))
+}
+
+fn make_executable(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = fs::metadata(path)
+            .with_context(|| format!("stat {}", path.display()))?
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .with_context(|| format!("chmod {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn registry_set(registry_path: &Path, app_id: &str, executable: &Path) -> anyhow::Result<()> {
+    let _lock = lock_registry(registry_path)?;
+    let mut file = match registry::read_at(registry_path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("warning: {error:#}; starting a fresh registry");
+            registry::AppsFile::default()
+        }
+    };
+    file.set(app_id, executable);
+    registry::write_at(registry_path, &file)
+}
+
+fn create_start_menu_shortcut(
+    info: &PayloadInfo<'_>,
+    executable: &Path,
+    appdata: &Path,
+) -> Option<PathBuf> {
+    create_shortcut(info.display_name, executable, appdata)
+}
+
+fn create_shortcut(display_name: &str, executable: &Path, appdata: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let menu = appdata
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("warp-suite");
+    let link = menu.join(format!("{display_name}.lnk"));
+    if let Some(parent) = link.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return None;
+    }
+    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:WARP_SUITE_LINK); \
+                  $s.TargetPath=$env:WARP_SUITE_TARGET; \
+                  $s.WorkingDirectory=$env:WARP_SUITE_WORKDIR; \
+                  $s.Description='warp-suite'; $s.Save()";
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("WARP_SUITE_LINK", &link)
+        .env("WARP_SUITE_TARGET", executable)
+        .env(
+            "WARP_SUITE_WORKDIR",
+            executable.parent().unwrap_or(Path::new(".")),
+        )
+        .status();
+    match status {
+        Ok(status) if status.success() => Some(link),
+        Ok(status) => {
+            eprintln!(
+                "warning: could not create Start Menu shortcut {} ({status})",
+                link.display()
+            );
+            None
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: could not create Start Menu shortcut {} ({error})",
+                link.display()
+            );
+            None
+        }
+    }
+}
+
+fn refresh_desktop_caches(data_root: &Path) {
+    let applications = data_root.join("applications");
+    if applications.is_dir()
+        && Command::new("update-desktop-database")
+            .arg(&applications)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+    {
+        // The cache command is a convenience; its absence is not an install
+        // failure on a headless machine.
+    }
+    let icons = data_root.join("icons").join("hicolor");
+    if icons.is_dir()
+        && Command::new("gtk-update-icon-cache")
+            .arg("-t")
+            .arg("-f")
+            .arg(&icons)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+    {}
+}
+
+/// Remove one managed app and its recorded files. A registry entry is removed
+/// only when it still points at the executable this helper installed.
+pub fn uninstall(
+    app_id: &str,
+    installed: &InstalledApp,
+    registry_path: &Path,
+) -> anyhow::Result<usize> {
+    let mut removed = 0;
+    let mut failures = Vec::new();
+    for path in &installed.files {
+        match remove_file_if_exists(path) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "could not remove {} file(s) for {app_id} (close the app and retry):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+    if installed.platform == "windows-x64" {
+        let app_dir = installed
+            .executable
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == app_id));
+        if let Some(app_dir) = app_dir {
+            let _ = fs::remove_dir_all(app_dir);
+        }
+    }
+    let _lock = lock_registry(registry_path)?;
+    let mut file = registry::read_at(registry_path)?;
+    if file.apps.get(app_id) == Some(&installed.executable) {
+        file.remove(app_id);
+        registry::write_at(registry_path, &file)?;
+    }
+    Ok(removed)
+}
+
+enum BundleKind {
+    Linux,
+    Windows,
+}
+
+fn detect_bundle(bundle: &Path) -> anyhow::Result<BundleKind> {
+    if bundle.join("apps").is_dir()
+        && (bundle.join("warp-installer.exe").is_file() || bundle.join("warp-suite.exe").is_file())
+    {
+        return Ok(BundleKind::Windows);
+    }
+    if bundle.join("bin").join("warp-installer").is_file()
+        || bundle.join("bin").join("warp-suite").is_file()
+    {
+        return Ok(BundleKind::Linux);
+    }
+    bail!(
+        "{} is not an extracted warp-suite bundle \
+         (no bin/warp-installer or apps + warp-installer.exe)",
+        bundle.display()
+    )
+}
+
+/// Install an extracted combined bundle. A previous combined install is
+/// removed first so that upgrades do not leave files behind.
+pub fn install_bundle(
+    bundle: &Path,
+    roots: &InstallRoots,
+    registry_path: &Path,
+    state_path: &Path,
+) -> anyhow::Result<BundleInstallState> {
+    let kind = detect_bundle(bundle)?;
+    if state_path.is_file() {
+        uninstall_bundle(state_path, registry_path)?;
+    }
+    let state = match kind {
+        BundleKind::Linux => install_linux_bundle(bundle, roots, registry_path)?,
+        BundleKind::Windows => install_windows_bundle(bundle, roots, registry_path)?,
+    };
+    save_bundle_state(state_path, &state)?;
+    Ok(state)
+}
+
+fn install_linux_bundle(
+    bundle: &Path,
+    roots: &InstallRoots,
+    registry_path: &Path,
+) -> anyhow::Result<BundleInstallState> {
+    let source_bin = bundle.join("bin");
+    if !source_bin.join("warp-installer").is_file() && !source_bin.join("warp-suite").is_file() {
+        bail!("{} has no bin/warp-installer", bundle.display());
+    }
+    let mut files = BTreeSet::new();
+    let mut apps = BTreeMap::new();
+    for entry in
+        fs::read_dir(&source_bin).with_context(|| format!("read {}", source_bin.display()))?
+    {
+        let entry = entry?;
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let destination = roots.bin_root.join(&name);
+        replace_file(&entry.path(), &destination)?;
+        make_executable(&destination)?;
+        files.insert(destination);
+    }
+    for &app in registry::SUITE_APPS {
+        if source_bin.join(app).is_file() {
+            apps.insert(app.to_string(), roots.bin_root.join(app));
+        }
+    }
+    let applications = bundle.join("applications");
+    for relative in walk_files(&applications, &[])? {
+        let source = applications.join(&relative);
+        let text =
+            fs::read_to_string(&source).with_context(|| format!("read {}", source.display()))?;
+        let text = text.replace("__WARP_SUITE_BIN__", &roots.bin_root.to_string_lossy());
+        let destination = roots.data_root.join("applications").join(&relative);
+        write_text(&destination, &text)?;
+        files.insert(destination);
+    }
+    for (payload, installed) in [
+        (bundle.join("icons"), roots.data_root.join("icons")),
+        (bundle.join("share"), roots.data_root.clone()),
+    ] {
+        for relative in walk_files(&payload, &[])? {
+            let destination = installed.join(&relative);
+            copy_file(&payload.join(&relative), &destination)?;
+            files.insert(destination);
+        }
+    }
+    let scanned = scan_bundle(&roots.bin_root);
+    register_at(registry_path, &scanned, false)?;
+    refresh_desktop_caches(&roots.data_root);
+    Ok(BundleInstallState {
+        platform: "linux-x64".to_string(),
+        files: files.into_iter().collect(),
+        apps,
+        ..BundleInstallState::default()
+    })
+}
+
+/// Put a file in place with a rename, so replacing a running Linux helper does
+/// not fail the way truncating it in place would.
+fn replace_file(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let temporary = destination.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    fs::copy(source, &temporary)
+        .with_context(|| format!("copy {} -> {}", source.display(), temporary.display()))?;
+    #[cfg(windows)]
+    let _ = fs::remove_file(destination);
+    fs::rename(&temporary, destination)
+        .with_context(|| format!("replace {}", destination.display()))?;
+    Ok(())
+}
+
+fn install_windows_bundle(
+    bundle: &Path,
+    roots: &InstallRoots,
+    registry_path: &Path,
+) -> anyhow::Result<BundleInstallState> {
+    let source_helper = ["warp-installer.exe", "warp-suite.exe"]
+        .into_iter()
+        .map(|name| bundle.join(name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} has no warp-installer.exe (or legacy warp-suite.exe)",
+                bundle.display()
+            )
+        })?;
+    let prefix = &roots.windows_prefix;
+    fs::create_dir_all(prefix).with_context(|| format!("create {}", prefix.display()))?;
+    let mut files = BTreeSet::new();
+    let current = std::env::current_exe().ok();
+    // Installed apps built against the previous kit look for warp-suite.exe;
+    // keep both names beside the apps until every published app has migrated.
+    for name in ["warp-installer.exe", "warp-suite.exe"] {
+        let helper = prefix.join(name);
+        let same_process = current
+            .as_deref()
+            .is_some_and(|current| same_path(current, &helper));
+        if !same_process {
+            copy_file(&source_helper, &helper)?;
+        }
+        files.insert(helper);
+    }
+
+    let source_apps = bundle.join("apps");
+    let mut apps = BTreeMap::new();
+    for entry in
+        fs::read_dir(&source_apps).with_context(|| format!("read {}", source_apps.display()))?
+    {
+        let entry = entry?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let app = entry.file_name().to_string_lossy().to_string();
+        let destination = prefix.join(&app);
+        replace_directory(&entry.path(), &destination)?;
+        let executable = destination.join(format!("{app}.exe"));
+        if executable.is_file() {
+            apps.insert(app.clone(), executable);
+        }
+        for relative in walk_files(&destination, &[])? {
+            files.insert(destination.join(relative));
+        }
+    }
+    let scanned = scan_bundle(prefix);
+    register_at(registry_path, &scanned, false)?;
+    for (app, executable) in &apps {
+        if let Some(shortcut) =
+            create_shortcut(&bundle_display_name(app), executable, &roots.appdata)
+        {
+            files.insert(shortcut);
+        }
+    }
+    Ok(BundleInstallState {
+        platform: "windows-x64".to_string(),
+        files: files.into_iter().collect(),
+        apps,
+        ..BundleInstallState::default()
+    })
+}
+
+fn replace_directory(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent", destination.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "app".to_string());
+    let stage = parent.join(format!(".{name}.stage-{}", std::process::id()));
+    let backup = parent.join(format!(".{name}.old-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_dir_all(&backup);
+    copy_tree(source, &stage)?;
+    let had_old = destination.exists();
+    if had_old {
+        fs::rename(destination, &backup)
+            .with_context(|| format!("move {} aside", destination.display()))?;
+    }
+    if let Err(error) = fs::rename(&stage, destination) {
+        if had_old {
+            let _ = fs::rename(&backup, destination);
+        }
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error).with_context(|| format!("replace {}", destination.display()));
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn bundle_display_name(app: &str) -> String {
+    let known = match app {
+        "warp-station" => Some("Warp Station"),
+        "warp-agent" => Some("Warp Agent"),
+        "warp-flow" => Some("Warp Flow"),
+        "warp-notes" => Some("Warp Notes"),
+        "warp-pomodoro" => Some("Warp Pomodoro"),
+        "warp-snapit" => Some("Warp SnapIt"),
+        "warp-scribe" => Some("Warp Scribe"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+    app.split('-')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Remove what `install_bundle` wrote. The helper executable currently running
+/// is left behind when it is one of the recorded files (Windows cannot unlink
+/// a running image).
+pub fn uninstall_bundle(state_path: &Path, registry_path: &Path) -> anyhow::Result<usize> {
+    let state = load_bundle_state(state_path)?;
+    let current = std::env::current_exe().ok();
+    let mut removed = 0;
+    let mut failures = Vec::new();
+    for path in &state.files {
+        if cfg!(windows) && current.as_deref().is_some_and(|exe| same_path(exe, path)) {
+            eprintln!(
+                "note: the running helper cannot remove itself ({}); delete it after this command exits",
+                path.display()
+            );
+            continue;
+        }
+        match remove_file_if_exists(path) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "could not remove {} installed file(s) (close running apps and retry):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+    if state.platform == "windows-x64" {
+        for (app, executable) in &state.apps {
+            if let Some(parent) = executable.parent()
+                && parent.file_name().is_some_and(|name| name == app.as_str())
+            {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+    }
+    let _lock = lock_registry(registry_path)?;
+    let mut file = registry::read_at(registry_path)?;
+    let mut changed = false;
+    for (app, executable) in &state.apps {
+        if file.apps.get(app) == Some(executable) {
+            file.remove(app);
+            changed = true;
+        }
+    }
+    if changed {
+        registry::write_at(registry_path, &file)?;
+    }
+    let _ = fs::remove_file(state_path);
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tar_payload(root: &Path) -> PathBuf {
+        let payload = root.join("payload");
+        fs::create_dir_all(payload.join("bin")).expect("mkdir");
+        fs::create_dir_all(payload.join("applications")).expect("mkdir");
+        fs::create_dir_all(payload.join("icons/hicolor/16x16/apps")).expect("mkdir");
+        fs::create_dir_all(payload.join("share/demo")).expect("mkdir");
+        fs::write(payload.join("bin/demo"), "#!/bin/sh\necho demo\n").expect("write");
+        fs::write(
+            payload.join("applications/demo.desktop"),
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/demo\n",
+        )
+        .expect("write");
+        fs::write(payload.join("icons/hicolor/16x16/apps/demo.png"), "png").expect("write");
+        fs::write(payload.join("share/demo/data"), "data").expect("write");
+        let archive = root.join("demo-1-linux.tar.gz");
+        package::create_tar_gz(&payload, "demo-1-linux", &archive).expect("tar");
+        archive
+    }
+
+    fn info<'a>(bins: &'a [String]) -> PayloadInfo<'a> {
+        PayloadInfo {
+            app_id: "warp-demo",
+            platform: "linux-x64",
+            version: "1.0.0",
+            commit: "abc",
+            digest: "sha256:00",
+            format: "tar.gz",
+            bins,
+            gui_bin: "demo",
+            display_name: "Warp Demo",
+            channel: "test",
+        }
+    }
+
+    #[test]
+    fn installs_a_linux_payload_and_skips_stale_files_on_update() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let archive = tar_payload(tmp.path());
+        let bins = vec!["demo".to_string()];
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("apps.json");
+        let installed =
+            install_archive(&archive, &info(&bins), None, &registry_path, &roots).expect("install");
+        assert!(installed.executable.is_file());
+        assert_eq!(installed.mode, "installed");
+        assert!(roots.data_root.join("applications/demo.desktop").is_file());
+        let desktop =
+            fs::read_to_string(roots.data_root.join("applications/demo.desktop")).expect("read");
+        assert!(
+            desktop.contains(&format!("Exec={}", roots.bin_root.join("demo").display())),
+            "{desktop}"
+        );
+        let file = registry::read_at(&registry_path).expect("registry");
+        assert_eq!(file.path("warp-demo"), Some(installed.executable.clone()));
+        let mut applied = ChannelState::default();
+        applied.apps.insert("warp-demo".into(), installed.clone());
+        let state_path = tmp.path().join("state.json");
+        save_state(&state_path, &applied).expect("save state");
+        let reloaded = load_state(&state_path).expect("load state");
+        assert_eq!(reloaded.apps.len(), 1);
+        let removed = uninstall("warp-demo", &installed, &registry_path).expect("uninstall");
+        assert!(removed > 0);
+        assert!(!roots.bin_root.join("demo").exists());
+        assert!(!roots.data_root.join("applications/demo.desktop").exists());
+        let after = registry::read_at(&registry_path).expect("registry");
+        assert!(!after.apps.contains_key("warp-demo"));
+    }
+
+    #[test]
+    fn replaces_a_windows_payload_in_its_own_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first_payload = tmp.path().join("first");
+        fs::create_dir_all(first_payload.join("settings")).expect("mkdir");
+        fs::write(first_payload.join("demo.exe"), "version one").expect("write");
+        fs::write(first_payload.join("old.txt"), "old").expect("write");
+        fs::write(first_payload.join("settings/seed"), "seed").expect("write");
+        let first_zip = tmp.path().join("demo-0.1.0-windows-x64.zip");
+        package::create_zip(&first_payload, &first_zip).expect("zip");
+
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let bins = vec!["demo.exe".to_string()];
+        let first_info = PayloadInfo {
+            app_id: "warp-demo",
+            platform: "windows-x64",
+            version: "0.1.0",
+            commit: "abc",
+            digest: "sha256:01",
+            format: "zip",
+            bins: &bins,
+            gui_bin: "demo.exe",
+            display_name: "Warp Demo",
+            channel: "test",
+        };
+        let installed = install_archive(&first_zip, &first_info, None, &registry_path, &roots)
+            .expect("install");
+        let app_dir = roots.windows_prefix.join("warp-demo");
+        assert_eq!(installed.executable, app_dir.join("demo.exe"));
+        assert_eq!(
+            fs::read_to_string(app_dir.join("demo.exe")).expect("read"),
+            "version one"
+        );
+        let registry_after = registry::read_at(&registry_path).expect("registry");
+        assert_eq!(
+            registry_after.apps.get("warp-demo"),
+            Some(&installed.executable)
+        );
+
+        let second_payload = tmp.path().join("second");
+        fs::create_dir_all(second_payload.join("settings")).expect("mkdir");
+        fs::write(second_payload.join("demo.exe"), "version two").expect("write");
+        fs::write(second_payload.join("settings/seed"), "new seed").expect("write");
+        let second_zip = tmp.path().join("demo-0.1.1-windows-x64.zip");
+        package::create_zip(&second_payload, &second_zip).expect("zip");
+        let second_info = PayloadInfo {
+            version: "0.1.1",
+            digest: "sha256:02",
+            ..first_info
+        };
+        let updated = install_archive(
+            &second_zip,
+            &second_info,
+            Some(&installed),
+            &registry_path,
+            &roots,
+        )
+        .expect("update");
+        assert_eq!(
+            fs::read_to_string(app_dir.join("demo.exe")).expect("read"),
+            "version two"
+        );
+        assert!(!app_dir.join("old.txt").exists());
+        assert_eq!(
+            fs::read_to_string(app_dir.join("settings/seed")).expect("read"),
+            "new seed"
+        );
+        let _ = uninstall("warp-demo", &updated, &registry_path).expect("uninstall");
+        assert!(!app_dir.exists());
+        assert!(
+            !registry::read_at(&registry_path)
+                .expect("registry")
+                .apps
+                .contains_key("warp-demo")
+        );
+    }
+
+    #[test]
+    fn installs_and_removes_a_linux_combined_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(bundle.join("bin")).expect("mkdir");
+        fs::create_dir_all(bundle.join("applications")).expect("mkdir");
+        fs::create_dir_all(bundle.join("icons/hicolor/16x16/apps")).expect("mkdir");
+        fs::create_dir_all(bundle.join("share/warp-notes")).expect("mkdir");
+        fs::write(bundle.join("bin/warp-installer"), "helper").expect("write");
+        fs::write(bundle.join("bin/warp-suite"), "helper").expect("write");
+        fs::write(bundle.join("bin/warp-notes"), "app").expect("write");
+        make_executable(&bundle.join("bin/warp-suite")).expect("chmod helper");
+        make_executable(&bundle.join("bin/warp-installer")).expect("chmod helper");
+        make_executable(&bundle.join("bin/warp-notes")).expect("chmod app");
+        fs::write(
+            bundle.join("applications/warp-notes.desktop"),
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+        )
+        .expect("write");
+        fs::write(bundle.join("icons/hicolor/16x16/apps/warpnotes.png"), "png").expect("write");
+        fs::write(bundle.join("share/warp-notes/data"), "data").expect("write");
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let state_path = tmp.path().join("bundle-state.json");
+        let state =
+            install_bundle(&bundle, &roots, &registry_path, &state_path).expect("install bundle");
+        assert_eq!(state.platform, "linux-x64");
+        assert_eq!(
+            state.apps.get("warp-notes"),
+            Some(&roots.bin_root.join("warp-notes"))
+        );
+        assert!(roots.bin_root.join("warp-installer").is_file());
+        assert!(roots.bin_root.join("warp-suite").is_file());
+        let registered = registry::read_at(&registry_path).expect("registry");
+        assert!(registered.apps.contains_key("warp-notes"));
+        let desktop = fs::read_to_string(roots.data_root.join("applications/warp-notes.desktop"))
+            .expect("desktop");
+        assert!(!desktop.contains("__WARP_SUITE_BIN__"), "{desktop}");
+        assert!(roots.data_root.join("warp-notes/data").is_file());
+        let removed = uninstall_bundle(&state_path, &registry_path).expect("uninstall bundle");
+        assert!(removed > 0);
+        assert!(!roots.bin_root.join("warp-notes").exists());
+        assert!(!state_path.exists());
+        assert!(
+            !registry::read_at(&registry_path)
+                .expect("registry")
+                .apps
+                .contains_key("warp-notes")
+        );
+    }
+
+    #[test]
+    fn detects_bundles_with_the_legacy_suite_helper_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let legacy_linux = tmp.path().join("legacy-linux");
+        fs::create_dir_all(legacy_linux.join("bin")).expect("mkdir");
+        fs::write(legacy_linux.join("bin/warp-suite"), "helper").expect("write");
+        assert!(matches!(
+            detect_bundle(&legacy_linux).expect("legacy linux"),
+            BundleKind::Linux
+        ));
+
+        let legacy_windows = tmp.path().join("legacy-windows");
+        fs::create_dir_all(legacy_windows.join("apps")).expect("mkdir");
+        fs::write(legacy_windows.join("warp-suite.exe"), "helper").expect("write");
+        assert!(matches!(
+            detect_bundle(&legacy_windows).expect("legacy windows"),
+            BundleKind::Windows
+        ));
+    }
+
+    #[test]
+    fn installs_and_removes_a_windows_combined_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(bundle.join("apps/warp-notes")).expect("mkdir");
+        fs::write(bundle.join("warp-installer.exe"), "helper").expect("write");
+        fs::write(bundle.join("apps/warp-notes/warp-notes.exe"), "app").expect("write");
+        make_executable(&bundle.join("apps/warp-notes/warp-notes.exe")).expect("chmod app");
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let state_path = tmp.path().join("bundle-state.json");
+        let state =
+            install_bundle(&bundle, &roots, &registry_path, &state_path).expect("install bundle");
+        assert_eq!(state.platform, "windows-x64");
+        let app_dir = roots.windows_prefix.join("warp-notes");
+        assert_eq!(
+            state.apps.get("warp-notes"),
+            Some(&app_dir.join("warp-notes.exe"))
+        );
+        assert!(roots.windows_prefix.join("warp-installer.exe").is_file());
+        assert!(roots.windows_prefix.join("warp-suite.exe").is_file());
+        assert!(app_dir.join("warp-notes.exe").is_file());
+        assert!(
+            registry::read_at(&registry_path)
+                .expect("registry")
+                .apps
+                .contains_key("warp-notes")
+        );
+        uninstall_bundle(&state_path, &registry_path).expect("uninstall bundle");
+        assert!(!app_dir.exists());
+        assert!(!roots.windows_prefix.join("warp-installer.exe").exists());
+        assert!(!roots.windows_prefix.join("warp-suite.exe").exists());
+        assert!(!state_path.exists());
+    }
+}

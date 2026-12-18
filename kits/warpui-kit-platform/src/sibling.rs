@@ -4,8 +4,8 @@
 //! for where a sibling lives. This module reads it; it never scans `PATH` or
 //! guesses from `current_exe()`. A probe ([`installed`], [`version`]) is a
 //! read only. When a launcher needs an app that is missing or stale, it may
-//! ask the `warp-suite` helper shipped with the bundle to repair the registry;
-//! the app itself never writes the file.
+//! ask the `warp-installer` helper shipped with the bundle to repair the
+//! registry; the app itself never writes the file.
 //!
 //! Std only, so the headless crates can carry it too.
 
@@ -94,7 +94,7 @@ pub fn ensure_bundle() -> bool {
         return false;
     }
     let Some(helper) = helper_path() else {
-        tracing::debug!("no warp-suite helper next to this app");
+        tracing::debug!("no warp-installer helper next to this app");
         return false;
     };
     let mut command = command(&helper);
@@ -115,7 +115,7 @@ pub fn ensure_bundle() -> bool {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return true,
             Ok(Some(status)) => {
-                tracing::debug!("warp-suite ensure failed: {status}");
+                tracing::debug!("warp-installer ensure failed: {status}");
                 return false;
             }
             Ok(None) if Instant::now() < deadline => {
@@ -124,11 +124,11 @@ pub fn ensure_bundle() -> bool {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                tracing::debug!("warp-suite ensure timed out");
+                tracing::debug!("warp-installer ensure timed out");
                 return false;
             }
             Err(err) => {
-                tracing::debug!("could not wait for warp-suite ensure: {err}");
+                tracing::debug!("could not wait for warp-installer ensure: {err}");
                 return false;
             }
         }
@@ -140,11 +140,15 @@ pub fn ensure_bundle() -> bool {
 fn helper_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?;
-    let name = exe_name("warp-suite");
+    // Bundles published during the rename carry both names; old app builds
+    // only know the legacy one.
+    let names = [exe_name("warp-installer"), exe_name("warp-suite")];
     for _ in 0..4 {
-        let candidate = dir.join(&name);
-        if candidate.is_file() {
-            return Some(candidate);
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
         dir = dir.parent()?;
     }
@@ -310,7 +314,7 @@ fn command(binary: &Path) -> Command {
 pub fn open(app: &str) -> Result<(), String> {
     let Some(binary) = launch_path(app) else {
         return Err(format!(
-            "{app} is not registered; run the suite installer or `warp-suite register`"
+            "{app} is not registered; run the suite installer or `warp-installer register`"
         ));
     };
     command(&binary)

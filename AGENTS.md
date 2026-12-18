@@ -13,6 +13,12 @@ the sibling checkout, and the root workspace builds the kits plus whatever apps
 are linked. The app table, the repositories and the tags are in
 [`README.md`](README.md) and [`suite.toml`](suite.toml).
 
+The Rust `warp-installer` binary (`tools/warp-installer`) is the one delivery
+engine: setup, sync, changed-only app builds, packaging, channel publish/update,
+install/uninstall, status, kit output and combined-suite assembly. App
+repositories keep source, manifests and packaging assets, and call the reusable
+workflows in this repository.
+
 ## Before you edit
 
 1. Read the app repository's `AGENTS.md` when the work is in one app; it wins
@@ -58,7 +64,7 @@ build knobs live in each app's `app.toml`;
 
 Use the package selector from the repo root; the app directory also works
 because cargo walks up to the suite workspace. `cargo build -p <app>` needs
-`scripts/dev/link-apps.sh` to have linked that app; with no links the workspace
+`warp-installer setup` to have linked that app; with no links the workspace
 is kit-only, which is what CI builds.
 
 ```sh
@@ -74,7 +80,7 @@ and read [`build-times.md`](docs/agents/build-times.md) before treating a slow
 build as normal.
 
 `cargo fmt --all --check`, clippy with `-D warnings` on the seven kit crates and
-the `warp-suite` helper, and `cargo test` on them are what
+the `warp-installer` engine, and `cargo test` on them are what
 `.github/workflows/suite-ci.yml` runs, along with the manifest, documentation
 and icon checks; each app's own `ci.yml` runs its fmt,
 clippy and tests. Run the same gate locally for the crates you touched. Fix
@@ -121,15 +127,26 @@ the env hooks and the capture recipe are in
 ## Packaging and release
 
 Each app repository owns its packaging assets
-(`packaging/linux/{*.desktop,icons}`, `packaging/windows/{*.ico,*.iss,settings}`)
-and its `release` workflow: Linux tarball, Windows portable zip and, where a
-`.iss` exists, the Inno Setup installer. warp-suite owns the kit build
-([`kit-build.sh`](scripts/build/kit-build.sh)), the suite assembler and the
-install scripts: [`build.sh`](scripts/build/build.sh) and
-[`build.ps1`](scripts/build/build.ps1) build the linked workspace, and
-[`scripts/deploy/`](scripts/deploy/) installs the result. Keep the desktop
-entry's `Exec=__WARP_SUITE_BIN__/...` placeholder; the build resolves it at
-install time.
+(`packaging/linux/{*.desktop,icons}`, `packaging/windows/{*.ico,settings}`)
+and its build knobs (`app.toml`). Its `ci.yml` and `release.yml` are thin calls
+to `.github/workflows/app-ci.yml` and `app-release.yml`; they no longer contain
+packaging logic. The shared engine owns the build and packages: Linux tarball,
+Windows portable ZIP and, where `app.toml` declares `windows_app_id`, the Inno
+Setup installer generated from the engine's shared template. The
+reusable app release checks out this repository at `main` and runs
+`warp-installer build --standalone`. The combined release
+(`suite-release.yml`) runs `warp-installer suite assemble` over the pinned app
+releases without rebuilding them. Kit output is
+`warp-installer kit build`; team publication/update is `warp-installer channel publish`
+and `warp-installer update`. Channels record allowed platforms (new channels
+default to the current host; publish/update refuse a mismatched host), and
+each suite release carries standalone `warp-installer` binaries for clean team machines.
+The scripts under `scripts/deploy/` are bootstrap
+shims for the combined bundle; `warp-installer` performs placement, registration,
+shortcuts and the recorded uninstall. Keep the desktop entry's
+`Exec=__WARP_SUITE_BIN__/...` placeholder; the build resolves it at install
+time. The internal channel repository URL is local configuration
+(`~/.warp/channels.json`), never committed here.
 
 ## Docs map
 

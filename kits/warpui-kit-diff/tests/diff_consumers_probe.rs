@@ -47,7 +47,7 @@ fn app_checkout(relative: &str) -> Option<PathBuf> {
 #[test]
 fn every_consumer_renders_through_the_kits_entry_points() {
     // A kit-only checkout has no app sources; CI builds exactly that, and
-    // `scripts/dev/link-apps.sh --check` is what reports the links.
+    // `warp-installer setup --check` is what reports the links.
     let linked: Vec<_> = CONSUMERS
         .iter()
         .filter_map(|(path, allowed)| app_checkout(path).map(|full| (path, allowed, full)))

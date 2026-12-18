@@ -1,7 +1,7 @@
 # apps/
 
-Local-only symlinks to the sibling app checkouts, created by
-`scripts/dev/link-apps.sh`:
+Local-only links to the sibling app checkouts, created and repaired by
+`warp-installer setup`:
 
 ```
 apps/warp-station  -> ../../warp-station
@@ -10,14 +10,18 @@ apps/warp-flow     -> ../../warp-flow
 apps/warp-notes    -> ../../warp-notes
 apps/warp-snapit   -> ../../warp-snapit
 apps/warp-pomodoro -> ../../warp-pomodoro
+apps/warp-scribe   -> ../../warp-scribe
 ```
 
-The directory itself only carries this file; the links are gitignored. With
-them in place the root workspace's `apps/*` member glob builds every app against
-the local `kits/` (the `[patch]` table in `Cargo.toml` swaps the git kit
-source for the local path).
+The links are gitignored (`apps/*` is in the root `.gitignore`); only this file
+is tracked. With them in place the root workspace's `apps/*` member glob builds
+every app against the local `kits/` (the `[patch]` table in `Cargo.toml` swaps
+the git kit source for the local path).
 
-Every app is a link. `link_apps.py` takes the app names from `suite.toml`, so a
-new app's link appears once its tag is pinned there; `--check` reports the
-links, `--dry-run` prints what it would create. The app's own repository holds
-its code, `AGENTS.md`, `plans/` and packaging.
+`warp-installer setup` takes the app names from `suite.toml`, clones missing
+sibling repositories when needed, links each checkout's `target/` at the shared
+`.build/target`, and writes the app-local `.cargo/config.toml` that points the
+warpui kits at this checkout. `warp-installer setup --check` reports what would
+change; `--dry-run` prints the plan. A new app's link appears once it is in
+`suite.toml` and the setup command is run again. The app's own repository
+holds its code, `AGENTS.md`, `plans/` and packaging.

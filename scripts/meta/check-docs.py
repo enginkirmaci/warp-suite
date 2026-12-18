@@ -17,8 +17,8 @@ file cannot see it.
             reference fails only when an agent reaches for it mid-task.
 
 The app checkouts are read through `apps/<name>`, the symlinks
-`scripts/dev/link-apps.sh` creates. A machine with no links checks the suite
-alone and says so, which is what CI does.
+`warp-installer setup` creates. A machine with no links checks the suite alone and
+says so, which is what CI does.
 """
 
 from __future__ import annotations

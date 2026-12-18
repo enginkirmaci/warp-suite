@@ -1,3 +1,3 @@
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bundle-install.ps1"
+"%~dp0warp-installer.exe" install --bundle "%~dp0."
 pause

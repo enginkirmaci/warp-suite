@@ -1,0 +1,219 @@
+//! Small CLI-level checks for the engine commands that need no network.
+//!
+//! The channel repository is only configured here; publish/update are tested
+//! through the engine's local-git fixtures.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_warp-installer")
+}
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(binary());
+    command
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home);
+    command.output().expect("run warp-installer")
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_reads_the_suite_toolchain_when_started_elsewhere() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("warp-suite");
+    let tools = tmp.path().join("tools");
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(&root).expect("mkdir root");
+    fs::create_dir_all(&tools).expect("mkdir tools");
+    fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+    fs::write(
+        root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100\"\n",
+    )
+    .expect("write toolchain");
+    fs::write(root.join(".toolchain-fixture"), "").expect("write marker");
+    fs::write(
+        root.join("suite.toml"),
+        "[suite]\nversion = \"0.1.0\"\n\
+         [kits]\ntag = \"kits-v0.1.0\"\n\
+         [apps.demo]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
+    )
+    .expect("write suite");
+    fs::write(
+        tools.join("rustc"),
+        "#!/bin/sh\nif [ -f .toolchain-fixture ]; then\n\
+         \techo 'rustc 1.100.0 (test)'\nelse\n\
+         \techo 'rustc 1.99.1 (test)'\nfi\n",
+    )
+    .expect("write rustc");
+    fs::write(
+        tools.join("cargo"),
+        "#!/bin/sh\necho 'cargo 1.100.0 (test)'\n",
+    )
+    .expect("write cargo");
+    for name in ["rustc", "cargo"] {
+        let path = tools.join(name);
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod");
+    }
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(binary())
+        .args(["setup", "--root"])
+        .arg(&root)
+        .arg("--check")
+        .current_dir(&elsewhere)
+        .env("HOME", tmp.path())
+        .env("PATH", path)
+        .output()
+        .expect("run setup");
+    let rendered = text(&output);
+    assert!(output.status.success(), "{rendered}");
+    assert!(!rendered.contains("rustc reports"), "{rendered}");
+}
+
+#[test]
+fn channel_configuration_and_status_round_trip_through_the_cli() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let set = run(
+        home,
+        &[
+            "channel",
+            "set",
+            "team",
+            "https://example.invalid/team.git",
+            "--default",
+        ],
+    );
+    assert!(set.status.success(), "{}", text(&set));
+    let second = run(
+        home,
+        &[
+            "channel",
+            "set",
+            "testers",
+            "https://example.invalid/testers.git",
+            "--platform",
+            "windows-x64",
+        ],
+    );
+    assert!(second.status.success(), "{}", text(&second));
+    let default = run(home, &["channel", "default", "testers"]);
+    assert!(default.status.success(), "{}", text(&default));
+
+    let list = run(home, &["channel", "list"]);
+    assert!(list.status.success(), "{}", text(&list));
+    let listing = String::from_utf8_lossy(&list.stdout);
+    assert!(listing.contains("team"), "{listing}");
+    assert!(listing.contains("testers"), "{listing}");
+    assert!(
+        listing.lines().any(|line| line.contains("* testers")),
+        "{listing}"
+    );
+
+    let file = home.join(".warp/channels.json");
+    let text_file = fs::read_to_string(&file).expect("channels file");
+    assert!(
+        text_file.contains("https://example.invalid/team.git"),
+        "{text_file}"
+    );
+    assert!(
+        text_file.contains("https://example.invalid/testers.git"),
+        "{text_file}"
+    );
+    assert!(text_file.contains("windows-x64"), "{text_file}");
+
+    let status = run(home, &["status"]);
+    assert!(status.status.success(), "{}", text(&status));
+    let report = String::from_utf8_lossy(&status.stdout);
+    assert!(report.contains("platform"), "{report}");
+    assert!(report.contains("channel * testers"), "{report}");
+    assert!(report.contains("no managed apps installed"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(bundle.join("bin")).expect("mkdir");
+    fs::create_dir_all(bundle.join("applications")).expect("mkdir");
+    fs::create_dir_all(bundle.join("icons/hicolor/16x16/apps")).expect("mkdir");
+    fs::create_dir_all(bundle.join("share/warp-notes")).expect("mkdir");
+    fs::write(bundle.join("bin/warp-installer"), "helper").expect("write");
+    fs::write(bundle.join("bin/warp-notes"), "app").expect("write");
+    for path in [
+        bundle.join("bin/warp-installer"),
+        bundle.join("bin/warp-notes"),
+    ] {
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod");
+    }
+    fs::write(
+        bundle.join("applications/warp-notes.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+    )
+    .expect("write");
+    fs::write(bundle.join("icons/hicolor/16x16/apps/warpnotes.png"), "png").expect("write");
+    fs::write(bundle.join("share/warp-notes/data"), "data").expect("write");
+
+    let bin_root = home.join("custom-bin");
+    let data_root = home.join("custom-share");
+    let install = Command::new(binary())
+        .args(["install", "--bundle"])
+        .arg(&bundle)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("WARP_SUITE_BIN", &bin_root)
+        .env("XDG_BIN_HOME", &bin_root)
+        .env("XDG_DATA_HOME", &data_root)
+        .env_remove("WARP_SUITE_PREFIX")
+        .output()
+        .expect("run install");
+    assert!(install.status.success(), "{}", text(&install));
+    assert!(bin_root.join("warp-notes").is_file());
+    assert!(bin_root.join("warp-installer").is_file());
+    assert!(data_root.join("applications/warp-notes.desktop").is_file());
+    assert!(home.join(".warp/bundle-install.json").is_file());
+    let registry = fs::read_to_string(home.join(".warp/apps.json")).expect("registry");
+    assert!(registry.contains("\"warp-notes\""), "{registry}");
+
+    let uninstall = Command::new(binary())
+        .args(["uninstall", "--bundle"])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("WARP_SUITE_BIN", &bin_root)
+        .env("XDG_BIN_HOME", &bin_root)
+        .env("XDG_DATA_HOME", &data_root)
+        .env_remove("WARP_SUITE_PREFIX")
+        .output()
+        .expect("run uninstall");
+    assert!(uninstall.status.success(), "{}", text(&uninstall));
+    assert!(!bin_root.join("warp-notes").exists());
+    assert!(!home.join(".warp/bundle-install.json").exists());
+    let registry = fs::read_to_string(home.join(".warp/apps.json")).expect("registry");
+    assert!(!registry.contains("\"warp-notes\""), "{registry}");
+}

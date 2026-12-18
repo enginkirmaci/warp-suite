@@ -1,3 +1,3 @@
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bundle-uninstall.ps1"
+"%~dp0warp-installer.exe" uninstall --bundle
 pause

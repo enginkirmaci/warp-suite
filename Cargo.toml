@@ -29,15 +29,15 @@ members = [
     "kits/warpui-kit-picker",
     "kits/warpui-kit-platform",
     "kits/warpui-kit-worktree",
-    "tools/warp-suite-cli",
-    # Local-only symlinks to the sibling app checkouts (scripts/dev/link-apps.sh).
+    "tools/warp-installer",
+    # Local-only symlinks to the sibling app checkouts (`warp-installer setup`).
     # With no links present the glob matches nothing and the kit-only CI still
     # resolves.
     "apps/*",
 ]
 
 [workspace.package]
-version = "0.2.208"
+version = "0.2.209"
 edition = "2024"
 # Apps inherit GPL-3.0; every kit overrides this with "MIT" in its own
 # manifest. The publishable kits inherit the suite URL the same way.

@@ -1,0 +1,813 @@
+//! Command-line parsing for the delivery engine.
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use super::build::{self, BuildOptions};
+use super::channel::{self, PublishOptions, UpdateContext, UpdateOptions};
+use super::config::{Standalone, Suite, find_suite_root};
+use super::install;
+use super::package;
+use super::setup::{self, SetupOptions};
+use super::suite;
+use super::support::{host_platform, write_text};
+
+pub fn usage() -> &'static str {
+    "\
+warp-installer engine commands:
+
+  setup [--root DIR] [--source DIR] [--check] [--dry-run] [--no-clone] [--replace-target]
+        clone missing app repositories, link them into apps/, and repair target and kit links
+  sync [--root DIR] [--app NAME]... [--check] [--dry-run]
+        fast-forward the linked app checkouts
+  build [--root DIR] [--app NAME]... [--changed] [--allow-dirty] [--no-installer]
+        build apps and write their canonical payloads and platform packages
+  build --standalone [--root APP_DIR] [--allow-dirty] [--no-installer]
+        build one app from its own repository (used by the app release workflow)
+  channel list
+  channel set <name> <repo> [--branch BRANCH] [--default] [--platform PLATFORM]...
+        platforms default to the current host for a new channel and are preserved otherwise
+  channel default <name>
+  channel publish [NAME] [--app NAME]... [--no-sync] [--dry-run]
+        sync, build only changed apps, and publish their artifact tags and manifest
+  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run]
+        fetch only artifacts whose digest differs from the installed state and install them
+  install [--bundle DIR]
+        install an extracted combined suite bundle for the current user
+  uninstall [--app NAME]... | --all
+        remove channel-managed apps and their recorded files
+  uninstall --bundle
+        remove the combined suite bundle installed by `install --bundle`
+  status
+        show configured channels and managed installs
+  suite assemble --version V [--artifacts DIR] [--out DIR] [--helper-linux PATH] [--helper-windows PATH]
+        assemble the combined suite from pinned app releases without rebuilding them
+  kit build
+        write the kit source snapshot, fact file and checksums under dist/kits/
+"
+}
+
+pub fn run(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
+    let Some(command) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match command {
+        "setup" => setup_command(rest),
+        "sync" => sync_command(rest),
+        "build" => build_command(rest),
+        "channel" => channel_command(rest),
+        "update" => update_command(rest, registry_path),
+        "install" => install_command(rest, registry_path),
+        "uninstall" => uninstall_command(rest, registry_path),
+        "status" => status_command(rest),
+        "suite" => suite_command(rest),
+        "kit" => kit_command(rest),
+        "help" | "--help" | "-h" => {
+            print!("{}", usage());
+            Ok(())
+        }
+        other => bail!("unknown command `{other}`\n\n{}", usage()),
+    }
+}
+
+fn suite_root(root: Option<&Path>) -> anyhow::Result<PathBuf> {
+    match root {
+        Some(root) => {
+            Ok(std::fs::canonicalize(root)
+                .with_context(|| format!("resolve {}", root.display()))?)
+        }
+        None => find_suite_root(&std::env::current_dir().context("read current directory")?),
+    }
+}
+
+fn value<'a>(args: &'a [String], index: &mut usize, option: &str) -> anyhow::Result<&'a str> {
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| anyhow::anyhow!("{option} needs a value"))
+}
+
+fn prompt_stdin(question: &str) -> anyhow::Result<String> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "no channel configured and stdin is not interactive; run `warp-installer channel set <name> <repo>` first"
+        );
+    }
+    print!("{question}");
+    std::io::stdout().flush().context("flush prompt")?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("read channel repository")?;
+    Ok(line.trim().to_string())
+}
+
+fn setup_command(args: &[String]) -> anyhow::Result<()> {
+    let mut root = None;
+    let mut source = None;
+    let mut check = false;
+    let mut dry_run = false;
+    let mut clone_missing = true;
+    let mut replace_target = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
+            "--source" => source = Some(PathBuf::from(value(args, &mut index, "--source")?)),
+            "--check" => check = true,
+            "--dry-run" => dry_run = true,
+            "--no-clone" => clone_missing = false,
+            "--replace-target" => replace_target = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for setup\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    let root = suite_root(root.as_deref())?;
+    let source = source.unwrap_or_else(|| root.parent().unwrap_or(&root).to_path_buf());
+    setup::setup(
+        &root,
+        &SetupOptions {
+            source,
+            check,
+            dry_run,
+            clone_missing,
+            replace_target,
+        },
+    )
+}
+
+fn sync_command(args: &[String]) -> anyhow::Result<()> {
+    let mut root = None;
+    let mut apps = Vec::new();
+    let mut check = false;
+    let mut dry_run = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
+            "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--check" => check = true,
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for sync\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    let root = suite_root(root.as_deref())?;
+    let suite = Suite::load(&root)?;
+    let results = setup::sync_apps(&suite, &apps, check, dry_run)?;
+    let failed = setup::report_sync(&results);
+    if failed > 0 {
+        bail!("{failed} app(s) need attention");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct BuildRecord {
+    #[serde(default = "record_schema")]
+    schema_version: u32,
+    #[serde(default)]
+    apps: BTreeMap<String, String>,
+}
+
+fn record_schema() -> u32 {
+    1
+}
+
+fn load_record(path: &Path) -> BuildRecord {
+    fs_read(path)
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(|record: &BuildRecord| record.schema_version == 1)
+        .unwrap_or_default()
+}
+
+fn fs_read(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn save_record(path: &Path, record: &BuildRecord) -> anyhow::Result<()> {
+    let mut text = serde_json::to_string_pretty(record).context("serialize build record")?;
+    text.push('\n');
+    write_text(path, &text)
+}
+
+fn build_command(args: &[String]) -> anyhow::Result<()> {
+    let mut root = None;
+    let mut apps = Vec::new();
+    let mut standalone = false;
+    let mut allow_dirty = false;
+    let mut no_installer = false;
+    let mut changed = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
+            "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--standalone" => standalone = true,
+            "--allow-dirty" => allow_dirty = true,
+            "--no-installer" => no_installer = true,
+            "--changed" => changed = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for build\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    let platform = host_platform();
+    let options = BuildOptions {
+        installer: !no_installer,
+        require_clean: !allow_dirty,
+    };
+    if standalone {
+        if !apps.is_empty() {
+            bail!("--app cannot be combined with --standalone");
+        }
+        let root = root.unwrap_or(std::env::current_dir().context("read current directory")?);
+        let app = Standalone::load(&root)?;
+        if !app.supports(platform) {
+            bail!("{} does not support {platform}", app.app_id);
+        }
+        let record_path = root.join(".build").join("warp-suite-build.json");
+        if changed {
+            let mut record = load_record(&record_path);
+            let fingerprint = build::fingerprint_standalone(&app)?;
+            let archive_name = package::archive_name(&app.app_id, &app.version, platform)?;
+            let archive = root.join("dist").join(&archive_name);
+            if !fingerprint.dirty
+                && record.apps.get(&app.app_id) == Some(&fingerprint.value)
+                && archive.is_file()
+            {
+                println!("unchanged    {}", app.app_id);
+                return Ok(());
+            }
+            let info = build::build_standalone_app(&app, &options)?;
+            record
+                .apps
+                .insert(app.app_id.clone(), info.fingerprint.clone());
+            record.schema_version = 1;
+            save_record(&record_path, &record)?;
+            print_package(&info);
+            return Ok(());
+        }
+        let info = build::build_standalone_app(&app, &options)?;
+        print_package(&info);
+        return Ok(());
+    }
+
+    let root = suite_root(root.as_deref())?;
+    let suite = Suite::load(&root)?;
+    let selected = suite.select(&apps)?;
+    let record_path = root.join(".build").join("warp-suite-build.json");
+    let mut record = if changed {
+        load_record(&record_path)
+    } else {
+        BuildRecord::default()
+    };
+    let mut failed = Vec::new();
+    for app in selected {
+        if !app.supports(platform) {
+            println!("skip         {}: not built on {platform}", app.name);
+            continue;
+        }
+        if changed {
+            let fingerprint = match build::fingerprint_suite(&suite, app) {
+                Ok(fingerprint) => fingerprint,
+                Err(error) => {
+                    println!("error        {}: {error:#}", app.name);
+                    failed.push(app.name.clone());
+                    continue;
+                }
+            };
+            if !fingerprint.dirty
+                && record.apps.get(&app.name) == Some(&fingerprint.value)
+                && built_archive(&root, app, platform)?.is_file()
+            {
+                println!("unchanged    {}", app.name);
+                continue;
+            }
+        }
+        match build::build_suite_app(&suite, app, &options) {
+            Ok(info) => {
+                print_package(&info);
+                record
+                    .apps
+                    .insert(app.name.clone(), info.fingerprint.clone());
+            }
+            Err(error) => {
+                println!("error        {}: {error:#}", app.name);
+                failed.push(app.name.clone());
+            }
+        }
+    }
+    if changed {
+        record.schema_version = 1;
+        save_record(&record_path, &record)?;
+    }
+    if !failed.is_empty() {
+        bail!(
+            "{} app build(s) failed: {}",
+            failed.len(),
+            failed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn built_archive(root: &Path, app: &super::config::App, platform: &str) -> anyhow::Result<PathBuf> {
+    let version = app.version()?;
+    let name = package::archive_name(&app.name, &version, platform)?;
+    Ok(root.join("dist").join(platform).join(&app.name).join(name))
+}
+
+fn print_package(info: &build::PackageInfo) {
+    println!(
+        "built        {}: {} [{}]",
+        info.app_id, info.version, info.platform
+    );
+    println!("  archive    {} ({})", info.archive.display(), info.digest);
+    if let Some(installer) = &info.installer {
+        println!("  installer  {}", installer.display());
+    }
+}
+
+fn channel_command(args: &[String]) -> anyhow::Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" => channel_list(rest),
+        "set" => channel_set(rest),
+        "default" => channel_default(rest),
+        "publish" => channel_publish(rest),
+        "help" | "--help" | "-h" => {
+            println!("{}", usage());
+            Ok(())
+        }
+        other => bail!("unknown channel command `{other}`\n\n{}", usage()),
+    }
+}
+
+fn channel_config_path() -> PathBuf {
+    channel::channels_file()
+}
+
+fn platform_label(platforms: &[String]) -> String {
+    if platforms.is_empty() {
+        "all".to_string()
+    } else {
+        platforms.join(", ")
+    }
+}
+
+fn channel_list(rest: &[String]) -> anyhow::Result<()> {
+    if !rest.is_empty() {
+        bail!("channel list takes no options");
+    }
+    let config = channel::load_channels(&channel_config_path())?;
+    if config.channels.is_empty() {
+        println!("no channels configured");
+        return Ok(());
+    }
+    for (name, channel) in &config.channels {
+        let marker = if config.default.as_deref() == Some(name) {
+            "*"
+        } else {
+            " "
+        };
+        println!(
+            "{marker} {name}\t{} ({}) platforms: {}",
+            channel.repo,
+            channel.branch,
+            platform_label(&channel.platforms)
+        );
+    }
+    Ok(())
+}
+
+fn channel_set(rest: &[String]) -> anyhow::Result<()> {
+    let mut name = None;
+    let mut repo = None;
+    let mut branch = None;
+    let mut make_default = false;
+    let mut platforms = Vec::new();
+    let mut platforms_set = false;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--branch" => branch = Some(value(rest, &mut index, "--branch")?.to_string()),
+            "--default" => make_default = true,
+            "--platform" => {
+                platforms.push(value(rest, &mut index, "--platform")?.to_string());
+                platforms_set = true;
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other if other.starts_with('-') => bail!("unknown option `{other}` for channel set"),
+            other => {
+                if name.is_none() {
+                    name = Some(other.to_string());
+                } else if repo.is_none() {
+                    repo = Some(other.to_string());
+                } else {
+                    bail!("channel set takes a name and a repo");
+                }
+            }
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| anyhow::anyhow!("channel set needs a name"))?;
+    let repo = repo.ok_or_else(|| anyhow::anyhow!("channel set needs a repository"))?;
+    channel::set_channel(
+        &channel_config_path(),
+        &name,
+        &repo,
+        branch.as_deref(),
+        platforms_set.then_some(platforms.as_slice()),
+        make_default,
+    )
+}
+
+fn channel_default(rest: &[String]) -> anyhow::Result<()> {
+    let Some(name) = rest.first() else {
+        bail!("channel default needs a name");
+    };
+    let path = channel_config_path();
+    let mut config = channel::load_channels(&path)?;
+    if !config.channels.contains_key(name) {
+        bail!("unknown channel `{name}`; add it with `warp-installer channel set`");
+    }
+    config.default = Some(name.clone());
+    channel::save_channels(&path, &config)
+}
+
+struct PublishCli {
+    name: Option<String>,
+    apps: Vec<String>,
+    root: Option<PathBuf>,
+    sync: bool,
+    dry_run: bool,
+}
+
+fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
+    let mut parsed = PublishCli {
+        name: None,
+        apps: Vec::new(),
+        root: None,
+        sync: true,
+        dry_run: false,
+    };
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--channel" => {
+                let name = value(rest, &mut index, "--channel")?;
+                if parsed.name.is_some() {
+                    bail!("channel name given twice");
+                }
+                parsed.name = Some(name.to_string());
+            }
+            "--app" => parsed
+                .apps
+                .push(value(rest, &mut index, "--app")?.to_string()),
+            "--root" => parsed.root = Some(PathBuf::from(value(rest, &mut index, "--root")?)),
+            "--no-sync" => parsed.sync = false,
+            "--dry-run" => parsed.dry_run = true,
+            "-h" | "--help" => bail!("{}", usage()),
+            other if other.starts_with('-') => {
+                bail!("unknown option `{other}` for channel publish")
+            }
+            other => {
+                if parsed.name.is_some() {
+                    bail!("unexpected argument `{other}`");
+                }
+                parsed.name = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
+    let cli = parse_publish(rest)?;
+    let (name, config) = channel::resolve_channel(
+        &channel_config_path(),
+        cli.name.as_deref(),
+        true,
+        &mut |question| prompt_stdin(question),
+    )?;
+    let root = suite_root(cli.root.as_deref())?;
+    let mut suite = Suite::load(&root)?;
+    let mut blocked = Vec::new();
+    if cli.sync && !cli.dry_run {
+        let results = setup::sync_apps(&suite, &cli.apps, false, false)?;
+        setup::report_sync(&results);
+        for result in &results {
+            if result.outcome.is_error() {
+                blocked.push(result.name.clone());
+            }
+        }
+        suite = Suite::load(&root)?;
+    } else if cli.dry_run {
+        println!("dry run: app checkouts were not synced");
+    }
+    let summary = channel::publish(
+        &config,
+        &name,
+        &suite,
+        &PublishOptions {
+            apps: cli.apps,
+            dry_run: cli.dry_run,
+            blocked,
+        },
+    )?;
+    println!(
+        "channel {name}: {} built, {} reused, {} unavailable, {} failed",
+        summary.built.len(),
+        summary.reused.len(),
+        summary.unavailable.len(),
+        summary.failed.len()
+    );
+    if !summary.failed.is_empty() {
+        bail!(
+            "{} app build(s) failed: {}",
+            summary.failed.len(),
+            summary.failed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
+    let mut channel_name = None;
+    let mut apps = Vec::new();
+    let mut only_missing = false;
+    let mut adopt = false;
+    let mut dry_run = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--channel" => channel_name = Some(value(args, &mut index, "--channel")?.to_string()),
+            "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--only-missing" => only_missing = true,
+            "--adopt" => adopt = true,
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for update\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    let (name, config) = channel::resolve_channel(
+        &channel_config_path(),
+        channel_name.as_deref(),
+        true,
+        &mut |question| prompt_stdin(question),
+    )?;
+    let mut context = UpdateContext::from_env();
+    context.registry_path = registry_path.to_path_buf();
+    let summary = channel::update(
+        &config,
+        &name,
+        &UpdateOptions {
+            apps,
+            only_missing,
+            adopt,
+            dry_run,
+        },
+        &context,
+    )?;
+    println!(
+        "channel {name}: {} installed, {} updated, {} skipped, {} failed",
+        summary.installed.len(),
+        summary.updated.len(),
+        summary.skipped.len(),
+        summary.failed.len()
+    );
+    if !summary.failed.is_empty() {
+        bail!(
+            "{} app(s) failed: {}",
+            summary.failed.len(),
+            summary.failed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
+    let mut apps = Vec::new();
+    let mut all = false;
+    let mut bundle = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--all" => all = true,
+            "--bundle" => bundle = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for uninstall\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    if bundle {
+        if all || !apps.is_empty() {
+            bail!("pick --bundle, --all, or --app, not more than one");
+        }
+        let removed = install::uninstall_bundle(&install::bundle_state_file(), registry_path)?;
+        println!("uninstalled bundle ({removed} files)");
+        return Ok(());
+    }
+    if all && !apps.is_empty() {
+        bail!("pick --all or --app, not both");
+    }
+    if !all && apps.is_empty() {
+        bail!("uninstall needs --app NAME or --all");
+    }
+    let state_path = install::state_file();
+    let mut state = install::load_state(&state_path)?;
+    let names: Vec<String> = if all {
+        state.apps.keys().cloned().collect()
+    } else {
+        for name in &apps {
+            if !state.apps.contains_key(name) {
+                bail!("`{name}` is not managed by this helper");
+            }
+        }
+        apps
+    };
+    for name in names {
+        let Some(installed) = state.apps.get(&name).cloned() else {
+            continue;
+        };
+        let removed = install::uninstall(&name, &installed, registry_path)?;
+        state.apps.remove(&name);
+        install::save_state(&state_path, &state)?;
+        println!("uninstalled  {name} ({removed} files)");
+    }
+    Ok(())
+}
+
+fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
+    let mut bundle = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--bundle" => {
+                bundle = Some(PathBuf::from(value(args, &mut index, "--bundle")?));
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for install\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    let bundle = bundle.unwrap_or(std::env::current_dir().context("read current directory")?);
+    let state = install::install_bundle(
+        &bundle,
+        &install::InstallRoots::from_env(),
+        registry_path,
+        &install::bundle_state_file(),
+    )?;
+    println!(
+        "installed bundle: {} files, {} app(s)",
+        state.files.len(),
+        state.apps.len()
+    );
+    Ok(())
+}
+
+fn status_command(args: &[String]) -> anyhow::Result<()> {
+    if !args.is_empty() {
+        bail!("status takes no options");
+    }
+    println!("platform {}", host_platform());
+    let config = channel::load_channels(&channel_config_path())?;
+    if config.channels.is_empty() {
+        println!("no channels configured");
+    } else {
+        for (name, channel) in &config.channels {
+            let marker = if config.default.as_deref() == Some(name) {
+                "*"
+            } else {
+                " "
+            };
+            println!(
+                "channel {marker} {name}\t{} ({}) platforms: {}",
+                channel.repo,
+                channel.branch,
+                platform_label(&channel.platforms)
+            );
+        }
+    }
+    let state = install::load_state(&install::state_file())?;
+    if state.apps.is_empty() {
+        println!("no managed apps installed");
+    } else {
+        for (name, installed) in &state.apps {
+            println!(
+                "installed {name}\t{} {} ({})",
+                installed.version,
+                installed.channel,
+                installed.executable.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn suite_command(args: &[String]) -> anyhow::Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    if sub != "assemble" {
+        bail!("unknown suite command `{sub}`\n\n{}", usage());
+    }
+    let rest = &args[1..];
+    let mut version = None;
+    let mut root = None;
+    let mut artifacts = None;
+    let mut out = None;
+    let mut helper_linux = None;
+    let mut helper_windows = None;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--version" => version = Some(value(rest, &mut index, "--version")?.to_string()),
+            "--root" => root = Some(PathBuf::from(value(rest, &mut index, "--root")?)),
+            "--artifacts" => {
+                artifacts = Some(PathBuf::from(value(rest, &mut index, "--artifacts")?))
+            }
+            "--out" => out = Some(PathBuf::from(value(rest, &mut index, "--out")?)),
+            "--helper-linux" => {
+                helper_linux = Some(PathBuf::from(value(rest, &mut index, "--helper-linux")?))
+            }
+            "--helper-windows" => {
+                helper_windows = Some(PathBuf::from(value(rest, &mut index, "--helper-windows")?))
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for suite assemble"),
+        }
+        index += 1;
+    }
+    let version = version.ok_or_else(|| anyhow::anyhow!("suite assemble needs --version"))?;
+    let root = suite_root(root.as_deref())?;
+    let artifacts = artifacts.unwrap_or_else(|| root.join("artifacts"));
+    let out = out.unwrap_or_else(|| root.join("dist"));
+    suite::assemble(
+        &root,
+        &suite::AssembleOptions {
+            version,
+            artifacts,
+            out,
+            helper_linux,
+            helper_windows,
+        },
+    )
+}
+
+fn kit_command(args: &[String]) -> anyhow::Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    if sub != "build" {
+        bail!("unknown kit command `{sub}`\n\n{}", usage());
+    }
+    if args.len() > 1 {
+        bail!("kit build takes no options");
+    }
+    let root = suite_root(None)?;
+    let archive = suite::kit_build(&root)?;
+    println!("kits -> {}", archive.display());
+    Ok(())
+}

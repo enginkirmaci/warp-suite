@@ -350,51 +350,55 @@ ignores any older location.
   `apps/warp-notes/build.rs`. Console hiding: the `windows_subsystem` cfg_attr
   in the main.rs snippet above.
 - **The app ships assets only.** `packaging/linux/` (`<app>.desktop`, `icons/`)
-  and `packaging/windows/` (`.iss`, `.ico`, `settings/`); there is no
-  `install.sh` or `build.ps1` in an app. The suite owns every build and install
-  step: `scripts/build/build.sh` (Linux bundle + tarball), `scripts/build/build.ps1`
-  (Windows zips + optional Inno Setup), `scripts/deploy.{sh,ps1}`,
-  `scripts/deploy/bundle-install.{sh,ps1}`. The app repository owns its release
-  workflow and its app-level release staging
-  (`scripts/stage-release` on Linux, `scripts/stage-release.ps1` on Windows for
-  portable ZIP, optional per-user Inno Setup installer and `SHA256SUMS`).
-  `scripts/build/build.sh` rewrites the desktop entry's
-  `Exec=` line with the `__WARP_SUITE_BIN__` placeholder resolved at install
-  time, so a `.desktop` file must keep that placeholder.
+  and `packaging/windows/` (`.ico`, `settings/`); there is no `.iss`,
+  `install.sh`, `build.ps1` or release staging script in an app. The suite owns
+  every build and install step through the `warp-installer` engine: `warp-installer
+  build --standalone` packages the app, the reusable `app-release.yml` writes
+  `SHA256SUMS` and publishes the GitHub release, and the combined installer and
+  channel updater use `warp-installer`. The app repository's `ci.yml` and
+  `release.yml` are thin calls to the reusable workflows. The engine rewrites
+  the desktop entry's `Exec=` line with the `__WARP_SUITE_BIN__` placeholder
+  resolved at install time, so a `.desktop` file must keep that placeholder.
 - A shipped app lives in `apps/<name>/` and carries build knobs in its own
   `app.toml` (`package`, `linux_build`, `linux_skip`, `linux_extra_build`,
-  `gui_bin`, `windows_skip`, `icon_prefix`, `scalable_svg`); it documents its
+  `gui_bin`, `windows_skip`, `windows_extra`, `display_name`, `icon_prefix`,
+  `windows_app_id`, `windows_installer_code`, `scalable_svg`); it documents its
   contracts under *Cross-app contracts* in the suite README and carries its own
   `AGENTS.md`; the suite-wide rules are in the root `AGENTS.md` and the deep
-  guides live in `docs/agents/`. Existing apps may omit the optional keys;
-  the build scripts fall back to the package name / first bin and never install
-  a hook's output system-wide.
-- **Multi-bin apps, payloads and build hooks.** `scripts/build/build.sh` stages
-  every bin target of a package; `gui_bin` selects which one the desktop entry
-  launches (`Exec=__WARP_SUITE_BIN__/<gui_bin>`), instead of depending on bin
-  order. An app may ship a top-level `share/` tree; it is merged into the
-  bundle's `share/` and installed to `~/.local/share/<path>`, licences included.
-  An app whose Linux build needs an extra step (a CMake addon, generated data)
+  guides live in `docs/agents/`. Existing apps may omit the optional keys; the
+  engine falls back to the package name / first bin and never installs a hook's
+  output system-wide.
+- **Multi-bin apps, payloads and build hooks.** The engine stages every bin
+  target of a package; `gui_bin` selects which one the desktop entry launches
+  (`Exec=__WARP_SUITE_BIN__/<gui_bin>`), instead of depending on bin order. An
+  app may ship a top-level `share/` tree; it is merged into the bundle's
+  `share/` and installed to `~/.local/share/<path>`, licences included. An app
+  whose Linux build needs an extra step (a CMake addon, generated data)
   declares `linux_extra_build = "scripts/<hook>"`; the suite build invokes that
-  hook with the bundle root and the hook stages files under the bundle only.
-  `build.sh` never silently omits a declared hook: a missing or failing hook
-  stops the build with its diagnostic. Linux bundle prerequisites for such a
+  hook with the payload root and the hook stages files under the payload only.
+  The engine never silently omits a declared hook: a missing or failing hook
+  stops the build with its diagnostic. Linux build prerequisites for such a
   hook are CMake plus the headers it builds against (Warp Scribe's fcitx5
-  addon: fcitx5 5.1.x development headers). A clean kit-only/CI build that does
+  addon: fcitx5 5.1.x development headers). A kit-only or CI build that does
   not request that app does not run the hook.
-- Windows builds an installer only when `packaging/windows/<app>.iss` exists;
-  without one, `build.ps1` ships a portable zip. Like Linux, `build.ps1` stages
-  **every** bin target of the package into `dist\windows\<app>\` (plus
-  `packaging\windows\settings` when present), so a GUI + console app keeps both
-  exes: Warp Scribe ships `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp
-  Flow keeps `warp-flow-cli.exe`. `-NoPackage` skips installer compilation for
-  a portable-only build; otherwise a shipped `.iss` needs `iscc` on PATH and a
-  missing compiler is a named failure. A Windows-only app sets
-  `linux_skip = true` (see `apps/warp-snapit` in its `app.toml`); a Linux-only
-  app may set `windows_skip = true` and the local Windows build then reports it
-  as skipped instead of failing (no current app does: Warp Scribe removed it
-  when its Windows slice landed). Neither flag affects the other platform's
-  build.
+- Windows builds an installer only when `app.toml` declares `windows_app_id`;
+  without one, the engine ships a portable ZIP. The engine generates the
+  installer script from
+  `tools/warp-installer/templates/windows-installer.iss`; the app supplies the
+  bare GUID, its `packaging/windows/<app>.ico` setup icon, and optional Pascal
+  in `windows_installer_code`. The generated `[Files]` section installs the
+  whole payload. Like Linux, the engine stages
+  **every** bin target of the package (plus `packaging/windows/settings` and
+  `windows_extra` when present), so a GUI + console app keeps both exes: Warp
+  Scribe ships `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp Flow keeps
+  `warp-flow-cli.exe`. `warp-installer build --standalone --no-installer` (and the
+  automated channel path) skips installer compilation for a portable-only
+  build; otherwise a declared installer needs `iscc` on PATH and a missing
+  compiler is a named failure. A Windows-only app sets `linux_skip = true` (see
+  `apps/warp-snapit` in its `app.toml`); a Linux-only app may set
+  `windows_skip = true` and is skipped for a Windows host build instead of
+  failing (no current app does: Warp Scribe removed it when its Windows slice
+  landed). Neither flag affects the other platform's build.
 - Linux system tray: `ksni` with `blocking`/`async-io` features
   (`KwmSwitcher/src/tray.rs`, outside the suite).
 - Autostart: FreeDesktop `.desktop` entry in the user autostart dir

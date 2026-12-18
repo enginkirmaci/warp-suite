@@ -1,0 +1,438 @@
+name: app-release
+
+# Reusable release pipeline for the app repositories. An app's
+# `.github/workflows/release.yml` calls it with
+# `uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@main` and
+# passes only its differences. `main` is the only suite ref that carries the
+# unreleased reusable workflow; the app release becomes runnable once those
+# suite changes are pushed. The caller keeps its triggers (`push` tags `v*`,
+# plus warp-scribe's `workflow_dispatch` dry run), its concurrency and
+# `permissions: contents: write`; the publish job needs that write token.
+#
+# The pipeline checks out the app repository, validates its version and tag,
+# and builds/packages it with the warp-installer engine's standalone build:
+#
+#   cargo run --quiet --manifest-path <suite>/Cargo.toml -p warp-installer -- \
+#     build --standalone --root <app-checkout>
+#
+# The engine is checked out from enginkirmaci/warp-suite at main into
+# `target/warp-installer-helper`, a gitignored path (every app ignores `target`),
+# so the app checkout the engine reads stays clean and the engine's
+# clean-checkout guard is left on rather than bypassed with --allow-dirty.
+#
+# The engine writes flat assets under the app's dist/:
+#   dist/<app>-<version>-linux.tar.gz
+#   dist/<app>-<version>-windows-x64.zip
+#   dist/<app>-<version>-setup-x64.exe   (when app.toml declares windows_app_id)
+# plus the unpacked payload directories, which are not uploaded. The release
+# job downloads only the archives/installer, writes one SHA256SUMS over exactly
+# those attached files, and publishes unless this is a dry-run dispatch.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: 'App id / repository name (e.g. warp-notes)'
+        required: true
+        type: string
+      linux:
+        description: 'Build the Linux tarball; false for a Windows-only app'
+        required: false
+        type: boolean
+        default: true
+      installer:
+        description: 'Install Inno Setup and build the installer when app.toml declares windows_app_id'
+        required: false
+        type: boolean
+        default: true
+      gate:
+        description: 'Run the app fmt/clippy/test gate on both platforms before building'
+        required: false
+        type: boolean
+        default: false
+      core_crate:
+        description: 'Extra headless crate (fmt, clippy, tests) for the optional gate'
+        required: false
+        type: string
+        default: ''
+      linux_runs_on:
+        description: 'Linux runner image (warp-scribe pins ubuntu-24.04 for its fcitx5 5.1.x headers)'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      linux_extra_packages:
+        description: 'Extra apt packages for the Linux release build'
+        required: false
+        type: string
+        default: ''
+      linux_env:
+        description: 'Additional GITHUB_ENV lines for the Linux release build'
+        required: false
+        type: string
+        default: ''
+      windows_libclang:
+        description: 'Locate libclang.dll for bindgen on Windows'
+        required: false
+        type: boolean
+        default: false
+      linux_artifact:
+        description: 'Actions artifact name for the Linux tarball'
+        required: false
+        type: string
+        default: 'release-linux'
+      windows_artifact:
+        description: 'Actions artifact name for the Windows zip and installer'
+        required: false
+        type: string
+        default: 'release-windows'
+      dry_run:
+        description: 'Build, checksum and upload without publishing a GitHub release'
+        required: false
+        type: boolean
+        default: false
+      release_body:
+        description: 'Custom release notes; empty uses the platform default'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  validate:
+    name: Validate version and tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Check the tag against version.toml
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          actual=$(python3 scripts/version.py show --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_TYPE" != "tag" ]; then
+            if [ "$DRY_RUN" != "true" ]; then
+              echo "::error::dry_run=false requires a v<version> tag ref; dispatch with --ref v<version> to publish"
+              exit 1
+            fi
+            echo "dry-run dispatch on $REF_NAME: skipping tag equality check (version.toml says $actual)"
+          else
+            tag="${REF_NAME#v}"
+            test "$tag" = "$actual" || {
+              echo "::error::version.toml says $actual, the tag says $tag"
+              exit 1
+            }
+          fi
+
+      - name: Version consistency
+        run: python3 scripts/version.py check
+
+  linux:
+    name: Linux release
+    needs: validate
+    if: ${{ inputs.linux }}
+    runs-on: ${{ inputs.linux_runs_on }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install GPUI build dependencies
+        uses: enginkirmaci/warp-suite/.github/actions/gpui-deps@main
+        with:
+          extra_packages: ${{ inputs.linux_extra_packages }}
+
+      - name: Apply app-specific environment
+        if: ${{ inputs.linux_env != '' }}
+        env:
+          APP_ENV: ${{ inputs.linux_env }}
+        run: printf '%s\n' "$APP_ENV" >> "$GITHUB_ENV"
+
+      - name: Read the pinned channel from rust-toolchain.toml
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check (app)
+        if: ${{ inputs.gate }}
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        if: ${{ inputs.gate && inputs.core_crate != '' }}
+        run: cargo fmt --all --manifest-path crates/${{ inputs.core_crate }}/Cargo.toml --check
+
+      - name: Clippy (app)
+        if: ${{ inputs.gate }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        if: ${{ inputs.gate && inputs.core_crate != '' }}
+        run: cargo clippy --locked --all-targets -p ${{ inputs.core_crate }} -- -D warnings
+
+      - name: Tests (app)
+        if: ${{ inputs.gate }}
+        run: cargo test --locked
+
+      - name: Tests (core)
+        if: ${{ inputs.gate && inputs.core_crate != '' }}
+        run: cargo test --locked -p ${{ inputs.core_crate }}
+
+      - name: Locked build of every binary
+        if: ${{ inputs.gate }}
+        run: cargo build --locked --bins
+
+      - name: Check out the warp-installer engine
+        uses: actions/checkout@v6
+        with:
+          repository: enginkirmaci/warp-suite
+          ref: main
+          path: target/warp-installer-helper
+
+      - name: Build and package the release
+        env:
+          INSTALLER: ${{ inputs.installer }}
+        working-directory: target/warp-installer-helper
+        run: |
+          set -euo pipefail
+          args=(build --standalone --root "$GITHUB_WORKSPACE")
+          if [ "$INSTALLER" != "true" ]; then
+            args+=(--no-installer)
+          fi
+          cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- "${args[@]}"
+
+      - name: Upload the release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.linux_artifact }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows release
+    needs: validate
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel from rust-toolchain.toml
+        id: toolchain
+        run: |
+          $match = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'rust-toolchain.toml has no channel' }
+          $channel = $match.Matches[0].Groups[1].Value
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Locate libclang for bindgen
+        if: ${{ inputs.windows_libclang }}
+        # The checked-in bindings are Linux/glibc; Windows generates its own.
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "${env:ProgramFiles(x86)}\LLVM\bin"
+          )
+          $dir = $candidates |
+            Where-Object { $_ -and (Test-Path (Join-Path $_ 'libclang.dll')) } |
+            Select-Object -First 1
+          if (-not $dir) {
+            $dll = Get-ChildItem 'C:\Program Files\LLVM' -Recurse -Filter libclang.dll -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $dll) { throw 'libclang.dll not found; install LLVM for bindgen' }
+            $dir = $dll.DirectoryName
+          }
+          "LIBCLANG_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "LIBCLANG_PATH=$dir"
+
+      - name: Format check (app)
+        if: ${{ inputs.gate }}
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        if: ${{ inputs.gate && inputs.core_crate != '' }}
+        run: cargo fmt --all --manifest-path crates/${{ inputs.core_crate }}/Cargo.toml --check
+
+      - name: Clippy (app)
+        if: ${{ inputs.gate }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        if: ${{ inputs.gate && inputs.core_crate != '' }}
+        run: cargo clippy --locked --all-targets -p ${{ inputs.core_crate }} -- -D warnings
+
+      - name: Tests (app)
+        if: ${{ inputs.gate }}
+        run: cargo test --locked
+
+      - name: Tests (core)
+        if: ${{ inputs.gate && inputs.core_crate != '' }}
+        run: cargo test --locked -p ${{ inputs.core_crate }}
+
+      - name: Locked build of every binary
+        if: ${{ inputs.gate }}
+        run: cargo build --locked --bins
+
+      - name: Check out the warp-installer engine
+        uses: actions/checkout@v6
+        with:
+          repository: enginkirmaci/warp-suite
+          ref: main
+          path: target/warp-installer-helper
+
+      - name: Install Inno Setup
+        if: ${{ inputs.installer }}
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $found = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $found) {
+              $found = Get-ChildItem "$env:ProgramFiles", "${env:ProgramFiles(x86)}" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+            if (-not $found) { throw 'iscc not found after installing Inno Setup' }
+            Split-Path $found | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Build and package the release
+        env:
+          INSTALLER: ${{ inputs.installer }}
+        working-directory: target/warp-installer-helper
+        run: |
+          if ($env:INSTALLER -ne 'true') {
+            cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- build --standalone --root $env:GITHUB_WORKSPACE --no-installer
+          } else {
+            cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- build --standalone --root $env:GITHUB_WORKSPACE
+          }
+
+      - name: Upload the release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.windows_artifact }}
+          path: |
+            dist/*.zip
+            dist/*-setup-x64.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish release
+    needs: [validate, linux, windows]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the Linux artifact
+        if: ${{ inputs.linux }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.linux_artifact }}
+          path: artifacts/linux
+
+      - name: Download the Windows artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.windows_artifact }}
+          path: artifacts/windows
+
+      - name: Write one SHA256SUMS for the attached files
+        shell: bash
+        env:
+          LINUX: ${{ inputs.linux }}
+          INSTALLER: ${{ inputs.installer }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/assets
+          shopt -s nullglob
+          linux_tarballs=(artifacts/linux/*.tar.gz)
+          windows_zips=(artifacts/windows/*.zip)
+          installers=(artifacts/windows/*-setup-x64.exe)
+          if [ "$LINUX" = "true" ]; then
+            test "${#linux_tarballs[@]}" -gt 0 || { echo "::error::missing the Linux tarball artifact"; exit 1; }
+          fi
+          test "${#windows_zips[@]}" -gt 0 || { echo "::error::missing the Windows portable ZIP artifact"; exit 1; }
+          if [ "$INSTALLER" = "true" ]; then
+            test "${#installers[@]}" -gt 0 || { echo "::error::missing the Windows installer artifact"; exit 1; }
+          fi
+          files=("${linux_tarballs[@]}" "${windows_zips[@]}" "${installers[@]}")
+          for file in "${files[@]}"; do
+            mv "$file" artifacts/assets/
+          done
+          # Run from assets/ so the checksum lines name bare basenames, as the
+          # suite release's `sha256sum -c SHA256SUMS --ignore-missing` expects.
+          cd artifacts/assets
+          sha256sum --text * > ../SHA256SUMS
+          sha256sum -c ../SHA256SUMS
+          cd ..
+          cat SHA256SUMS
+
+      - name: Write the release notes
+        shell: bash
+        env:
+          BODY: ${{ inputs.release_body }}
+          LINUX: ${{ inputs.linux }}
+          INSTALLER: ${{ inputs.installer }}
+          APP: ${{ inputs.app }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -n "$BODY" ]; then
+            printf '%s\n' "$BODY" > release-body.md
+          elif [ "$LINUX" = "true" ] && [ "$INSTALLER" = "true" ]; then
+            printf 'Linux bundle (binary, desktop entry, hicolor icons) and the Windows portable zip plus the Inno Setup installer.\n\n`SHA256SUMS` covers every attached file.\n' > release-body.md
+          elif [ "$LINUX" = "true" ]; then
+            printf 'Linux bundle (binary, desktop entry, hicolor icons) and the Windows portable zip.\n\n`SHA256SUMS` covers every attached file.\n' > release-body.md
+          else
+            printf 'Portable Windows build of %s %s. Extract the zip; no installer.\n\n`SHA256SUMS` covers the attached zip.\n' "$APP" "$TAG" > release-body.md
+          fi
+
+      - name: Upload the release checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS
+          path: artifacts/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+      - uses: softprops/action-gh-release@v3
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.ref_type == 'tag') }}
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ inputs.app }} ${{ github.ref_name }}
+          body_path: release-body.md
+          files: |
+            artifacts/assets/*
+            artifacts/SHA256SUMS

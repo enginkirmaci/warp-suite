@@ -51,7 +51,9 @@ def get(name: str, key: str, default: str | None = None, allow_missing: bool = F
         sys.exit(f"suite.toml has no [apps.{name}] (known: {', '.join(known) or 'none'})")
     path = APPS / name / "app.toml"
     if not path.is_file():
-        sys.exit(f"apps/{name}/app.toml is missing; run scripts/dev/link-apps.sh")
+        sys.exit(
+            f"apps/{name}/app.toml is missing; run `warp-installer setup` to link the app checkouts"
+        )
     data = tomllib.loads(path.read_text(encoding="utf-8")).get("app", {})
     if key not in data:
         if allow_missing:

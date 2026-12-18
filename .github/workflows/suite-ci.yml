@@ -4,7 +4,7 @@ name: suite-ci
 # them, but only the app repositories had a workflow: a kit that stopped
 # formatting, a manifest that stopped checking, or a stale pin table went
 # unnoticed until an app's CI failed against it. This job runs the gates
-# AGENTS.md lists for the suite itself, including the warp-suite helper, and
+# AGENTS.md lists for the suite itself, including the warp-installer engine, and
 # nothing that needs an app checkout:
 # with no `apps/*` links present the workspace is kit-only, which is exactly
 # what a fresh clone of this repository is.
@@ -38,15 +38,9 @@ jobs:
 
       - name: Install GPUI build dependencies
         # The kits link gpui, which needs fontconfig and the Wayland/X11
-        # headers at build time. Every app repository's ci.yml installs the
-        # same list; without it clippy dies in `yeslogic-fontconfig-sys`'s
-        # build script before it checks a single lint.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-            libvulkan-dev libfontconfig1-dev
+        # headers at build time; the shared action keeps that list in one
+        # place with the reusable app workflows.
+        uses: ./.github/actions/gpui-deps
 
       - name: Read the pinned channel
         id: toolchain
@@ -107,7 +101,7 @@ jobs:
           cargo clippy --all-targets \
             -p warpui-kit-core -p warpui-kit-diff -p warpui-kit-markdown \
             -p warpui-kit-picker -p warpui-kit-platform -p warpui-kit-worktree \
-            -p warpui-kit-build -p warp-suite-cli \
+            -p warpui-kit-build -p warp-installer \
             -- -D warnings
 
       - name: cargo test
@@ -115,4 +109,4 @@ jobs:
           cargo test \
             -p warpui-kit-core -p warpui-kit-diff -p warpui-kit-markdown \
             -p warpui-kit-picker -p warpui-kit-platform -p warpui-kit-worktree \
-            -p warpui-kit-build -p warp-suite-cli
+            -p warpui-kit-build -p warp-installer

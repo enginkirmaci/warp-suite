@@ -1,7 +1,7 @@
 //! The suite's active app map, `~/.warp/apps.json`.
 //!
 //! One versioned file names where each suite app's executable is. The file is
-//! written only by the `warp-suite` helper (installers and dev scripts call
+//! written only by the `warp-installer` engine (installers and dev scripts call
 //! it), and read by apps through [`resolve`]. No app scans `PATH` or its own
 //! directory for a sibling: the registry is the one source of truth.
 

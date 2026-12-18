@@ -350,16 +350,6 @@ def layout_errors() -> list[str]:
 
     errors: list[str] = []
 
-    apps = ROOT / "apps"
-    if apps.is_dir():
-        for iss in sorted(apps.glob("*/packaging/windows/*.iss")):
-            text = iss.read_text(encoding="utf-8")
-            relative = iss.relative_to(ROOT)
-            if re.search(r'#define\s+MyAppVersion\s+"', text):
-                errors.append(f"{relative}: MyAppVersion fallback; require /DMyAppVersion")
-            if "#ifndef MyAppVersion" in text and "#error" not in text:
-                errors.append(f"{relative}: #ifndef MyAppVersion has no #error")
-
     workflow = ROOT / ".github/workflows/suite-release.yml"
     if workflow.is_file():
         workflow_text = workflow.read_text(encoding="utf-8")

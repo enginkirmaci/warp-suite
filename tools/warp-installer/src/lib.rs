@@ -1,4 +1,4 @@
-//! The `warp-suite` helper: the only writer of the suite's app registry.
+//! The `warp-installer` engine: the only writer of the suite's app registry.
 //!
 //! Installers, dev setup scripts and the portable first-run path call it to
 //! publish where the suite apps live. Apps read the resulting
@@ -13,19 +13,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use warpui_kit_platform::registry::{self, AppsFile, SUITE_APPS};
 
+pub mod engine;
+
 pub const USAGE: &str = "\
-warp-suite — the suite's app registry helper
+warp-installer — the suite's delivery engine and app registry helper
 
 The registry is ~/.warp/apps.json and is the one source of truth for where
 the suite apps live. Apps only read it.
 
 Usage:
-  warp-suite list
-  warp-suite register [--bundle DIR] [--replace]
-  warp-suite ensure [--bundle DIR]
-  warp-suite set APP PATH [APP PATH ...]
-  warp-suite doctor
-  warp-suite help
+  warp-installer list
+  warp-installer register [--bundle DIR] [--replace]
+  warp-installer ensure [--bundle DIR]
+  warp-installer set APP PATH [APP PATH ...]
+  warp-installer doctor
+  warp-installer help
 
 register/ensure scan DIR (default: the helper's own folder) for suite apps:
 flat binaries, a bundle's bin/, apps/<id>/<id>, and an installed
@@ -41,7 +43,7 @@ const LOCK_STALE_AFTER: Duration = Duration::from_secs(2);
 
 /// Serialize the read-modify-write helpers. The registry's atomic replace
 /// protects readers; this lock protects two helpers from each other.
-struct RegistryLock {
+pub(crate) struct RegistryLock {
     path: PathBuf,
 }
 
@@ -51,7 +53,7 @@ impl Drop for RegistryLock {
     }
 }
 
-fn lock_registry(registry_path: &Path) -> anyhow::Result<RegistryLock> {
+pub(crate) fn lock_registry(registry_path: &Path) -> anyhow::Result<RegistryLock> {
     let name = registry_path
         .file_name()
         .map(|name| format!("{}.lock", name.to_string_lossy()))
@@ -77,7 +79,7 @@ fn lock_registry(registry_path: &Path) -> anyhow::Result<RegistryLock> {
                 }
                 if Instant::now() >= deadline {
                     bail!(
-                        "the app registry is locked by another warp-suite helper ({})",
+                        "the app registry is locked by another warp-installer process ({})",
                         lock_path.display()
                     );
                 }
@@ -107,12 +109,14 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
 pub fn run_with_registry(registry_path: &Path, args: Vec<String>) -> anyhow::Result<()> {
     let Some(command) = args.first().map(String::as_str) else {
         print!("{USAGE}");
+        print!("\n{}", engine::cli::usage());
         return Ok(());
     };
 
     match command {
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
+            print!("\n{}", engine::cli::usage());
             Ok(())
         }
         "list" => list_at(registry_path),
@@ -139,6 +143,8 @@ pub fn run_with_registry(registry_path: &Path, args: Vec<String>) -> anyhow::Res
             Ok(())
         }
         "set" => set_from_cli(registry_path, &args[1..]),
+        "setup" | "sync" | "build" | "channel" | "update" | "install" | "uninstall" | "status"
+        | "suite" | "kit" => engine::cli::run(&args, registry_path),
         other => bail!("unknown command `{other}`\n\n{USAGE}"),
     }
 }
@@ -163,7 +169,7 @@ fn list_at(registry_path: &Path) -> anyhow::Result<()> {
 fn doctor_at(registry_path: &Path) -> anyhow::Result<()> {
     if !registry_path.exists() {
         bail!(
-            "no app registry at {}; run `warp-suite register` or the suite installer",
+            "no app registry at {}; run `warp-installer register` or the suite installer",
             registry_path.display()
         );
     }
@@ -177,7 +183,7 @@ fn doctor_at(registry_path: &Path) -> anyhow::Result<()> {
     }
     if problems > 0 {
         bail!(
-            "registry has {problems} invalid app path(s); run `warp-suite register` or `warp-suite ensure`"
+            "registry has {problems} invalid app path(s); run `warp-installer register` or `warp-installer ensure`"
         );
     }
     println!("registry ok ({} app(s))", file.apps.len());

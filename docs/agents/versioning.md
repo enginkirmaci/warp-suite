@@ -38,16 +38,17 @@ Three independent lines, one per kind of repository:
 | Windows `FILEVERSION` / `PRODUCTVERSION` | `<version>.0`; 16-bit fields, revision 0 |
 | `REVISIONS.txt` | the suite pin table: every app tag, its commit and the kit tag |
 
-`kits/warpui-kit-build` reads the `WARP_SUITE_*` environment that the build
-scripts export; a plain `cargo build` has none, so it reports `dev` /
-`unknown` / `not released`. The version itself is always the package version,
-which the pre-commit hook keeps in step with `version.toml`; a plain
-`cargo build` in an app checkout therefore reports that app's version.
+`kits/warpui-kit-build` reads the `WARP_SUITE_*` environment that the
+`warp-installer` engine injects from `version.toml` and the checkout's git facts;
+a plain `cargo build` has none, so it reports `dev` / `unknown` /
+`not released`. The version itself is always the package version, which the
+pre-commit hook keeps in step with `version.toml`; a plain `cargo build` in an
+app checkout therefore reports that app's version.
 
 `warpui_kit_platform::sibling` decides what "installed" means: the suite app
 registry (`~/.warp/apps.json`) must name an executable that still exists. The
-probe reads the registry only; a launch may ask the bundled `warp-suite`
-helper's `ensure` to repair a missing or stale entry, and the app never writes
+probe reads the registry only; a launch may ask the bundled `warp-installer`
+engine's `ensure` to repair a missing or stale entry, and the app never writes
 the registry. About probes each installed sibling's `--version` once per app
 start, on a background thread, and keeps the version, commit and channel it
 printed; the running app's facts come from its own build script, so its row
@@ -93,10 +94,16 @@ git push origin main "v<version>"                # release.yml publishes it
 ```
 
 Suite line: put the app tags and the kit tag into `suite.toml`, tag this repo
-with the suite version, and let the suite assembler publish the combined
-release. It downloads the pinned app releases; it never rebuilds app sources.
+with the suite version, and dispatch `suite-release.yml`. The engine's
+`suite assemble` merges the pinned app releases; it never rebuilds app
+sources. For the kit artifacts themselves, `warp-installer kit build` writes the
+snapshot, facts and checksums under `dist/kits/`.
 
 ## CI
 
 - `suite-release.yml` publishes the combined release when dispatched.
-- Each app's `ci.yml` / `release.yml` do the same for that app's line.
+- Each app's `ci.yml` calls the reusable `app-ci.yml` gate, and its
+  `release.yml` calls the reusable `app-release.yml` pipeline, which builds
+  and packages the app through `warp-installer build --standalone`.
+- The reusable app workflows are referenced at `@main`; push this repository's
+  changes before relying on them from an app.

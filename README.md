@@ -2,10 +2,12 @@
 
 The kit and release repository for Engin's connected apps. The seven
 `warpui-kit-*` crates live under `kits/`; every app lives in its own repository
-and pins a kit tag. warp-suite builds and releases the kits, assembles the
-combined suite release from pinned app releases, and keeps `apps/` as local
-symlinks to the sibling checkouts so one workspace still builds everything
-against the local kits.
+and pins a kit tag. warp-suite owns the shared kits, the pin table and the one
+delivery engine: the `warp-installer` binary does setup, sync, changed-only
+builds, packaging, team-channel publish/update, install/uninstall and the
+combined suite assembly. App repositories keep their source, manifests and
+packaging assets, and call reusable CI and release workflows from this
+repository.
 
 Currently in the suite:
 
@@ -54,14 +56,152 @@ Warp SnapIt is Windows-only, so it has no capture here; its
 [repository](https://github.com/enginkirmaci/warp-snapit) carries the portable
 zip and the zone layouts.
 
-## Deploy
+## Delivery
 
-A suite release is a pin table ([`suite.toml`](suite.toml)): the kit tag plus
-one tag per app. Each app release is built and published in its own repository;
-the suite job downloads the pinned releases and assembles one Linux tarball and
-one Windows ZIP.
+There are three delivery surfaces, all built by the same engine:
 
-Tag this repo with the suite version and dispatch the assembler:
+- independent app GitHub releases, published by tag push in each app repository;
+- the team channel, a configurable internal Git repository with a manifest on
+  `main` and one orphan artifact tag per payload; the Windows work computer is
+  the reference producer, and team machines fetch only changed apps;
+- the combined suite release, assembled from the pinned app releases without
+  rebuilding an app.
+
+### Build and install warp-installer
+
+The repository root's `.cargo/config.toml` puts the build in `.build/target`:
+
+```sh
+cargo build --release -p warp-installer
+# Linux:   .build/target/release/warp-installer
+# Windows: .build\target\release\warp-installer.exe
+
+# Linux: put the command on your PATH in the same place the combined installer uses
+install -Dm755 .build/target/release/warp-installer ~/.local/bin/warp-installer
+warp-installer --help
+```
+
+`~/.local/bin` is also where the combined installer puts the command. If your
+shell does not search it, add `export PATH="$HOME/.local/bin:$PATH"` to your
+shell profile.
+
+All delivery commands are subcommands of `warp-installer`. It is the only
+writer of `~/.warp/apps.json`; the registry commands (`register`, `ensure`,
+`set`, `list`, `doctor`) remain available alongside the engine commands.
+
+Combined bundles also carry a legacy `warp-suite` / `warp-suite.exe` copy next
+to `warp-installer` so app releases built before the rename can still ask the
+bundled engine to repair the registry. Use `warp-installer`; the old name is
+kept only for that compatibility window.
+
+Clean team machines do not need Rust to get `warp-installer`. Every suite
+release carries `warp-installer-<version>-windows-x64.exe` and
+`warp-installer-<version>-linux-x64` (the same binaries as the combined
+bundles, listed under `helper/` in `SHA256SUMS`). Download the one for the
+machine, put it on `PATH` (rename the Windows file to `warp-installer.exe`),
+and run it. It needs Git only.
+
+### App releases and CI
+
+Each app repository owns its source, `version.toml`, `app.toml` and real
+packaging assets. Its CI and release workflows are thin calls to the reusable
+workflows in this repository:
+
+- `.github/workflows/app-ci.yml` is the common Linux/Windows Rust gate
+  (version check, fmt, clippy, tests, an optional extra core crate, optional
+  locked bin build, optional extra apt packages and environment).
+- `.github/workflows/app-release.yml` checks the tag against `version.toml`,
+  builds the app with `warp-installer build --standalone` from an engine
+  checkout under the app's gitignored `target/`, writes one `SHA256SUMS` and publishes
+  the independent GitHub release. It uploads the Linux tarball, Windows
+  portable ZIP and, where `app.toml` declares `windows_app_id`, the Inno Setup
+  installer; Warp Scribe keeps its manual dry-run dispatch.
+
+The reusable workflows are referenced from the app repositories at `@main`, so
+they become callable once the suite changes land on `main`. The app checkout
+stays clean for the engine's clean-checkout guard; the engine is built in
+`target/warp-installer-helper` (all apps ignore `target`). App-specific gates that
+cannot be a reusable input (Warp Scribe's fcitx5 addon job) stay inline in the
+app's `ci.yml`.
+
+### Team channel
+
+The work computer is the reference producer; the team channel carries Windows
+payloads only for now. The channel repository URL is local configuration, not
+part of this repository. Channels live in `~/.warp/channels.json`; the first
+command that needs one asks for the repository URL and stores it, and
+`warp-installer channel set` supplies it without a prompt.
+
+A channel also records the platforms it accepts. A newly created channel
+defaults to the current host's platform; an existing channel keeps its platform
+list unless `channel set ... --platform ...` is given. `channel publish` and
+`update` both refuse a host whose platform is not listed. Older channel files
+with no platform list stay unrestricted. Set the team channel explicitly on the
+Windows work computer so a Linux checkout cannot publish to it:
+
+On the work computer, once:
+
+```sh
+warp-installer setup                         # clone missing apps, links and target/kit links
+warp-installer channel set team <repo-url> --platform windows-x64
+# or let the first publish/update ask; a new channel then defaults to this host
+```
+
+For every publish:
+
+```sh
+warp-installer channel publish team          # sync main, build only changed apps, push
+warp-installer channel publish team --dry-run
+warp-installer channel publish team --app warp-notes
+```
+
+`channel publish` fast-forwards each linked app's `main` first (a dirty,
+non-main or diverged checkout is left alone), computes the fingerprint and
+builds only changed apps. A checkout that is missing or unusable keeps its
+previous entry in the manifest and is marked `source_available: false`; an app
+never published at all is reported missing. A build failure is reported and
+makes the command exit non-zero. Fingerprints cover the app commit/dirty
+state, the workspace config and the kit crates that app actually compiles,
+toolchain, app manifest and config, platform and packaging schema — not the
+version string alone. A kit change therefore rebuilds only the apps that
+depend on it.
+
+The channel repository has no LFS. `main` holds only `manifest.json`; each
+payload is one orphan commit behind its own tag
+`artifacts/<app>/<platform>/<sha256hex>`. Artifact tags are pushed before the
+manifest. The publisher keeps the last three versions of each app and deletes
+older tags after the manifest push. A client fetches the manifest first, then
+only the artifact tags it needs with `--depth 1`, and verifies size and
+SHA-256 before installing.
+
+On a team machine (Git + warp-installer; no Rust required):
+
+```sh
+warp-installer channel set team <repo-url> --platform windows-x64
+warp-installer update --channel team         # install missing apps, update changed digests
+warp-installer update --channel team --only-missing
+warp-installer update --channel team --adopt # adopt unmanaged installs
+warp-installer update --channel team --app warp-notes --dry-run
+warp-installer status
+warp-installer uninstall --app warp-notes
+```
+
+The installed state is `~/.warp/channel-state.json` (app, channel, platform,
+version, commit, digest, format, mode, executable and recorded files). A digest
+that matches is not downloaded or reinstalled; a different digest updates the
+app. Unmanaged registry entries are skipped unless `--adopt`. The manifest is
+the only mutable ref and the last three retained versions are the rollback
+window.
+
+### Combined suite release
+
+A suite release is the pin table in `suite.toml`: the kit tag plus one tag per
+app. Each app release is built and published in its own repository; this
+repository's `suite-release.yml` downloads those pinned releases, verifies
+their `SHA256SUMS`, builds `warp-installer` for Linux and Windows, and runs the
+engine's `suite assemble`. It never rebuilds an app.
+
+Tag this repository with the suite version and dispatch:
 
 ```sh
 git tag -a "v0.1.0" -m "warp-suite 0.1.0"
@@ -69,179 +209,139 @@ git push origin "v0.1.0"
 gh workflow run suite-release.yml --ref v0.1.0 -f version=0.1.0
 ```
 
-The job downloads the app releases pinned in `suite.toml`, verifies their
-`SHA256SUMS`, and publishes the combined Linux bundle and Windows ZIP. All app
-repositories are public, so `GITHUB_TOKEN` is enough; the job never rebuilds an
-app.
+The engine merges the Linux bundles and portable Windows zips plus `warp-installer`
+into `warp-suite-<version>-linux.tar.gz` and
+`warp-suite-<version>-windows-x64.zip`, with `SHA256SUMS` and `REVISIONS.txt`
+recording the pins. All app repositories are public, so `GITHUB_TOKEN` is
+enough.
 
-## The suite
+### Install the combined suite
 
-Every warp app installs the same way, in one bundle:
+- **Linux** — download `warp-suite-<version>-linux.tar.gz`, extract it and run
+  `./bundle-install.sh`. The small shim invokes the bundled `warp-installer`
+  (`warp-installer install --bundle .`), which copies the binaries, desktop
+  entries, icons and `share/` payloads into `~/.local`, registers the apps and
+  records the installed files in `~/.warp/bundle-install.json`. No root is
+  needed. `./bundle-install.sh --uninstall` (or the installed
+  `warp-installer uninstall --bundle`) removes exactly the recorded files and the
+  registry entries that point at those installed copies, leaving user data
+  (for example `~/.warp` state) alone.
+- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it and
+  run `install.cmd`. The shim calls
+  `warp-installer.exe install --bundle <extracted folder>`, which installs under
+  `%LOCALAPPDATA%\Programs\warp-suite`, creates the `warp-suite` Start Menu
+  folder, registers the apps and records what it wrote. Use `uninstall.cmd`
+  (or `%LOCALAPPDATA%\Programs\warp-suite\warp-installer.exe uninstall --bundle`)
+  to remove it; Windows cannot unlink a running `warp-installer`, so delete it
+  after the command exits if you used the installed copy. The same
+  ZIP is portable: run the executables under `apps\` without installing; the
+  `warp-installer.exe` at the bundle root serves `register` and `ensure`.
 
-- **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
-  [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
-  it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
-  and icons to `~/.local/share`, and an app's bundled `share/<path>` payload to
-  `~/.local/share/<path>` (with its licence, when the payload carries one).
-  Everything is per-user, no root needed. Uninstall removes exactly the
-  recorded files and leaves user data (for example any `~/.warp` state) alone.
-  The installer also runs the bundled `warp-suite` helper to record the
-  installed app paths in `~/.warp/apps.json`; apps read that registry and need
-  no per-app executable settings.
-- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
-  and run `install.cmd`. It installs under
-  `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
-  is portable: run the executables under `apps\` without installing. Both
-  paths use the bundled `warp-suite.exe`: the installer registers the prefix,
-  while the portable apps ask it to `ensure` missing entries on demand.
+Each app also ships on its own from its repository's release: the Linux
+tarball, the Windows portable ZIP and, where `app.toml` declares
+`windows_app_id`, the Inno Setup installer. A standalone app release does not
+ship `warp-installer` or register itself, so sibling launches need the combined
+install (or an engine-registered set).
 
-Each app also ships on its own, from its repository's releases: the Linux
-tarball, the Windows portable zip and, where the app has one, the Inno Setup
-installer. An app repository's `release` workflow packages that repository
-alone — it stages the binary, the desktop entry and the hicolor icons into a
-tarball on Linux, and writes the portable zip (and the installer) on Windows,
-from the assets under its `packaging/`.
+### Development setup
 
-Cross-app launches use the suite app registry. The combined installer writes
-it and the combined portable bundle ships the helper; a standalone app release
-does not yet ship the helper or register itself, so sibling launches need the
-suite install (or a helper-registered set).
-
-| App | What it adds |
-| --- | --- |
-| [warp-station](https://github.com/enginkirmaci/warp-station) | the repository workbench: repos, changes, pull requests, pipelines |
-| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the chat client, and the harness every warp-flow step runs on |
-| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine that drives a request to merged code |
-| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
-| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
-| [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper (not in the Linux bundle) |
-| [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | the dictation app: hold/toggle voice input, live overlay, History/re-paste, Settings/onboarding, a console client and, on Linux, the fcitx5 addon. The Windows slice (GUI + console client, native Windows backends) ships as a Windows portable ZIP and installer from the pinned release |
-
-## Install on a Linux machine
+Requires Rust (the channel in `rust-toolchain.toml`), Git, Python 3.11+ for the
+version/manifest helpers, and the GPUI build packages on Linux
+(`build-essential pkg-config jq libwayland-dev libxkbcommon-dev
+libxkbcommon-x11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev`). Warp
+Scribe's addon hook also needs CMake and the fcitx5 5.1.x development packages
+at build time; its CI and release workflows list them.
 
 ```sh
-git clone https://github.com/enginkirmaci/warp-suite && cd warp-suite
-scripts/dev/link-apps.sh        # link the sibling app checkouts
-./install.sh --local            # build the linked workspace, then install
+cargo build --release -p warp-installer
+./.build/target/release/warp-installer setup
+# On Windows: .build\target\release\warp-installer.exe setup
 ```
 
-Binaries go to `~/.local/bin`, desktop entries + hicolor icons to
-`~/.local/share`. Everything is per-user; no root needed.
+`setup` clones every missing app repository named in `suite.toml` to the
+sibling directory (or `--source DIR`), checks Git and the pinned Rust toolchain,
+creates `apps/<name>` links, links each app's `target/` at `.build/target`, and
+writes each app's gitignored `.cargo/config.toml` with the local kit paths.
+`--check` reports, `--dry-run` prints, `--no-clone` only links, and
+`--replace-target` moves a real app `target/` aside. Run `python3
+scripts/meta/version.py install-hooks` and each app's `python3
+scripts/version.py install-hooks` once to enable the version pre-commit hooks.
 
-## Install on Windows
-
-Download `warp-suite-<version>-windows-x64.zip` from the suite release,
-extract it, and run `install.cmd`. It installs under
-`%LOCALAPPDATA%\Programs\warp-suite`, adds a `warp-suite` Start Menu folder
-with one shortcut per app, and records what it wrote for `uninstall.cmd`.
-
-The same ZIP is portable: run the executables under `apps\` directly without
-installing. It contains Warp Station, Warp Agent, Warp Flow, Warp Notes, Warp
-Pomodoro, Warp SnapIt and Warp Scribe. Warp Scribe joins the Windows ZIP when
-its pinned release ships `warp-scribe-<version>-windows-x64.zip`; the pinned
-release does.
-
-Windows builds are unsigned unless a release notes otherwise, so SmartScreen
-may warn on first run. Warp Scribe's fcitx5 addon and Hyprland Right Alt
-snippet are Linux-only; the Windows app uses native Windows backends, keeps
-its own state under `%USERPROFILE%\.warp\scribe` and never reads
-`omarchy-scribe` data.
-
-## Build and deploy locally
+Daily work:
 
 ```sh
-scripts/dev/link-apps.sh                  # once per checkout
-scripts/dev/refresh.sh                    # pull the apps' latest main, then build
-scripts/dev/refresh.sh --app warp-notes   # one app, sync and build
-scripts/dev/register-dev.sh               # build helper + register .build/target/debug
-scripts/dev/register-dev.sh --release     # register .build/target/release
-scripts/build/build.sh                    # Linux bundle + tarball
-scripts/build/build.sh --app warp-notes   # one app, fast loop
-scripts/deploy/deploy.sh --local          # build, then install into ~/.local
-scripts/deploy/deploy.sh --uninstall      # remove exactly what it installed
+cargo build -p warp-notes                          # direct cargo build, local kits
+warp-installer sync                                    # fast-forward linked apps' main
+warp-installer sync --app warp-notes --check
+warp-installer build --app warp-notes                  # suite-local build + package
+warp-installer build --changed                         # only apps whose fingerprint changed
+warp-installer build --standalone --root ../warp-notes # app-repo release build
+warp-installer kit build                               # kits snapshot under dist/kits/
 ```
 
-The Linux build needs the GPUI development packages (Wayland, xkbcommon,
-Vulkan and Fontconfig headers), `jq`, `python3` and `tar`/`gzip`. An app whose
-`app.toml` declares `linux_extra_build` also needs that hook's prerequisites at
-build time — CMake plus whatever headers the hook builds against. For Warp
-Scribe's fcitx5 addon that is the fcitx5 5.1.x development package set (for
-example `cmake g++ fcitx5-modules-dev libfcitx5core-dev libfcitx5utils-dev
-libfcitx5config-dev` on Ubuntu 24.04). The hook receives the bundle root and
-only stages files into the bundle; it never installs into system fcitx5
-directories. A requested build never silently omits a declared hook: a missing
-hook or dependency fails the build with the hook's diagnostic.
+`sync` never merges, rebases, resets or stashes: dirty checkouts, other branches
+and diverged histories are reported and left alone. After a local build,
+register the binaries for app-to-app launches with
+`warp-installer register --bundle .build/target/release` (debug:
+`.build/target/debug`); a plain `cargo build` does not do that. The combined
+bundle's installer and the channel updater register the apps themselves.
 
-```powershell
-scripts\dev\link-apps.ps1          # junctions on Windows
-scripts\dev\refresh.ps1            # latest main, then a portable build (no installers)
-scripts\dev\register-dev.ps1       # build helper + register .build\target\debug
-scripts\build\build.ps1            # Windows: dist\windows\ zips + installers
-scripts\build\build.ps1 -App warp-notes -NoPackage
-scripts\build\build.ps1 -App warp-scribe -NoPackage   # stages GUI + CLI exes in dist\windows\warp-scribe
-scripts\deploy\deploy.ps1 -Local   # build, then install a portable copy
-scripts\deploy\deploy.ps1 -Release # install the published Windows ZIP
-scripts\deploy\deploy.ps1 -Uninstall
-```
+### Packaging rules
 
-`build.ps1` stages every bin target of a package and the `warp-suite` helper
-at `dist\windows\warp-suite.exe`, so multi-bin apps keep their whole payload:
-Warp Scribe stages `warp-scribe.exe` and
-`warp-scribe-cli.exe` (and Warp Flow keeps `warp-flow-cli.exe` beside the GUI).
-`bundle-install.ps1` creates Start Menu shortcuts only for the GUI executables;
-Warp Scribe's shortcut targets `apps\warp-scribe\warp-scribe.exe`, while the
-console client is installed beside it without a shortcut. The Linux fcitx5
-addon hook never runs in the Windows build; `packaging\windows\settings` is
-copied when an app ships one.
+The app repository owns its assets (`packaging/linux/<app>.desktop`, icons;
+`packaging/windows/` `.ico`, `settings/`) and its `app.toml` knobs:
+`package`, `display_name`, `linux_build`, `linux_skip`, `linux_extra_build`,
+`gui_bin`, `windows_skip`, `windows_extra`, `windows_app_id`,
+`windows_installer_code`, `icon_prefix`, `scalable_svg`.
+The shared engine performs the build and packaging: `warp-installer build` stages
+every bin target, copies `share/` and the desktop entry (keeping the
+`Exec=__WARP_SUITE_BIN__/...` placeholder for install time), renders icons,
+runs `linux_extra_build` with the payload root, and creates the tarball. On
+Windows it stages every bin target, `windows_extra` and
+`packaging/windows/settings`, creates the portable ZIP, and invokes `iscc`
+with a script generated from the shared
+[installer template](tools/warp-installer/templates/windows-installer.iss) when
+`windows_app_id` is set and installers are enabled. The installer installs the
+whole payload, the icon comes from `packaging/windows/<app>.ico`, and
+`windows_installer_code` appends any app-specific Pascal (Warp Scribe uses it
+to clean its autostart value on uninstall). Linux tarballs and Windows ZIPs
+both include the app's `LICENSE`/`NOTICE` when present. A missing declared
+hook or extra asset fails the build; a build never silently omits one.
 
-`refresh.sh` / `refresh.ps1` fetch each app's `origin`, fast-forward `main` and
-then call the platform build with installers off (`build.ps1 -NoPackage` on
-Windows; the Linux build has no installer step). A checkout with uncommitted
-changes, on another branch or with diverged history is reported and left
-alone. `--check` only fetches and reports, `--no-build` stops after the sync.
-
-Both builds compile the `warp-suite` helper and stage it with the apps; the
-combined installer runs `warp-suite register` so the installed apps land in
-`~/.warp/apps.json`, and the portable Windows bundle carries the helper so the
-apps can `ensure` missing entries at runtime. A plain developer build does not
-run an installer: after building the apps you want, run
-`scripts/dev/register-dev.sh` (or `register-dev.ps1`) once to publish the
-shared target's binaries. That script only builds the helper and calls
-`register`; apps never write the registry themselves.
-
-Both builds default the version to `git describe --tags --always
---first-parent`; CI passes `--version` / `-Version` explicitly.
+`warp-installer build` in the suite home writes `dist/<platform>/<app>/`; the
+standalone form (used by app releases) writes flat assets under the app's
+`dist/`. The channel publisher builds in suite mode and reads the payload and
+fingerprint; the combined suite assembler never runs cargo.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
 | `AGENTS.md` | suite-wide agent instructions (pins, gates, contracts, traps) |
-| `apps/<name>` | local symlinks to the sibling app checkouts (gitignored); `scripts/dev/link-apps.sh` creates them |
+| `apps/<name>` | local links to the sibling app checkouts (gitignored), created by `warp-installer setup` |
 | `plans/` | suite-level plans and proposals (kits, release, cross-app contracts), one file per topic; app plans live in the app repository |
 | `docs/agents/` | the agent playbook: design system, app recipe, testing, settings, versioning, setup |
 | `docs/adr/` | the family's contract decisions (the door protocol, the worktree rule); app decisions live in the app's `docs/adr/` |
 | `GLOSSARY.md` | the suite's domain vocabulary |
 | `.flow/workflow.toml` | this repository's workflow template for warp-flow |
 | `suite.toml` | the pin table: the kit tag and one tag per app |
-| `scripts/meta/manifest.py` | suite.toml + app.toml reader shared by the scripts + CI |
-| `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` for every app, `kits` and `scripts/build/build.sh` |
-| `kits/` | the seven `warpui-kit-*` crates, members of the kit workspace; their paths live in the root `[workspace.dependencies]` |
-| `tools/warp-suite-cli/` | the `warp-suite` helper: the only writer of `~/.warp/apps.json` (`register`, `ensure`, `set`, `list`, `doctor`) |
-| `scripts/dev/refresh.sh` | pulls each app's latest `main`, then builds without installers (`refresh.ps1` on Windows) |
-| `scripts/dev/register-dev.sh` | builds the helper and registers the shared target's apps (`register-dev.ps1` on Windows) |
-| `scripts/build/build.sh` | Linux build: `cargo build --release` each app plus the helper → `dist/linux/warp-suite-<v>-linux/` + tarball |
-| `scripts/build/build.ps1` | Windows build: every bin target per app plus `warp-suite.exe` → `dist/windows/` portable zips + optional Inno Setup installers |
-| `scripts/deploy/deploy.sh` | Linux install/uninstall: local bundle or published release |
-| `scripts/deploy/deploy.ps1` | Windows install/uninstall: portable locally, the combined ZIP from a release |
-| `scripts/deploy/bundle-install.sh` | runs inside an extracted Linux bundle; installs binaries, desktop entries, icons and `share/` payloads into `~/.local`, registers the installed apps and records what it wrote; `--uninstall` removes exactly those paths |
-| `scripts/deploy/bundle-install.ps1` | runs inside an extracted Windows bundle; copies every app folder and `warp-suite.exe` to `%LOCALAPPDATA%\Programs\warp-suite`, registers them, creates one Start Menu shortcut per GUI app (Warp Scribe included, targeting `warp-scribe.exe`) and records the files; `bundle-uninstall.ps1` removes what was recorded |
-| `install.sh` | shim over `scripts/deploy/deploy.sh` for the documented one-liner |
-| `.github/workflows/suite-release.yml` | the combined release pipeline |
+| `version.toml` | the kit line's version; `scripts/meta/version.py` keeps `Cargo.toml` and `Cargo.lock` in step |
+| `scripts/meta/` | manifest, version, pin, documentation, naming and icon checks used by suite CI |
+| `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` |
+| `kits/` | the seven `warpui-kit-*` crates |
+| `tools/warp-installer/` | the `warp-installer` engine: registry commands and the delivery engine (`setup`, `sync`, `build`, `channel`, `update`, `install`, `uninstall`, `status`, `suite assemble`, `kit build`) |
+| `tools/warp-installer/templates/windows-installer.iss` | the one Inno Setup shell; the engine fills app metadata from `app.toml` |
+| `.github/workflows/app-ci.yml` | reusable app CI gate |
+| `.github/workflows/app-release.yml` | reusable app release (standalone engine build, one `SHA256SUMS`, GitHub release) |
+| `.github/workflows/suite-release.yml` | combined suite release: pinned app releases plus engine `suite assemble` |
+| `.github/workflows/suite-ci.yml` | the suite's own gate |
+| `scripts/deploy/bundle-install.sh` | Linux combined-bundle bootstrap shim; calls `warp-installer`'s `install --bundle` / `uninstall --bundle` |
+| `scripts/deploy/install.cmd`, `uninstall.cmd` | Windows combined-bundle bootstrap shims; call `warp-installer` |
+| `scripts/deploy/README-windows.txt` | notes shipped in the combined Windows ZIP |
+| `scripts/build/make-icons.py` | icon-set generator helper |
 
-Each app repository owns its packaging assets and its own build/release
-workflows. warp-suite owns the kit build, the suite assembly and the install
-scripts.
+The build, packaging, channel, install and suite-assembly logic lives in
+`warp-installer`. The scripts left under `scripts/deploy/` are bootstrap shims only.
 
 ## Agent instructions
 
@@ -258,8 +358,8 @@ together. When one changes, update the other side in the **same** commit.
 
 - **App registry** (`~/.warp/apps.json`): the active suite's app → absolute
   executable path, versioned snake_case (`schema_version` 1). The
-  `warp-suite` helper is the only writer: the suite installers, dev setup
-  scripts and the portable first-run path call `register`, `ensure` or `set`;
+  `warp-installer` engine is the only writer: the combined installer, the channel
+  updater and the portable first-run path call `register`, `ensure` or `set`;
   apps read it through `warpui-kit-platform::registry`/`sibling` and never
   write it. A
   missing or stale entry resolves to nothing — there is no `PATH` or
@@ -351,7 +451,7 @@ together. When one changes, update the other side in the **same** commit.
 - **Per-user layout** (`~/.warp`): every app's own data sits in its own
   folder — `station/`, `agent/`, `notes/`, `pomodoro/`, `scribe/` — beside the
   SnapIt settings in `snapit/`, the shared `ui.json`, the app registry
-  (`apps.json`, written only by the `warp-suite` helper) at the root and one
+  (`apps.json`, written only by the `warp-installer` engine) at the root and one
   `logs/` for every app's rolling file. Warp Scribe keeps its versioned
   `settings.json`, private `api-key` (`0600`), `history.json` and transient
   `recordings/` under `scribe/`; on Windows the same tree is
@@ -389,67 +489,66 @@ together. When one changes, update the other side in the **same** commit.
 ## Adding an app
 
 1. Create the app repository; it carries its own `version.toml`, `app.toml`,
-   CI and release workflows, and pins the kit tag in `Cargo.toml`.
-2. Add its tag to [`suite.toml`](suite.toml).
-3. Run `scripts/dev/link-apps.sh`; `apps/<name>` appears next to the others.
-4. Document its contracts in [Cross-app contracts](#cross-app-contracts).
+   packaging assets, CI and release workflows (calling the reusable workflows
+   here), and pins the kit tag in `Cargo.toml`.
+2. Add its tag and repository to [`suite.toml`](suite.toml).
+3. Run `warp-installer setup`; `apps/<name>` appears next to the others.
+4. Add its binary stem to `registry::SUITE_APPS` in `warpui-kit-platform` if it
+   is a new suite app, so `warp-installer` scans and registers it.
+5. Document its contracts in [Cross-app contracts](#cross-app-contracts).
 
-The app's `app.toml` carries the build knobs (`package`, `linux_build`,
-`linux_skip`, `linux_extra_build`, `gui_bin`, `windows_skip`, `icon_prefix`,
-`scalable_svg`); both suite build scripts read it through the symlink and
-existing apps may omit the optional keys. Linux stages **every** bin target of
-the package, merges the app's top-level `share/` payload into the bundle's
-`share/` tree, and runs `linux_extra_build` with the bundle root when declared.
-`gui_bin` names the binary in the Linux desktop entry's `Exec=` line (default:
-the package-named bin, else the first bin). Windows `build.ps1` also stages
-**every** bin target of the package into `dist\windows\<app>\` (plus
-`packaging\windows\settings` when present), so Warp Scribe ships both
-`warp-scribe.exe` and `warp-scribe-cli.exe` and Warp Flow keeps its CLI.
-`windows_skip = true` remains available for a Linux-only app and makes the
-local Windows build report it as skipped without failing; it never skips a
-Linux build, and no current app sets it (Warp Scribe removed it for its Windows
-slice). `linux_skip = true` does the reverse for the Windows-only SnapIt.
-Windows `build.ps1` compiles an installer only when
-`packaging/windows/<app>.iss` exists and `-NoPackage` was not passed; apps
-without one, and every app with `-NoPackage`, still get a portable zip.
+The app's `app.toml` carries the build knobs (`package`, `display_name`,
+`linux_build`, `linux_skip`, `linux_extra_build`, `gui_bin`, `windows_skip`,
+`windows_extra`, `icon_prefix`, `scalable_svg`); the engine reads it through
+the `apps/<name>` link and existing apps may omit optional keys. Linux stages
+**every** bin target of the package, merges the app's top-level `share/`
+payload into the bundle's `share/` tree, and runs `linux_extra_build` with the
+payload root when declared. `gui_bin` names the binary in the Linux desktop
+entry's `Exec=` line (default: the package-named bin, else the first bin).
+Windows also stages **every** bin target of the package (plus
+`packaging/windows/settings` and `windows_extra` when present), so Warp Scribe
+ships both `warp-scribe.exe` and `warp-scribe-cli.exe` and Warp Flow keeps its
+CLI. `windows_skip = true` keeps an app out of a Windows host build and
+`linux_skip = true` out of a Linux host build (currently only the
+Windows-only SnapIt); platform support is per host, and the combined suite
+simply has no artifact for a skipped platform. The engine compiles an Inno
+installer only when `app.toml` declares `windows_app_id` and installers are
+enabled; apps without one still get the portable ZIP.
 
 ## Notes
 
-- The apps live in their own repositories. `warp-suite` is the kit source and
-  the release pin table; it is not a second source of truth for app code.
+- The apps live in their own repositories. `warp-suite` is the kit source, the
+  release control plane and the delivery engine; it is not a second source of
+  truth for app code.
 - `suite.toml` pins one tag per app and the kit tag. A suite release names
-  exactly those tags; `REVISIONS.txt` records them.
-- The apt dependency list in `suite-release.yml` covers GPUI's Linux needs
-  (wayland, xkbcommon, vulkan, fontconfig); expect to touch it when GPUI's
-  requirements grow.
+  exactly those tags; `REVISIONS.txt` records them. Channel entries name the
+  source commit and digest reached by the producer build.
+- The channel repository and its internal URL are local configuration
+  (`~/.warp/channels.json`), never committed here.
 - **Kit crates:** the apps depend on `warpui-kit-core`/`-diff`/`-markdown`/`-picker`/`-platform`
   through path entries in the root `[workspace.dependencies]`. They live in
   this repo as members of the one suite workspace (root `Cargo.toml`), so a
   release builds from this repo alone. The suite commit is the kits'
-  provenance — no sync step, no
-  second copy. Everything resolves from the one committed root
-  `Cargo.lock`, so CI resolves the same versions every
-  run; `cargo test` after changing a kit builds the apps against it
-  directly.
+  provenance — no sync step, no second copy. Cargo resolves from the committed
+  root `Cargo.lock`; a linked local app build may extend it, and that
+  extension is not committed.
 
-## CI caching
+## CI
 
-Both workflows use `Swatinem/rust-cache`, and both must name the target dir
-explicitly (`workspaces: <workspace> -> <target>`):
-
-- `.cargo/config.toml` sends every workspace to `.build/target`, so the
-  action's default `<workspace>/target` does not exist. Without the
-  explicit path the action caches only the registry and every run compiles
-  from scratch.
-- The whole suite is one workspace now, so each job names it once
-  (`workspaces: . -> .build/target`) with its own `shared-key`
-  (`release-linux`/`release-windows` in the release workflow, `kits`/`apps`
-  in the gate). Earlier schemes that listed several workspaces hit a prune
-  war — the action prunes a target dir down to the owning workspace's
-  dependency closure, several workspaces meant several prune passes over
-  the same tree and the last one won, deleting everything the others had
-  built. One workspace retired the problem; the workflow comments keep the
-  history.
-
-The target dir is ~4.5 GB release / ~2.9 GB debug, so the caches are pruned
-rather than uploaded whole (the repo cache limit is 10 GB).
+- `suite-ci.yml` runs the suite gate: formatting, clippy and tests for the
+  kits and `warp-installer`, plus the manifest, pin, documentation, residue and icon
+  checks.
+- Each app repository's `ci.yml` calls the reusable `app-ci.yml` gate and
+  passes only its differences (extra core crate, extra apt packages or
+  environment, locked bin build, Windows job, libclang). Warp Scribe's fcitx5
+  addon job stays inline because it is genuinely app-specific.
+- Each app's `release.yml` calls the reusable `app-release.yml` pipeline. The
+  pipeline checks tag vs `version.toml`, builds with the engine's standalone
+  form, writes one `SHA256SUMS`, and publishes the independent GitHub release.
+  Packaging assets and app-specific hooks stay in the app repository.
+- `suite-release.yml` downloads the pinned app releases, verifies checksums,
+  and assembles the combined suite with the engine's `suite assemble`. It never
+  rebuilds an app.
+- The reusable app workflows are referenced at `@main` from the app
+  repositories. Push the suite changes first; reusable workflow check-run names
+  can differ from the old inline job names.

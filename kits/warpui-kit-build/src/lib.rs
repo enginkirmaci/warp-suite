@@ -1,10 +1,10 @@
 //! Build-script facts shared by every suite binary.
 //!
-//! `scripts/build/build.sh` and `scripts/build/build.ps1` export `WARP_SUITE_*`;
-//! a plain `cargo build` has none, so this reports `dev` / `unknown` for what
-//! only a release build can know. The version itself is the package version:
-//! the pre-commit hook keeps `Cargo.toml` in step with `version.toml`, so
-//! `CARGO_PKG_VERSION` is the suite version.
+//! The warp-installer engine's build injects `WARP_SUITE_*`; a plain `cargo build`
+//! has none, so this reports `dev` / `unknown` for what only a release build
+//! can know. The version itself is the package version: the pre-commit hook
+//! keeps `Cargo.toml` in step with `version.toml`, so `CARGO_PKG_VERSION` is
+//! the suite version.
 //!
 //! On Windows it also stamps the resource block: `FILEVERSION`/`PRODUCTVERSION`
 //! as `MAJOR.MINOR.PATCH.0`, the product strings and the app icon. Explorer,
