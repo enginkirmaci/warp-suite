@@ -13,9 +13,10 @@
 //! one-column view above; [`DiffMode::Split`] draws the old file on the left
 //! and the new file on the right, paired row for row, with one shared gutter
 //! width and a 45° slash-hatched filler where one side has no row. A
-//! multi-file patch stays unified. Hunk headers are parsed but never drawn:
-//! the `-U3` context is the only gap between hunks, and a selection never
-//! carries `@@` lines.
+//! multi-file patch stays unified, as does a file with no rows on one side
+//! (a new or deleted file), where split would be one whole column of hatch.
+//! Hunk headers are parsed but never drawn: the `-U3` context is the only gap
+//! between hunks, and a selection never carries `@@` lines.
 //!
 //! By default rows never wrap: one row is one line, and the body scrolls
 //! horizontally so a long line keeps its shape. Split puts its two columns in
@@ -86,7 +87,7 @@ pub use document::{
 pub use highlight::highlight_buffer;
 use selectable::SelectableText;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -157,6 +158,10 @@ pub struct DiffScrollHandles {
     pub unified: ScrollHandle,
     pub left: ScrollHandle,
     pub right: ScrollHandle,
+    /// The layout the last render actually drew. A split request falls back
+    /// to unified for a multi-file, truncated, binary or one-sided file;
+    /// callers that draw pinned bars follow this rather than the request.
+    effective_mode: Cell<DiffMode>,
     /// The split columns' last horizontal offsets, so a step in either
     /// viewport is mirrored into the other on the next render.
     split_sync: Rc<RefCell<SplitSync>>,
@@ -194,6 +199,28 @@ impl DiffScrollHandles {
         wrap.state.scroll_to_reveal_item(row);
         true
     }
+
+    /// The wrapped body's vertical scroll state, when its list has been built:
+    /// the offset (negative as the body scrolls down) and the range's maximum
+    /// (non-negative). The wrapped list clamps its own offset inside its
+    /// scroll handler, so a caller that wants to know how far past an edge a
+    /// wheel step went has to track the edge across events; this is the
+    /// state it compares against. A body drawn unwrapped, or one whose list
+    /// has not been built yet, answers `None`.
+    pub fn wrapped_scroll(&self) -> Option<(Pixels, Pixels)> {
+        let slot = self.wrap_list.borrow();
+        let wrap = slot.as_ref()?;
+        let offset = wrap.state.scroll_px_offset_for_scrollbar();
+        let max = wrap.state.max_offset_for_scrollbar();
+        Some((offset.y, max.y))
+    }
+
+    /// The layout the last render actually drew. A split request falls back
+    /// to unified for a multi-file, truncated, binary or one-sided file;
+    /// callers that draw pinned bars follow this rather than the request.
+    pub fn effective_mode(&self) -> DiffMode {
+        self.effective_mode.get()
+    }
 }
 
 /// The two split offsets as the last render left them. A side that moved
@@ -225,8 +252,9 @@ pub fn render_diff(
 }
 
 /// Like [`render_diff`], with a layout mode. Split is honoured for a
-/// single-file patch; a multi-file patch stays unified (the callers that offer
-/// the toggle show one file at a time).
+/// single-file patch with content on both sides; a multi-file, one-sided or
+/// truncated patch stays unified (the callers that offer the toggle show one
+/// file at a time).
 pub fn render_diff_with(
     text: &str,
     path_hint: Option<&str>,
@@ -258,6 +286,7 @@ pub fn render_diff_with_scroll(
     cx: &App,
 ) -> AnyElement {
     if text.is_empty() {
+        scroll.effective_mode.set(DiffMode::Unified);
         return div().into_any_element();
     }
     let doc = cached_document(text);
@@ -285,6 +314,9 @@ fn render_document(
     cx: &App,
 ) -> AnyElement {
     if doc.files.is_empty() {
+        if let Some(scroll) = scroll {
+            scroll.effective_mode.set(DiffMode::Unified);
+        }
         return div().into_any_element();
     }
     let hl_theme = gpui_kit::component::Theme::global(cx)
@@ -308,16 +340,16 @@ fn render_document(
         (period - stripe) * scale,
     );
 
-    let split_file = if options.mode == DiffMode::Split
-        && doc.files.len() == 1
-        && !doc.files[0].binary
-        && !doc.files[0].truncated
-        && !doc.files[0].hunks.is_empty()
-    {
-        Some(&doc.files[0])
-    } else {
-        None
-    };
+    let split_file = (options.mode == DiffMode::Split)
+        .then(|| doc.split_file())
+        .flatten();
+    if let Some(scroll) = scroll {
+        scroll.effective_mode.set(if split_file.is_some() {
+            DiffMode::Split
+        } else {
+            DiffMode::Unified
+        });
+    }
 
     if let Some(file) = split_file {
         if options.wrap {

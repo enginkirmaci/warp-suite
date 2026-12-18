@@ -220,8 +220,9 @@ warp-agent's tool tiles. The rules:
   body, so a long line on one side never pushes the other side off screen.
   The scrolled pane gives both viewports one content width and mirrors their
   offsets: a step in either one moves both, so the sides pan together and the
-  shorter side does not exhaust its scroll first. A state-only, truncated or
-  multi-file patch stays unified.
+  shorter side does not exhaust its scroll first. A state-only, truncated,
+  multi-file or one-sided (new or deleted) file stays unified: with no row on
+  one side, split would be one whole column of hatch.
 - **The scrolled pane owns both axes.** `render_diff_with_scroll` is the
   vertical viewport; the app does not wrap it in another scroller. Both the
   vertical frame and each horizontal viewport are axis-restricted, so a

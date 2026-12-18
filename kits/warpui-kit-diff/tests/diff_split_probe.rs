@@ -427,3 +427,33 @@ fn a_multi_file_split_falls_back_to_unified(cx: &mut TestAppContext) {
         "no split column is drawn for a multi-file patch"
     );
 }
+
+#[gpui_kit::gpui::test]
+fn a_new_file_stays_unified_in_split(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(apply_theme);
+
+    let patch = "\
+diff --git a/docs/new.md b/docs/new.md
+new file mode 100644
+--- /dev/null
++++ b/docs/new.md
+@@ -0,0 +1,2 @@
++# New note
++body
+";
+    with_host(cx, patch.to_string(), 1000., |vcx| {
+        assert!(
+            vcx.debug_bounds("diff-text").is_some(),
+            "a new file draws one unified column instead of a hatched left side"
+        );
+        assert!(
+            vcx.debug_bounds("diff-left-text").is_none(),
+            "no empty old-side column is drawn"
+        );
+        assert!(
+            vcx.debug_bounds("diff-split").is_none(),
+            "the split body is not used for a one-sided file"
+        );
+    });
+}

@@ -126,6 +126,22 @@ impl DiffFile {
         self.new_path.as_deref().or(self.old_path.as_deref())
     }
 
+    /// Whether the hunks carry at least one row on both the old and the new
+    /// side. A newly added file has no old-side row and a deleted file no
+    /// new-side row, so a split body would paint one whole column as filler.
+    fn has_two_sides(&self) -> bool {
+        let mut old = false;
+        let mut new = false;
+        for row in self.hunks.iter().flat_map(|hunk| &hunk.rows) {
+            old |= row.old.is_some();
+            new |= row.new.is_some();
+            if old && new {
+                return true;
+            }
+        }
+        false
+    }
+
     /// A rename or mode-only change the renderer states in one line.
     pub fn rename(&self) -> Option<(&str, &str)> {
         match (&self.old_path, &self.new_path) {
@@ -321,6 +337,20 @@ impl DiffDocument {
             }
         }
         doc
+    }
+
+    /// The file a split body draws, or `None` when the document stays unified:
+    /// a multi-file patch, a binary or truncated file, one with no hunks, or a
+    /// newly added/deleted file whose empty side would be all hatch.
+    pub fn split_file(&self) -> Option<&DiffFile> {
+        let file = self.files.first()?;
+        (self.files.len() == 1
+            && !self.truncated
+            && !file.binary
+            && !file.truncated
+            && !file.hunks.is_empty()
+            && file.has_two_sides())
+        .then_some(file)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1053,5 +1083,33 @@ mod tests {
         assert_eq!(doc.files[0].hunks.len(), 1, "one hunk: {patch:?}");
         assert_eq!(doc.files[0].hunks[0].rows.len(), 2, "x, y: {patch:?}");
         assert_eq!((doc.added(), doc.removed()), (1, 1));
+    }
+
+    #[test]
+    fn split_needs_a_row_on_both_sides() {
+        let modified = DiffDocument::parse("--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
+        assert!(modified.split_file().is_some());
+
+        let added = DiffDocument::parse(
+            "diff --git a/new.md b/new.md\nnew file mode 100644\n--- /dev/null\n+++ b/new.md\n@@ -0,0 +1,2 @@\n+one\n+two\n",
+        );
+        assert!(
+            added.split_file().is_none(),
+            "a new file has nothing on the old side to split against"
+        );
+
+        let deleted = DiffDocument::parse(
+            "diff --git a/gone.md b/gone.md\ndeleted file mode 100644\n--- a/gone.md\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n",
+        );
+        assert!(
+            deleted.split_file().is_none(),
+            "a deleted file has nothing on the new side to split against"
+        );
+
+        let one_file_of_two = DiffDocument::parse(
+            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n\
+             diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -1 +1 @@\n-c\n+d\n",
+        );
+        assert!(one_file_of_two.split_file().is_none());
     }
 }

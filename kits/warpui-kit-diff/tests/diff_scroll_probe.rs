@@ -109,12 +109,13 @@ fn tall_wide_patch() -> String {
     let mut patch = String::from("--- a/x.rs\n+++ b/x.rs\n@@ -1,300 +1,300 @@\n");
     for index in 0..300 {
         if index == 0 {
+            patch.push_str("-fn wide_old() {}\n");
             patch.push_str(&format!(
                 "+fn wide() {{ let x = \"{}\"; }}\n",
                 "a".repeat(400)
             ));
         } else {
-            patch.push_str(&format!("+fn row_{index}() {{}}\n"));
+            patch.push_str(&format!(" fn row_{index}() {{}}\n"));
         }
     }
     patch
