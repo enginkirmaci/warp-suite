@@ -173,3 +173,42 @@ fn a_split_wrapped_body_scrolls_by_the_same_door(cx: &mut TestAppContext) {
         "a split wrapped body scrolls too"
     );
 }
+
+#[gpui_kit::gpui::test]
+fn the_wrapped_body_scrolls_to_its_end(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(apply_theme);
+
+    let scroll = DiffScrollHandles::default();
+    assert!(
+        !scroll.scroll_wrapped_to_end(),
+        "no wrapped body has been drawn yet"
+    );
+
+    let probe_scroll = scroll.clone();
+    let (_root, vcx) = cx.add_window_view(|_, _| WrapHost {
+        patch: tall_patch(),
+        scroll: probe_scroll,
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| drop(window.draw(cx)));
+    bounds(vcx, "diff-wrap-body");
+    assert!(
+        vcx.debug_bounds("diff-wrap-code-399-u").is_none(),
+        "the last row starts below the viewport"
+    );
+
+    assert!(scroll.scroll_wrapped_to_end(), "the end is reachable");
+    vcx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        vcx.debug_bounds("diff-wrap-code-399-u").is_some(),
+        "the last row is drawn at the end"
+    );
+    let (offset, max) = scroll
+        .wrapped_scroll()
+        .expect("the wrapped list reports its scroll range");
+    assert!(
+        (offset + max).abs() <= px(1.),
+        "the end anchor lands on the bottom of the range: offset {offset:?}, max {max:?}"
+    );
+}

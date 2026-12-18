@@ -200,6 +200,22 @@ impl DiffScrollHandles {
         true
     }
 
+    /// Scrolls the wrapped body to its very end (the bottom of the last row).
+    /// Like [`Self::scroll_wrapped_to`], it needs a built wrapped list: an
+    /// unwrapped body, one whose list has not been built yet, or an empty
+    /// list has nothing to scroll and answers `false`.
+    pub fn scroll_wrapped_to_end(&self) -> bool {
+        let slot = self.wrap_list.borrow();
+        let Some(wrap) = slot.as_ref() else {
+            return false;
+        };
+        if wrap.state.item_count() == 0 {
+            return false;
+        }
+        wrap.state.scroll_to_end();
+        true
+    }
+
     /// The wrapped body's vertical scroll state, when its list has been built:
     /// the offset (negative as the body scrolls down) and the range's maximum
     /// (non-negative). The wrapped list clamps its own offset inside its
