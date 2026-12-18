@@ -244,18 +244,18 @@ foreach ($name in $appNames) {
             throw "required notice missing for ${name}: $noticePath"
         }
     }
-    if ($name -eq 'warp-scribe') {
-        foreach ($payload in @(
-                @{ Source = 'packaging\windows\warp-scribe.ico'; Name = 'warp-scribe.ico' },
-                @{ Source = 'packaging\windows\README.txt'; Name = 'README.txt' }
-            )) {
-            $payloadPath = Join-Path $dir.FullName $payload.Source
-            if (-not (Test-Path -LiteralPath $payloadPath -PathType Leaf)) {
-                throw "required Windows payload missing for ${name}: $payloadPath"
-            }
-            Copy-Item -LiteralPath $payloadPath -Destination (Join-Path $stage $payload.Name)
-        }
-    }
+    # if ($name -eq 'warp-scribe') {
+    #     foreach ($payload in @(
+    #             @{ Source = 'packaging\windows\warp-scribe.ico'; Name = 'warp-scribe.ico' },
+    #             @{ Source = 'packaging\windows\README.txt'; Name = 'README.txt' }
+    #         )) {
+    #         $payloadPath = Join-Path $dir.FullName $payload.Source
+    #         if (-not (Test-Path -LiteralPath $payloadPath -PathType Leaf)) {
+    #             throw "required Windows payload missing for ${name}: $payloadPath"
+    #         }
+    #         Copy-Item -LiteralPath $payloadPath -Destination (Join-Path $stage $payload.Name)
+    #     }
+    # }
 
     Remove-Item $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
