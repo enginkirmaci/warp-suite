@@ -9,6 +9,7 @@
 //! (`default-features = false`) so headless service crates can take the
 //! io/logging halves.
 
+pub mod agent;
 pub mod alert;
 pub mod config;
 pub mod desktop_notify;
