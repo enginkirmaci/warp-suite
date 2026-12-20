@@ -9,13 +9,18 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The wire protocol version a `ping` answers with.
-pub const PROTOCOL: u32 = 3;
+/// The wire protocol version a `ping` answers with. Protocol 4 is the
+/// CLI-owned runtime contract: `run-prompt` answers with a durable run id,
+/// `run`/`runs` query durable runs, and the UI-only commands require an
+/// attached GUI. Clients require exactly this version.
+pub const PROTOCOL: u32 = 4;
 /// Prompts ride whole on one line; repository trees inside them grow large.
 /// Both sides drop the connection over this.
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
-/// How long a door client waits for a command answer. run-prompt is exempt:
-/// its answer lands when the turn idles, minutes later.
+/// How long a door client waits for a command answer. Under protocol 4,
+/// `run-prompt` answers immediately with the durable run id and state;
+/// completion arrives later through `run` or a run subscription, so no
+/// command is exempt from the answer timeout.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The command vocabulary. Both sides spell requests through these — a typo
@@ -25,6 +30,11 @@ pub mod cmd {
     pub const OPEN_WORKSPACE: &str = "open-workspace";
     pub const NEW_CHAT: &str = "new-chat";
     pub const RUN_PROMPT: &str = "run-prompt";
+    /// Protocol 4: fetch one durable run snapshot by its opaque `run` id.
+    pub const RUN: &str = "run";
+    /// Protocol 4: list recent durable runs newest-first; summaries only,
+    /// never prompts or transcripts.
+    pub const RUNS: &str = "runs";
     pub const CANCEL: &str = "cancel";
     pub const MODELS: &str = "models";
     pub const STATUS: &str = "status";
@@ -149,6 +159,17 @@ pub fn restrict_perms(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_is_v4() {
+        assert_eq!(PROTOCOL, 4);
+    }
+
+    #[test]
+    fn cmd_vocabulary_has_protocol_4_run_verbs() {
+        assert_eq!(cmd::RUN, "run");
+        assert_eq!(cmd::RUNS, "runs");
+    }
 
     #[test]
     fn token_compare_rejects_mismatches_without_early_exit() {
