@@ -5,7 +5,8 @@
 
 use super::format::Format;
 use crate::live::{
-    self, LiveBlockKind, LiveDocument, LiveLine, LiveLineKind, Property, TableAlign,
+    self, LiveBlockKind, LiveDocument, LiveLine, LiveLineKind, MarkdownLiveKind, Property,
+    TableAlign,
 };
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -1355,6 +1356,68 @@ pub fn insert_callout(text: &str, selection: Selection) -> Change {
     )
 }
 
+/// Labels already used by footnote references or definitions, read through
+/// the parser so code, frontmatter and table cells never count.
+fn used_footnote_numbers(doc: &LiveDocument, text: &str) -> Vec<u32> {
+    fn push_number(label: &str, out: &mut Vec<u32>) {
+        if let Ok(number) = label.parse::<u32>()
+            && number > 0
+        {
+            out.push(number);
+        }
+    }
+
+    let mut used = Vec::new();
+    for (ix, line) in doc.lines.iter().enumerate() {
+        if is_unformattable_line(doc, ix) {
+            continue;
+        }
+        if let LiveLineKind::FootnoteDefinition { label, .. } = &line.kind {
+            push_number(&text[label.clone()], &mut used);
+        }
+        for span in &line.spans {
+            if span.kind != MarkdownLiveKind::FootnoteRef {
+                continue;
+            }
+            let raw = &text[span.range.clone()];
+            if let Some(rest) = raw.strip_prefix("[^")
+                && let Some(close) = rest.find(']')
+            {
+                push_number(&rest[..close], &mut used);
+            }
+        }
+    }
+    used
+}
+
+/// Inserts `[^N]` at the selection, N being the smallest positive integer no
+/// reference or definition in the document uses yet, and appends the matching
+/// `[^N]: ` definition at the end of the document on its own blank-line
+/// separated line. The caret stays right after the reference in the body.
+pub fn insert_footnote(text: &str, selection: Selection) -> Change {
+    let doc = live::parse_document(text);
+    let used = used_footnote_numbers(&doc, text);
+    let mut number = 1u32;
+    while used.contains(&number) {
+        number += 1;
+    }
+    let reference = format!("[^{number}]");
+    let definition = format!("[^{number}]: ");
+    let range = selection.range();
+    let body = format!("{}{reference}{}", &text[..range.start], &text[range.end..]);
+    let caret = range.start + reference.len();
+    let trailing = body.len() - body.trim_end_matches('\n').len();
+    let separator = match trailing {
+        0 => "\n\n",
+        1 => "\n",
+        _ => "",
+    };
+    Change::new(
+        format!("{body}{separator}{definition}"),
+        Selection::caret(caret),
+    )
+}
+
 /// Inserts a horizontal rule at `caret`, with the caret after it.
 fn insert_rule_at(text: &str, caret: usize) -> Change {
     let before = &text[..caret];
@@ -1439,6 +1502,7 @@ pub fn apply_format(text: &str, selection: Selection, format: Format) -> Change 
         Format::Italic => toggle_wrap(text, selection, "*"),
         Format::Strike => toggle_wrap(text, selection, "~~"),
         Format::Code => toggle_wrap(text, selection, "`"),
+        Format::Highlight => toggle_wrap(text, selection, "=="),
         Format::Link => insert_link(text, selection),
         Format::H1 => toggle_heading(text, selection, 1),
         Format::H2 => toggle_heading(text, selection, 2),
@@ -1450,6 +1514,40 @@ pub fn apply_format(text: &str, selection: Selection, format: Format) -> Change 
         Format::CodeBlock => toggle_code_block(text, selection),
         Format::Hr => toggle_hr(text, selection),
     }
+}
+
+/// Removes `range` from the text, maps `selection` through that removal, then
+/// applies `format` to the result as one change: a host's slash command can
+/// accept its token and apply the format in a single undo step.
+pub fn apply_format_removing(
+    text: &str,
+    selection: Selection,
+    range: Range<usize>,
+    format: Format,
+) -> Change {
+    let length = text.len();
+    let (raw_start, raw_end) = if range.start <= range.end {
+        (range.start, range.end)
+    } else {
+        (range.end, range.start)
+    };
+    let start = floor_char_boundary(text, raw_start.min(length));
+    let end = floor_char_boundary(text, raw_end.max(start).min(length));
+    let body = format!("{}{}", &text[..start], &text[end..]);
+    let map = |pos: usize| {
+        if pos <= start {
+            pos
+        } else if pos < end {
+            start
+        } else {
+            pos - (end - start)
+        }
+    };
+    let mapped = Selection {
+        anchor: map(selection.anchor).min(body.len()),
+        head: map(selection.head).min(body.len()),
+    };
+    apply_format(&body, mapped, format)
 }
 
 /// Removes the caret's line, leaving the caret at the same offset.
@@ -2994,5 +3092,188 @@ mod format_tests {
                 .iter()
                 .any(|block| matches!(block.kind, LiveBlockKind::Table { .. }))
         );
+    }
+}
+
+#[cfg(test)]
+mod next_format_tests {
+    use super::*;
+    use crate::editor::format::{Format, format_state};
+
+    fn parse_case(case: &str) -> (String, Selection) {
+        let first = case.find('|').expect("a caret marker");
+        let second = case[first + 1..].find('|').map(|ix| first + ix);
+        let text = case.replace('|', "");
+        let selection = Selection {
+            anchor: first,
+            head: second.unwrap_or(first),
+        };
+        (text, selection)
+    }
+
+    fn show(change: &Change) -> String {
+        let range = change.selection.range();
+        if range.is_empty() {
+            format!(
+                "{}|{}",
+                &change.text[..range.start],
+                &change.text[range.end..]
+            )
+        } else {
+            format!(
+                "{}|{}|{}",
+                &change.text[..range.start],
+                &change.text[range.clone()],
+                &change.text[range.end..]
+            )
+        }
+    }
+
+    fn run(input: &str, format: Format) -> String {
+        let (text, selection) = parse_case(input);
+        show(&apply_format(&text, selection, format))
+    }
+
+    #[test]
+    fn highlight_wraps_and_toggles_like_the_other_inline_formats() {
+        assert_eq!(run("hello |world|", Format::Highlight), "hello ==|world|==");
+        assert_eq!(run("==wo|rd==", Format::Highlight), "wo|rd");
+        assert_eq!(run("|", Format::Highlight), "==|==");
+        assert_eq!(run("==|word|==", Format::Highlight), "|word|");
+
+        let change = apply_format("", Selection::caret(0), Format::Highlight);
+        assert_eq!(change.text, "====");
+        assert_eq!(change.selection, Selection::caret(2));
+        assert!(change.selection.is_caret());
+
+        // the parser reads the wrapped result as a highlight
+        let text = "==word==";
+        let spans = live::parse(text);
+        let body = spans
+            .iter()
+            .find(|span| &text[span.range.clone()] == "word")
+            .expect("the highlighted word does not split");
+        assert!(body.emphasis.highlight);
+        assert!(matches!(
+            body.kind,
+            MarkdownLiveKind::Emphasis {
+                highlight: true,
+                ..
+            }
+        ));
+
+        // inline formats are not line state
+        let state = format_state(&live::parse_document(text), 2..2);
+        assert!(!state.is_active(Format::Highlight));
+    }
+
+    #[test]
+    fn a_footnote_uses_the_smallest_free_number_and_appends_its_definition() {
+        let empty = insert_footnote("", Selection::caret(0));
+        assert_eq!(empty.text, "[^1]\n\n[^1]: ");
+        assert_eq!(empty.selection, Selection::caret(4));
+        assert!(empty.selection.is_caret());
+
+        // existing references `[^1]` and `[^3]` leave 2 free
+        let existing = insert_footnote("[^1] and [^3]", Selection::caret(0));
+        assert_eq!(existing.text, "[^2][^1] and [^3]\n\n[^2]: ");
+        assert_eq!(existing.selection, Selection::caret(4));
+
+        // definition labels count too
+        let definitions = "body\n\n[^1]: one\n[^3]: three";
+        let change = insert_footnote(definitions, Selection::caret(4));
+        assert_eq!(change.text, "body[^2]\n\n[^1]: one\n[^3]: three\n\n[^2]: ");
+        assert_eq!(change.selection, Selection::caret(8));
+    }
+
+    #[test]
+    fn selecting_text_replaces_it_with_the_footnote_reference() {
+        let change = insert_footnote(
+            "hello world",
+            Selection {
+                anchor: 6,
+                head: 11,
+            },
+        );
+        assert_eq!(change.text, "hello [^1]\n\n[^1]: ");
+        assert_eq!(change.selection, Selection::caret(10));
+        assert_eq!(
+            &change.text[6..10],
+            "[^1]",
+            "the caret sits immediately after the reference"
+        );
+    }
+
+    #[test]
+    fn footnote_spacing_before_the_definition_follows_the_body() {
+        for (text, caret, want) in [
+            ("hello", 5, "hello[^1]\n\n[^1]: "),
+            ("hello\n", 5, "hello[^1]\n\n[^1]: "),
+            ("hello\n\n", 5, "hello[^1]\n\n[^1]: "),
+            ("hello\n\n\n", 5, "hello[^1]\n\n\n[^1]: "),
+            // a caret at the very end after the newline still inserts the
+            // reference in the body before the definition
+            ("hello\n", 6, "hello\n[^1]\n\n[^1]: "),
+        ] {
+            let change = insert_footnote(text, Selection::caret(caret));
+            assert_eq!(change.text, want, "text {text:?} caret {caret}");
+            assert_eq!(
+                change.selection,
+                Selection::caret(caret + 4),
+                "caret sits after the reference for {text:?} caret {caret}"
+            );
+        }
+    }
+
+    #[test]
+    fn footnote_labels_in_code_frontmatter_and_tables_do_not_count() {
+        for text in [
+            "```\n[^1]\n```",
+            "---\nref: [^1]\n---\nbody",
+            "| a | b |\n| - | - |\n| [^1] | x |\n\nbody",
+        ] {
+            let caret = text.len();
+            let change = insert_footnote(text, Selection::caret(caret));
+            assert!(
+                change.text.ends_with("[^1]\n\n[^1]: "),
+                "labels outside the body are ignored for {text:?}: {:?}",
+                change.text
+            );
+            assert_eq!(change.selection, Selection::caret(caret + 4));
+        }
+    }
+
+    #[test]
+    fn slash_token_acceptance_applies_the_format_in_one_change() {
+        let heading = apply_format_removing("/h1", Selection::caret(3), 0..3, Format::H1);
+        assert_eq!(show(&heading), "# |");
+        assert_eq!(heading.selection, Selection::caret(2));
+
+        let highlight =
+            apply_format_removing("/highlight", Selection::caret(10), 0..10, Format::Highlight);
+        assert_eq!(show(&highlight), "==|==");
+        assert_eq!(highlight.selection, Selection::caret(2));
+        assert_eq!(highlight.text, "====");
+
+        let bullet = apply_format_removing("/bullet", Selection::caret(7), 0..7, Format::Bullet);
+        assert_eq!(show(&bullet), "- |");
+    }
+
+    #[test]
+    fn removing_a_token_maps_a_caret_after_the_range() {
+        let change = apply_format_removing("abc/h1", Selection::caret(6), 3..6, Format::H1);
+        assert_eq!(change.text, "# abc");
+        assert_eq!(change.selection, Selection::caret(5));
+
+        // a selection after the removed token is shifted, not collapsed
+        let text = "x/h1yz";
+        let change = apply_format_removing(
+            text,
+            Selection { anchor: 4, head: 6 },
+            1..4,
+            Format::Highlight,
+        );
+        assert_eq!(change.text, "x==yz==");
+        assert_eq!(change.selection, Selection { anchor: 3, head: 5 });
     }
 }

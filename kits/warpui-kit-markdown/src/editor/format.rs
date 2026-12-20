@@ -14,6 +14,7 @@ pub enum Format {
     Italic,
     Strike,
     Code,
+    Highlight,
     Link,
     H1,
     H2,
@@ -65,6 +66,7 @@ impl FormatState {
             | Format::Italic
             | Format::Strike
             | Format::Code
+            | Format::Highlight
             | Format::Link
             | Format::Hr => false,
         }

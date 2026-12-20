@@ -12,7 +12,7 @@ Two ways in, sharing one parser:
 | Module | Contents |
 | --- | --- |
 | `editor` | The live editor: `LiveEditorState` (document, selection, undo, commands, find/replace) and the `LiveEditor` element |
-| `editor::format` | The formatting API: `Format`, `FormatState`, `ListKind` and `LiveEditorState::apply_format` / `format_state` / `insert_table` / `insert_callout` |
+| `editor::format` | The formatting API: `Format`, `FormatState`, `ListKind` and `LiveEditorState::apply_format` / `apply_format_removing` / `format_state` / `insert_footnote` / `insert_table` / `insert_callout` |
 | `live` | Pure parser: `parse_document` for the line and block model, `parse` for a flat span list, `toggle_task_at` — a deliberately line-based CommonMark subset plus the Obsidian flavor (wikilinks, tags, highlights, callouts, footnotes, frontmatter); splits only at ASCII syntax bytes, so byte ranges never land inside a multi-byte character |
 | `highlighter` | The `InputHighlighter` that maps spans onto editor text styles with caret-line marker fading; install via `live_highlighter_factory(caret)` |
 | `apply` | The older pure string ops (`markdown_apply`), kept for compatibility; new hosts use the editor's `Format` path |
@@ -69,15 +69,37 @@ use warpui_kit_markdown::Format;
 editor.update(cx, |state, cx| state.apply_format(Format::H1, cx));
 // block formats start on an empty line and convert a non-empty one; pressing
 // the same one again toggles it off (Task flips the box instead)
+// inline formats wrap or unwrap the selection: Bold `**`, Italic `*`,
+// Strike `~~`, Code `` ` ``, Highlight `==`
+editor.update(cx, |state, cx| state.apply_format(Format::Highlight, cx));
 
 // active button state, from the caret's line (or the selection's start line)
 let state = editor.read(cx).format_state();
 let on = state.is_active(Format::H1); // heading, list, task, quote, code block
 
+// a slash-command token: remove the typed range and apply the format in one
+// undo step (for `/h1` with the caret at 3, `0..3` becomes `# `)
+editor.update(cx, |state, cx| {
+    state.apply_format_removing(0..3, Format::H1, cx)
+});
+
 // the insert menu's blocks
 editor.update(cx, |state, cx| state.insert_table(cx)); // 2 cols + 2 body rows + header
 editor.update(cx, |state, cx| state.insert_callout(cx)); // > [!note], caret on `> `
+// a footnote: `[^N]` replaces the selection (N is the smallest positive
+// integer unused by any reference or definition in the body), the caret stays
+// right after the reference, and `[^N]: ` is appended at the end on its own
+// blank-line-separated line. One undo step; read-only editors ignore it.
+editor.update(cx, |state, cx| state.insert_footnote(cx));
 ```
+
+Footnote labels are collected through the parser, so `[^1]` inside a fenced
+code block, the frontmatter panel or a table cell does not consume a number.
+The definition appended at the end is separated from the body by a blank line
+(`\n\n` when the body has no trailing newline, one more `\n` when it ends in
+one, and nothing when it already ends in two or more). The caret lands
+immediately after the inserted `[^N]` in the body, never in the definition;
+the reference replacement and the appended definition are one undoable edit.
 
 **Bold.** gpui's Linux text system only chooses among a family's static faces, so a family that is one variable font file (Adwaita Sans, for one) renders every weight as regular. `Fonts::new` detects that by resolving a bold face and comparing ids, and the painter then emboldens the text itself; a family with real faces is used as is.
 

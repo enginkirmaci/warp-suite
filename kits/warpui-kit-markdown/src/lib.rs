@@ -16,7 +16,9 @@
 //!   spans onto text styles, fading source markers on lines the caret is not on
 //! - [`editor::format`] — the formatting vocabulary shared by a host's toolbar
 //!   and the editor's keys: [`Format`], [`FormatState`] and
-//!   [`LiveEditorState::apply_format`], with [`LiveEditorState::insert_table`]
+//!   [`LiveEditorState::apply_format`], with
+//!   [`LiveEditorState::apply_format_removing`],
+//!   [`LiveEditorState::insert_footnote`], [`LiveEditorState::insert_table`]
 //!   and [`LiveEditorState::insert_callout`]; [`apply`] keeps the older pure
 //!   string ops for compatibility, plus [`live::toggle_task_at`] for the
 //!   click-to-toggle task boxes

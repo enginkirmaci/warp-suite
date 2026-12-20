@@ -930,6 +930,24 @@ impl LiveEditorState {
         self.apply(change, Group::Single, cx);
     }
 
+    /// Removes `range` (the host's command token) and applies `format` to the
+    /// resulting document as one undoable edit. A slash-menu acceptance uses
+    /// this so one Undo restores the typed token.
+    pub fn apply_format_removing(
+        &mut self,
+        range: Range<usize>,
+        format: Format,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let start = self.clamp_offset(range.start);
+        let end = self.clamp_offset(range.end);
+        let change = ops::apply_format_removing(&self.text, self.selection, start..end, format);
+        self.apply(change, Group::Single, cx);
+    }
+
     /// The block-level formatting of the caret's line (or the start of the
     /// selection).
     pub fn format_state(&self) -> FormatState {
@@ -952,6 +970,17 @@ impl LiveEditorState {
             return;
         }
         let change = ops::insert_callout(&self.text, self.selection);
+        self.apply(change, Group::Single, cx);
+    }
+
+    /// Inserts a `[^N]` reference at the selection and appends its `[^N]: `
+    /// definition at the end of the document; the caret stays after the
+    /// reference.
+    pub fn insert_footnote(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let change = ops::insert_footnote(&self.text, self.selection);
         self.apply(change, Group::Single, cx);
     }
 

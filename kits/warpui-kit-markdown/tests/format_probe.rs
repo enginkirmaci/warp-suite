@@ -105,6 +105,23 @@ impl Harness {
         self.settle();
     }
 
+    fn insert_footnote(&mut self) {
+        let editor = self.editor.clone();
+        self.cx
+            .update(|_, cx| editor.update(cx, |state, cx| state.insert_footnote(cx)));
+        self.settle();
+    }
+
+    fn format_removing(&mut self, range: std::ops::Range<usize>, format: Format) {
+        let editor = self.editor.clone();
+        self.cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.apply_format_removing(range, format, cx)
+            })
+        });
+        self.settle();
+    }
+
     fn act(&mut self, action: impl gpui::Action) {
         self.cx
             .update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
@@ -362,12 +379,57 @@ fn read_only_formatting_and_inserts_change_nothing(tcx: &mut TestAppContext) {
 
     h.format(Format::H1);
     h.format(Format::Bold);
+    h.format(Format::Highlight);
     h.insert_table();
     h.insert_callout();
+    h.insert_footnote();
+    h.format_removing(0..1, Format::H1);
 
     assert_eq!(
         (h.value(), h.selected_range(), h.revision()),
         before,
-        "read-only apply_format/insert_table/insert_callout are no-ops"
+        "read-only formatting, inserts and slash acceptance are no-ops"
     );
+}
+
+#[gpui::test]
+fn slash_token_acceptance_and_footnote_insert_are_one_undo_step(tcx: &mut TestAppContext) {
+    let mut h = Harness::open(tcx, "/h1");
+    h.select(3..3);
+    h.format_removing(0..3, Format::H1);
+    assert_eq!(h.state(), "# |");
+
+    h.act(Undo);
+    assert_eq!(h.state(), "/h1|");
+    assert_eq!(h.selected_range(), 3..3);
+
+    let editor = h.editor.clone();
+    h.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value("/highlight".to_string(), window, cx);
+            state.set_selected_range(10..10, cx);
+            state.focus(window, cx);
+        });
+    });
+    h.settle();
+    h.format_removing(0..10, Format::Highlight);
+    assert_eq!(h.state(), "==|==");
+    h.act(Undo);
+    assert_eq!(h.state(), "/highlight|");
+    assert_eq!(h.selected_range(), 10..10);
+
+    let editor = h.editor.clone();
+    h.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+    });
+    h.settle();
+    h.insert_footnote();
+    assert_eq!(h.value(), "[^1]\n\n[^1]: ");
+    assert_eq!(h.selected_range(), 4..4);
+    h.act(Undo);
+    assert_eq!(h.value(), "");
+    assert_eq!(h.selected_range(), 0..0);
 }
