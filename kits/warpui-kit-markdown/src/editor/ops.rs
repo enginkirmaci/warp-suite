@@ -3,6 +3,7 @@
 //! testable without a window. The expected results in the tests are what
 //! Obsidian's live preview does for the same keystroke.
 
+use super::format::Format;
 use crate::live::{
     self, LiveBlockKind, LiveDocument, LiveLine, LiveLineKind, Property, TableAlign,
 };
@@ -595,26 +596,860 @@ pub fn insert_link(text: &str, selection: Selection) -> Change {
     Change::replace(text, range, &link, caret)
 }
 
-/// Ctrl+L: flips the checkbox, adds one to a list item, or turns a plain
-/// line into a task.
+// ---- block formats ----------------------------------------------------------
+
+/// One line's block prefixes, measured from the parsed line so a command can
+/// strip every competing format at once while keeping its indentation and
+/// text.
+struct LineBlock<'a> {
+    line: &'a LiveLine,
+    blank: bool,
+    /// The whitespace of a blank line, kept when a marker is inserted.
+    blank_text: &'a str,
+    /// Where the block markup starts, after any surrounding indentation.
+    indent_end: usize,
+    /// The first byte of the line's text, past quote, heading, list marker and
+    /// task box.
+    content_start: usize,
+    heading: Option<(u8, Range<usize>)>,
+    list: Option<&'a crate::live::ListItem>,
+    quote: Option<Range<usize>>,
+}
+
+fn line_block<'a>(text: &'a str, line: &'a LiveLine) -> LineBlock<'a> {
+    let body = &text[line.range.clone()];
+    let blank = body.trim().is_empty();
+    let heading = match &line.kind {
+        LiveLineKind::Heading { level, marker } => Some((*level, marker.clone())),
+        _ => None,
+    };
+    // a setext heading's marker is empty: its text is ordinary indented text,
+    // with the underline on the next line
+    let explicit_marker = heading
+        .as_ref()
+        .filter(|(_, marker)| !marker.is_empty())
+        .map(|(_, marker)| marker.clone());
+    let list = match &line.kind {
+        LiveLineKind::List(item) => Some(item),
+        _ => None,
+    };
+    let quote = line.quote.as_ref().map(|quote| quote.range.clone());
+    let leading_ws = body.len() - body.trim_start_matches([' ', '\t']).len();
+    let indent_end = if blank {
+        line.range.end
+    } else if let Some(quote) = &quote {
+        quote.start
+    } else if let Some(marker) = &explicit_marker {
+        marker.start
+    } else if let Some(item) = list {
+        item.marker.start
+    } else {
+        line.range.start + leading_ws
+    };
+    let content_start = if blank {
+        line.range.end
+    } else if let Some(marker) = &explicit_marker {
+        marker.end
+    } else if let Some(item) = list {
+        item.content_start().min(line.range.end)
+    } else {
+        let base = line
+            .quote
+            .as_ref()
+            .map_or(line.range.start, |quote| quote.range.end);
+        let rest = &text[base..line.range.end];
+        base + (rest.len() - rest.trim_start_matches([' ', '\t']).len())
+    };
+    LineBlock {
+        line,
+        blank,
+        blank_text: if blank { body } else { "" },
+        indent_end,
+        content_start,
+        heading,
+        list,
+        quote,
+    }
+}
+
+/// A text replacement; a block command builds its prefix edits and line
+/// removals as one ordered list and moves the selection through them.
+#[derive(Clone, Debug)]
+struct LinePlan {
+    replace: Range<usize>,
+    with: String,
+}
+
+/// Maps `pos` through sorted, non-overlapping plans: before a replacement it
+/// stays put, inside or at its end it lands after the inserted text (for a
+/// removal, at the removal's start), and after it keeps its distance from the
+/// content.
+fn map_through_plans(plans: &[LinePlan], pos: usize) -> usize {
+    let mut shift: isize = 0;
+    for plan in plans {
+        if pos < plan.replace.start {
+            break;
+        }
+        if pos <= plan.replace.end {
+            return (plan.replace.start as isize + plan.with.len() as isize + shift) as usize;
+        }
+        shift += plan.with.len() as isize - plan.replace.len() as isize;
+    }
+    (pos as isize + shift) as usize
+}
+
+/// Applies sorted, non-overlapping plans and moves the selection through them.
+fn apply_plans(text: &str, selection: Selection, plans: &[LinePlan]) -> Change {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for plan in plans {
+        out.push_str(&text[cursor..plan.replace.start]);
+        out.push_str(&plan.with);
+        cursor = plan.replace.end;
+    }
+    out.push_str(&text[cursor..]);
+    Change::new(out, selection.map(|pos| map_through_plans(plans, pos)))
+}
+
+fn strip_plan(block: &LineBlock, marker: String) -> LinePlan {
+    if block.blank {
+        // Replace the whitespace itself so a caret anywhere on the line lands
+        // past the marker instead of before it.
+        LinePlan {
+            replace: block.line.range.clone(),
+            with: format!("{}{marker}", block.blank_text),
+        }
+    } else {
+        LinePlan {
+            replace: block.indent_end..block.content_start,
+            with: marker,
+        }
+    }
+}
+
+fn remove_plan(range: Range<usize>) -> LinePlan {
+    LinePlan {
+        replace: range,
+        with: String::new(),
+    }
+}
+
+fn is_frontmatter_line(doc: &LiveDocument, index: usize) -> bool {
+    let line = &doc.lines[index];
+    matches!(line.kind, LiveLineKind::Frontmatter)
+        || line
+            .block
+            .and_then(|block| doc.blocks.get(block))
+            .is_some_and(|block| matches!(block.kind, LiveBlockKind::Frontmatter { .. }))
+}
+
+fn is_table_line(doc: &LiveDocument, index: usize) -> bool {
+    let line = &doc.lines[index];
+    line.block
+        .and_then(|block| doc.blocks.get(block))
+        .is_some_and(|block| matches!(block.kind, LiveBlockKind::Table { .. }))
+}
+
+/// Lines a block command must leave alone: code, the frontmatter panel and
+/// table rows are literal structures, not paragraphs with prefixes.
+fn is_unformattable_line(doc: &LiveDocument, index: usize) -> bool {
+    let line = &doc.lines[index];
+    matches!(
+        line.kind,
+        LiveLineKind::Fence | LiveLineKind::Code | LiveLineKind::IndentedCode
+    ) || is_frontmatter_line(doc, index)
+        || is_table_line(doc, index)
+}
+
+fn is_list_line(kind: &LiveLineKind) -> bool {
+    matches!(
+        kind,
+        LiveLineKind::List(_) | LiveLineKind::ListContinuation { .. }
+    )
+}
+
+/// One logical line the block command acts on. A setext heading's text and
+/// underline are one group, whichever of the two the selection touches.
+struct BlockGroup<'a> {
+    text: LineBlock<'a>,
+    text_ix: usize,
+    underline_ix: Option<usize>,
+}
+
+impl BlockGroup<'_> {
+    /// The plan that removes a setext heading's underline line with its
+    /// leading newline, keeping the text line.
+    fn underline_plan(&self, doc: &LiveDocument) -> Option<LinePlan> {
+        let underline_ix = self.underline_ix?;
+        Some(LinePlan {
+            replace: doc.lines[self.text_ix].range.end..doc.lines[underline_ix].range.end,
+            with: String::new(),
+        })
+    }
+}
+
+fn setext_underline_after(doc: &LiveDocument, text_ix: usize) -> Option<usize> {
+    match &doc.lines.get(text_ix)?.kind {
+        LiveLineKind::Heading { marker, .. } if marker.is_empty() => {
+            let next = text_ix + 1;
+            doc.lines
+                .get(next)
+                .is_some_and(|line| matches!(line.kind, LiveLineKind::SetextUnderline))
+                .then_some(next)
+        }
+        _ => None,
+    }
+}
+
+/// Collects the touched lines into logical groups, expanding a setext
+/// underline to its heading line and skipping structures block commands never
+/// edit.
+fn collect_groups<'a>(
+    text: &'a str,
+    doc: &'a LiveDocument,
+    lines: Range<usize>,
+) -> Vec<BlockGroup<'a>> {
+    let mut groups: Vec<BlockGroup<'a>> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    for ix in lines {
+        let text_ix = match &doc.lines[ix].kind {
+            LiveLineKind::SetextUnderline => {
+                let Some(prev) = ix.checked_sub(1) else {
+                    continue;
+                };
+                match &doc.lines[prev].kind {
+                    LiveLineKind::Heading { marker, .. } if marker.is_empty() => prev,
+                    _ => continue,
+                }
+            }
+            _ => ix,
+        };
+        if seen.contains(&text_ix) || is_unformattable_line(doc, text_ix) {
+            continue;
+        }
+        seen.push(text_ix);
+        groups.push(BlockGroup {
+            text: line_block(text, &doc.lines[text_ix]),
+            text_ix,
+            underline_ix: setext_underline_after(doc, text_ix),
+        });
+    }
+    groups
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockTarget {
+    Heading(u8),
+    Bullet,
+    Numbered,
+    Quote,
+}
+
+impl BlockTarget {
+    fn marker(self, number: usize) -> String {
+        match self {
+            BlockTarget::Heading(level) => format!("{} ", "#".repeat(level as usize)),
+            BlockTarget::Bullet => "- ".to_string(),
+            BlockTarget::Numbered => format!("{number}. "),
+            BlockTarget::Quote => "> ".to_string(),
+        }
+    }
+
+    fn active(self, block: &LineBlock<'_>) -> bool {
+        match self {
+            BlockTarget::Heading(level) => {
+                block.heading.as_ref().is_some_and(|(own, _)| *own == level)
+            }
+            BlockTarget::Bullet => block
+                .list
+                .is_some_and(|item| item.task.is_none() && item.number.is_none()),
+            BlockTarget::Numbered => block
+                .list
+                .is_some_and(|item| item.task.is_none() && item.number.is_some()),
+            BlockTarget::Quote => block.quote.is_some(),
+        }
+    }
+
+    fn removal(self, block: &LineBlock<'_>) -> Option<Range<usize>> {
+        match self {
+            BlockTarget::Heading(_) => block.heading.as_ref().map(|(_, marker)| marker.clone()),
+            BlockTarget::Bullet | BlockTarget::Numbered => {
+                block.list.map(|item| item.marker.clone())
+            }
+            BlockTarget::Quote => block.quote.clone(),
+        }
+    }
+}
+
+fn line_is_blank(text: &str, line: &LiveLine) -> bool {
+    text[line.range.clone()].trim().is_empty()
+}
+
+/// Formatting a block over the touched lines: a selection whose lines all
+/// already carry the target toggles it off; otherwise every touched line is
+/// converted (competing prefixes stripped). Blanks inside a multi-line
+/// selection stay blank; a selection of nothing but blank lines gets the
+/// marker so an empty line can be started.
+fn toggle_block(text: &str, selection: Selection, target: BlockTarget) -> Change {
+    let doc = live::parse_document(text);
+    let lines = selected_lines(&doc, &selection.range());
+    let groups = collect_groups(text, &doc, lines);
+    if groups.is_empty() {
+        return Change::new(text.to_string(), selection);
+    }
+    let mut targets: Vec<&BlockGroup<'_>> =
+        groups.iter().filter(|group| !group.text.blank).collect();
+    let all_blank = targets.is_empty();
+    if all_blank {
+        targets = groups.iter().collect();
+    }
+    let active = !all_blank && targets.iter().all(|group| target.active(&group.text));
+    let mut plans = Vec::with_capacity(targets.len());
+    if active {
+        for group in &targets {
+            if group.underline_ix.is_some() && matches!(target, BlockTarget::Heading(_)) {
+                // a setext heading has no ATX marker: toggling its active level
+                // off only removes the underline
+                if let Some(plan) = group.underline_plan(&doc) {
+                    plans.push(plan);
+                }
+                continue;
+            }
+            if let Some(range) = target.removal(&group.text) {
+                plans.push(remove_plan(range));
+            }
+        }
+    } else {
+        let mut number = 0usize;
+        for group in &targets {
+            if target == BlockTarget::Numbered {
+                number += 1;
+            }
+            if let Some(plan) = group.underline_plan(&doc) {
+                plans.push(plan);
+            }
+            plans.push(strip_plan(&group.text, target.marker(number)));
+        }
+    }
+    if target == BlockTarget::Numbered {
+        if active {
+            return remove_numbered(text, &doc, &targets, selection, plans);
+        }
+        return apply_numbered(text, &targets, selection, plans);
+    }
+    plans.sort_by_key(|plan| plan.replace.start);
+    apply_plans(text, selection, &plans)
+}
+
+/// Renumbers the ordered items around the newly numbered lines: every
+/// contiguous list block that gained an item keeps its own start and counts
+/// up without duplicate or skipped numbers.
+fn apply_numbered(
+    text: &str,
+    targets: &[&BlockGroup<'_>],
+    selection: Selection,
+    mut plans: Vec<LinePlan>,
+) -> Change {
+    let anchors: Vec<usize> = targets
+        .iter()
+        .map(|group| group.text.line.range.start)
+        .collect();
+    plans.sort_by_key(|plan| plan.replace.start);
+    let change = apply_plans(text, selection, &plans);
+    let new_doc = live::parse_document(&change.text);
+    let mut starts: Vec<usize> = Vec::new();
+    for anchor in anchors {
+        let pos = map_through_plans(&plans, anchor);
+        let ix = new_doc.line_at(pos);
+        let Some(line) = new_doc.lines.get(ix) else {
+            continue;
+        };
+        if !matches!(line.kind, LiveLineKind::List(_)) {
+            continue;
+        }
+        let mut start = ix;
+        while start > 0 && is_list_line(&new_doc.lines[start - 1].kind) {
+            start -= 1;
+        }
+        starts.push(start);
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let mut change = change;
+    for start in starts {
+        change = renumber(change, start);
+    }
+    change
+}
+
+fn list_bases(doc: &LiveDocument, lines: Range<usize>) -> Vec<Option<u32>> {
+    let mut bases: Vec<Option<u32>> = Vec::new();
+    for ix in lines {
+        let Some(line) = doc.lines.get(ix) else {
+            break;
+        };
+        if let LiveLineKind::List(item) = &line.kind {
+            let level = usize::from(item.level);
+            if bases.len() <= level {
+                bases.resize(level + 1, None);
+            }
+            if bases[level].is_none() {
+                bases[level] = item.number;
+            }
+        }
+    }
+    bases
+}
+
+/// Renumbers a list region after some of its items were toggled off: removed
+/// lines are skipped without breaking the count, and the first remaining item
+/// at a level takes the region's original starting number.
+fn renumber_region(change: Change, lines: Range<usize>, bases: &[Option<u32>]) -> Change {
+    let doc = live::parse_document(&change.text);
+    let mut counters: Vec<Option<u32>> = Vec::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for ix in lines {
+        let Some(line) = doc.lines.get(ix) else {
+            break;
+        };
+        match &line.kind {
+            LiveLineKind::List(item) => {
+                let level = usize::from(item.level);
+                counters.truncate(level + 1);
+                counters.resize(level + 1, None);
+                match item.number {
+                    Some(own) => {
+                        let want = match counters[level] {
+                            Some(prev) => prev + 1,
+                            None => bases.get(level).copied().flatten().unwrap_or(own),
+                        };
+                        counters[level] = Some(want);
+                        if want != own {
+                            let digits = change.text[item.marker.clone()]
+                                .bytes()
+                                .take_while(u8::is_ascii_digit)
+                                .count();
+                            edits.push((
+                                item.marker.start..item.marker.start + digits,
+                                want.to_string(),
+                            ));
+                        }
+                    }
+                    None => counters[level] = None,
+                }
+            }
+            LiveLineKind::ListContinuation { .. } => {}
+            // a line toggled off: keep counting for the items that follow
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return change;
+    }
+    apply_edits(&change.text, change.selection, &edits)
+}
+
+fn remove_numbered(
+    text: &str,
+    doc: &LiveDocument,
+    targets: &[&BlockGroup<'_>],
+    selection: Selection,
+    mut plans: Vec<LinePlan>,
+) -> Change {
+    let mut regions: Vec<Range<usize>> = Vec::new();
+    for group in targets {
+        let ix = group.text_ix;
+        let mut start = ix;
+        while start > 0 && is_list_line(&doc.lines[start - 1].kind) {
+            start -= 1;
+        }
+        let mut end = ix + 1;
+        while end < doc.lines.len() && is_list_line(&doc.lines[end].kind) {
+            end += 1;
+        }
+        regions.push(start..end);
+    }
+    regions.sort_by_key(|region| region.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for region in regions {
+        if let Some(last) = merged.last_mut()
+            && region.start <= last.end
+        {
+            last.end = last.end.max(region.end);
+        } else {
+            merged.push(region);
+        }
+    }
+    let bases: Vec<Vec<Option<u32>>> = merged
+        .iter()
+        .map(|region| list_bases(doc, region.clone()))
+        .collect();
+    plans.sort_by_key(|plan| plan.replace.start);
+    let mut change = apply_plans(text, selection, &plans);
+    for (region, bases) in merged.into_iter().zip(bases) {
+        change = renumber_region(change, region, &bases);
+    }
+    change
+}
+
+pub fn toggle_heading(text: &str, selection: Selection, level: u8) -> Change {
+    toggle_block(text, selection, BlockTarget::Heading(level))
+}
+
+pub fn toggle_bullet(text: &str, selection: Selection) -> Change {
+    toggle_block(text, selection, BlockTarget::Bullet)
+}
+
+pub fn toggle_numbered(text: &str, selection: Selection) -> Change {
+    toggle_block(text, selection, BlockTarget::Numbered)
+}
+
+pub fn toggle_quote(text: &str, selection: Selection) -> Change {
+    toggle_block(text, selection, BlockTarget::Quote)
+}
+
+/// Ctrl+L (and the toolbar's Task): every touched line that is a task flips
+/// its checkbox; when they are not all tasks, the non-task lines become
+/// unchecked tasks (competing prefixes stripped) and existing tasks keep
+/// their state.
 pub fn toggle_task_line(text: &str, selection: Selection) -> Change {
     let doc = live::parse_document(text);
-    let line = &doc.lines[doc.line_at(selection.head)];
-    let edit = match &line.kind {
-        LiveLineKind::List(item) => match &item.task {
-            Some(task) => {
+    let lines = selected_lines(&doc, &selection.range());
+    let groups = collect_groups(text, &doc, lines);
+    if groups.is_empty() {
+        return Change::new(text.to_string(), selection);
+    }
+    let non_blank: Vec<&BlockGroup<'_>> = groups.iter().filter(|group| !group.text.blank).collect();
+    let targets: Vec<&BlockGroup<'_>> = if non_blank.is_empty() {
+        groups.iter().collect()
+    } else {
+        non_blank
+    };
+    let all_tasks = targets
+        .iter()
+        .all(|group| group.text.list.is_some_and(|item| item.task.is_some()));
+    let mut plans = Vec::with_capacity(targets.len());
+    if all_tasks {
+        for group in targets {
+            if let Some(item) = group.text.list
+                && let Some(task) = &item.task
+            {
                 let mark = if task.is_checked() { "[ ]" } else { "[x]" };
-                (task.range.clone(), mark.to_string())
+                plans.push(remove_plan(task.range.clone()).with_mark(mark));
             }
-            None => (item.marker.end..item.marker.end, "[ ] ".to_string()),
-        },
-        _ => {
-            let indent = leading_whitespace(&text[line.range.clone()]).len();
-            let at = line.range.start + indent;
-            (at..at, "- [ ] ".to_string())
+        }
+    } else {
+        for group in targets {
+            if group.text.list.is_some_and(|item| item.task.is_some()) {
+                continue;
+            }
+            if let Some(plan) = group.underline_plan(&doc) {
+                plans.push(plan);
+            }
+            plans.push(strip_plan(&group.text, "- [ ] ".to_string()));
+        }
+    }
+    plans.sort_by_key(|plan| plan.replace.start);
+    apply_plans(text, selection, &plans)
+}
+
+impl LinePlan {
+    fn with_mark(mut self, mark: &str) -> Self {
+        self.with = mark.to_string();
+        self
+    }
+}
+
+/// Toggles a fenced code block around the touched lines. Inside an existing
+/// fence the fence lines come off (the body stays); otherwise the lines are
+/// wrapped, the caret and selection staying on the content inside.
+pub fn toggle_code_block(text: &str, selection: Selection) -> Change {
+    let doc = live::parse_document(text);
+    let lines = selected_lines(&doc, &selection.range());
+    // a frontmatter panel or a table is not code to wrap
+    if (lines.start..lines.end).any(|ix| is_frontmatter_line(&doc, ix) || is_table_line(&doc, ix)) {
+        return Change::new(text.to_string(), selection);
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for block in &doc.blocks {
+        if !matches!(block.kind, LiveBlockKind::Code { .. }) {
+            continue;
+        }
+        if lines.start < block.lines.end && block.lines.start < lines.end {
+            ranges.extend(fence_removal_ranges(&doc, block));
+        }
+    }
+    if !ranges.is_empty() {
+        return remove_ranges(text, selection, ranges);
+    }
+    let open_at = doc.lines[lines.start].range.start;
+    let close_at = doc.lines[lines.end - 1].range.end;
+    let open = "```\n";
+    let close = "\n```";
+    let mut out = String::with_capacity(text.len() + open.len() + close.len());
+    out.push_str(&text[..open_at]);
+    out.push_str(open);
+    out.push_str(&text[open_at..close_at]);
+    out.push_str(close);
+    out.push_str(&text[close_at..]);
+    let (open_len, close_len) = (open.len(), close.len());
+    let map = |pos: usize| {
+        if pos < open_at {
+            pos
+        } else if pos <= close_at {
+            pos + open_len
+        } else {
+            pos + open_len + close_len
         }
     };
-    apply_edits(text, selection, &[edit])
+    Change::new(out, selection.map(map))
+}
+
+fn fence_removal_ranges(doc: &LiveDocument, block: &crate::live::LiveBlock) -> Vec<Range<usize>> {
+    let start = block.lines.start;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    if let Some(open) = doc.lines.get(start)
+        && matches!(open.kind, LiveLineKind::Fence)
+    {
+        let end = doc
+            .lines
+            .get(start + 1)
+            .map_or(open.range.end, |next| next.range.start);
+        ranges.push(open.range.start..end);
+    }
+    let end_ix = block.lines.end.saturating_sub(1);
+    if end_ix > start
+        && let Some(close) = doc.lines.get(end_ix)
+        && matches!(close.kind, LiveLineKind::Fence)
+    {
+        ranges.push(doc.lines[end_ix - 1].range.end..close.range.end);
+    }
+    ranges
+}
+
+/// Removes `ranges` from the text, merging overlaps, with the selection
+/// following.
+fn remove_ranges(text: &str, selection: Selection, mut ranges: Vec<Range<usize>>) -> Change {
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if range.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    if merged.is_empty() {
+        return Change::new(text.to_string(), selection);
+    }
+    let plans: Vec<LinePlan> = merged
+        .into_iter()
+        .map(|range| LinePlan {
+            replace: range,
+            with: String::new(),
+        })
+        .collect();
+    apply_plans(text, selection, &plans)
+}
+
+fn insertion_lead(before: &str) -> &'static str {
+    if before.is_empty() || before.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    }
+}
+
+fn insertion_trail(after: &str) -> &'static str {
+    if after.is_empty() || after.starts_with('\n') {
+        ""
+    } else {
+        "\n"
+    }
+}
+
+/// A table must not absorb the paragraph under it: leave one blank line
+/// before any following content unless a blank line is already there.
+fn table_trail(after: &str) -> &'static str {
+    if after.is_empty() {
+        return "";
+    }
+    let Some(rest) = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))
+    else {
+        return "\n\n";
+    };
+    let next_line = rest.split('\n').next().unwrap_or("");
+    if next_line.trim().is_empty() {
+        ""
+    } else {
+        "\n"
+    }
+}
+
+/// A rule must not read as a setext underline of the line above it: put a
+/// blank line before any preceding non-blank line.
+fn rule_lead(before: &str) -> &'static str {
+    if before.is_empty() {
+        return "";
+    }
+    let Some(rest) = before
+        .strip_suffix("\r\n")
+        .or_else(|| before.strip_suffix('\n'))
+    else {
+        return "\n\n";
+    };
+    let prev_line = rest.rsplit('\n').next().unwrap_or("");
+    if prev_line.trim().is_empty() {
+        ""
+    } else {
+        "\n"
+    }
+}
+
+/// An insertion block (table, callout) placed on its own lines at the
+/// selection: a selection is replaced, and a newline is added before or after
+/// only when surrounding text would otherwise share the line.
+fn insert_block(
+    text: &str,
+    selection: Selection,
+    block: &str,
+    caret_in_block: usize,
+    trailing: fn(&str) -> &'static str,
+) -> Change {
+    let range = selection.range();
+    let before = &text[..range.start];
+    let after = &text[range.end..];
+    let lead = insertion_lead(before);
+    let trail = trailing(after);
+    let caret = range.start + lead.len() + caret_in_block;
+    Change::new(
+        format!("{before}{lead}{block}{trail}{after}"),
+        Selection::caret(caret),
+    )
+}
+
+const TABLE_BLOCK: &str = "|   |   |\n| --- | --- |\n|   |   |\n|   |   |";
+const CALLOUT_BLOCK: &str = "> [!note]\n> ";
+
+/// Inserts a 2-column, 2-body-row table with a header row; the caret lands in
+/// the first header cell.
+pub fn insert_table(text: &str, selection: Selection) -> Change {
+    insert_block(text, selection, TABLE_BLOCK, 2, table_trail)
+}
+
+/// Inserts a `> [!note]` callout with the caret on its content line.
+pub fn insert_callout(text: &str, selection: Selection) -> Change {
+    insert_block(
+        text,
+        selection,
+        CALLOUT_BLOCK,
+        CALLOUT_BLOCK.len(),
+        insertion_trail,
+    )
+}
+
+/// Inserts a horizontal rule at `caret`, with the caret after it.
+fn insert_rule_at(text: &str, caret: usize) -> Change {
+    let before = &text[..caret];
+    let after = &text[caret..];
+    let lead = rule_lead(before);
+    let trail = insertion_trail(after);
+    let at = caret + lead.len();
+    Change::new(
+        format!("{before}{lead}---{trail}{after}"),
+        Selection::caret(at + 3),
+    )
+}
+
+/// Inserts a horizontal rule at `at` without replacing the selection's text;
+/// a selection ending at `at` stays before the inserted rule.
+fn insert_rule_keep_selection(text: &str, selection: Selection, at: usize) -> Change {
+    let before = &text[..at];
+    let after = &text[at..];
+    let inserted = format!("{}---{}", rule_lead(before), insertion_trail(after));
+    let map = |pos: usize| {
+        if pos <= at { pos } else { pos + inserted.len() }
+    };
+    Change::new(format!("{before}{inserted}{after}"), selection.map(map))
+}
+
+/// Toggles a horizontal rule: a rule line under the caret becomes blank, and
+/// otherwise a rule is inserted on its own line without destroying selected
+/// text. A setext underline is never split; frontmatter/code/table lines are
+/// left alone.
+pub fn toggle_hr(text: &str, selection: Selection) -> Change {
+    let doc = live::parse_document(text);
+    let lines = selected_lines(&doc, &selection.range());
+    let formattable: Vec<usize> = lines
+        .filter(|&ix| !is_unformattable_line(&doc, ix))
+        .collect();
+    if formattable.is_empty() {
+        return Change::new(text.to_string(), selection);
+    }
+    if formattable.iter().any(|&ix| {
+        matches!(doc.lines[ix].kind, LiveLineKind::SetextUnderline)
+            || setext_underline_after(&doc, ix).is_some()
+    }) {
+        return Change::new(text.to_string(), selection);
+    }
+    let non_blank: Vec<usize> = formattable
+        .iter()
+        .copied()
+        .filter(|&ix| !line_is_blank(text, &doc.lines[ix]))
+        .collect();
+    if !non_blank.is_empty()
+        && non_blank
+            .iter()
+            .all(|&ix| matches!(doc.lines[ix].kind, LiveLineKind::Rule))
+    {
+        let plans: Vec<LinePlan> = non_blank
+            .into_iter()
+            .map(|ix| {
+                let line = &doc.lines[ix];
+                let body = &text[line.range.clone()];
+                let ws = body.len() - body.trim_start_matches([' ', '\t']).len();
+                LinePlan {
+                    replace: line.range.start + ws..line.range.end,
+                    with: String::new(),
+                }
+            })
+            .collect();
+        return apply_plans(text, selection, &plans);
+    }
+    if selection.is_caret() {
+        return insert_rule_at(text, selection.head);
+    }
+    let last_ix = *formattable.iter().max().expect("formattable is non-empty");
+    let at = doc.lines[last_ix].range.end;
+    insert_rule_keep_selection(text, selection, at)
+}
+
+/// The one entry point for every formatting command: keys and a toolbar both
+/// call this, so the result, selection and undo step are the same.
+pub fn apply_format(text: &str, selection: Selection, format: Format) -> Change {
+    match format {
+        Format::Bold => toggle_wrap(text, selection, "**"),
+        Format::Italic => toggle_wrap(text, selection, "*"),
+        Format::Strike => toggle_wrap(text, selection, "~~"),
+        Format::Code => toggle_wrap(text, selection, "`"),
+        Format::Link => insert_link(text, selection),
+        Format::H1 => toggle_heading(text, selection, 1),
+        Format::H2 => toggle_heading(text, selection, 2),
+        Format::H3 => toggle_heading(text, selection, 3),
+        Format::Bullet => toggle_bullet(text, selection),
+        Format::Numbered => toggle_numbered(text, selection),
+        Format::Task => toggle_task_line(text, selection),
+        Format::Quote => toggle_quote(text, selection),
+        Format::CodeBlock => toggle_code_block(text, selection),
+        Format::Hr => toggle_hr(text, selection),
+    }
 }
 
 /// Removes the caret's line, leaving the caret at the same offset.
@@ -1567,5 +2402,597 @@ mod tests {
         let text = "---\na: false\n---\n";
         let change = toggle_property(text, 7..12, Selection::caret(4));
         assert_eq!(show(&change), "---\n|a: true\n---\n");
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+    use crate::editor::format::{Format, ListKind, format_state};
+
+    /// `a|b` is a caret, `|a|` a forward selection.
+    fn parse_case(case: &str) -> (String, Selection) {
+        let first = case.find('|').expect("a caret marker");
+        let second = case[first + 1..].find('|').map(|ix| first + ix);
+        let text = case.replace('|', "");
+        let selection = Selection {
+            anchor: first,
+            head: second.unwrap_or(first),
+        };
+        (text, selection)
+    }
+
+    fn show(change: &Change) -> String {
+        let range = change.selection.range();
+        if range.is_empty() {
+            format!(
+                "{}|{}",
+                &change.text[..range.start],
+                &change.text[range.end..]
+            )
+        } else {
+            format!(
+                "{}|{}|{}",
+                &change.text[..range.start],
+                &change.text[range.clone()],
+                &change.text[range.end..]
+            )
+        }
+    }
+
+    fn run(input: &str, format: Format) -> String {
+        let (text, selection) = parse_case(input);
+        let change = apply_format(&text, selection, format);
+        show(&change)
+    }
+
+    #[test]
+    fn an_empty_line_starts_every_block_format_with_the_caret_after_the_marker() {
+        for (format, want) in [
+            (Format::H1, "# |"),
+            (Format::H2, "## |"),
+            (Format::H3, "### |"),
+            (Format::Bullet, "- |"),
+            (Format::Numbered, "1. |"),
+            (Format::Task, "- [ ] |"),
+            (Format::Quote, "> |"),
+            (Format::CodeBlock, "```\n|\n```"),
+            (Format::Hr, "---|"),
+        ] {
+            let (text, selection) = parse_case("|");
+            let change = apply_format(&text, selection, format);
+            assert_eq!(show(&change), want, "{format:?} on an empty line");
+            assert!(
+                change.selection.is_caret(),
+                "{format:?} leaves no selection"
+            );
+        }
+    }
+
+    #[test]
+    fn pressing_a_block_format_twice_returns_the_empty_line() {
+        for format in [
+            Format::H1,
+            Format::H2,
+            Format::H3,
+            Format::Bullet,
+            Format::Numbered,
+            Format::Quote,
+            Format::CodeBlock,
+            Format::Hr,
+        ] {
+            let on = apply_format("", Selection::caret(0), format);
+            let off = apply_format(&on.text, on.selection, format);
+            assert_eq!(off.text, "", "{format:?} toggles off");
+            assert_eq!(off.selection, Selection::caret(0), "{format:?} caret");
+        }
+    }
+
+    #[test]
+    fn a_non_empty_line_converts_and_strips_competing_prefixes() {
+        for (input, format, want) in [
+            ("|foo", Format::H1, "# |foo"),
+            ("|foo", Format::H2, "## |foo"),
+            ("## |title", Format::H1, "# |title"),
+            ("# |foo", Format::Bullet, "- |foo"),
+            ("## |title", Format::Task, "- [ ] |title"),
+            ("- |item", Format::H1, "# |item"),
+            ("- |item", Format::Numbered, "1. |item"),
+            ("1. |item", Format::Bullet, "- |item"),
+            ("- [ ] |task", Format::Bullet, "- |task"),
+            ("- [ ] |task", Format::Quote, "> |task"),
+            ("> |quote", Format::H1, "# |quote"),
+            ("> |quote", Format::Bullet, "- |quote"),
+            ("# |title", Format::Quote, "> |title"),
+            ("- |item", Format::Task, "- [ ] |item"),
+        ] {
+            assert_eq!(run(input, format), want, "{input:?} as {format:?}");
+        }
+    }
+
+    #[test]
+    fn toggling_off_removes_only_the_target_marker() {
+        for (input, format, want) in [
+            ("# |title", Format::H1, "|title"),
+            ("## |title", Format::H2, "|title"),
+            ("- |item", Format::Bullet, "|item"),
+            ("1. |item", Format::Numbered, "|item"),
+            ("> |quote", Format::Quote, "|quote"),
+            // another block format keeps its own prefix
+            ("> # |title", Format::H1, "> |title"),
+            ("> - |item", Format::Bullet, "> |item"),
+            ("> # |title", Format::Quote, "# |title"),
+            ("  ## |title", Format::H2, "  |title"),
+        ] {
+            let (text, selection) = parse_case(input);
+            let change = apply_format(&text, selection, format);
+            assert_eq!(show(&change), want, "toggling {format:?} off {input:?}");
+        }
+    }
+
+    #[test]
+    fn multi_line_selections_format_every_touched_line() {
+        assert_eq!(
+            run("|one\ntwo\nthree|", Format::H2),
+            "## |one\n## two\n## three|"
+        );
+        assert_eq!(run("|one\ntwo|", Format::Bullet), "- |one\n- two|");
+        assert_eq!(run("|one\ntwo|", Format::Quote), "> |one\n> two|");
+        assert_eq!(run("|one\ntwo|", Format::Task), "- [ ] |one\n- [ ] two|");
+        assert_eq!(run("|one\ntwo|", Format::CodeBlock), "```\n|one\ntwo|\n```");
+    }
+
+    #[test]
+    fn numbered_selections_count_only_the_non_blank_lines() {
+        assert_eq!(
+            run("|alpha\n\nbeta|", Format::Numbered),
+            "1. |alpha\n\n2. beta|"
+        );
+        assert_eq!(run("|one\ntwo|", Format::Numbered), "1. |one\n2. two|");
+    }
+
+    #[test]
+    fn a_multi_line_selection_toggles_off_together() {
+        let on = apply_format(
+            "one\ntwo\nthree",
+            Selection {
+                anchor: 0,
+                head: 13,
+            },
+            Format::H2,
+        );
+        assert_eq!(
+            on.text, "## one\n## two\n## three",
+            "heading applied to every line"
+        );
+        let off = apply_format(&on.text, on.selection, Format::H2);
+        assert_eq!(off.text, "one\ntwo\nthree");
+        assert_eq!(
+            show(&off),
+            "|one\ntwo\nthree|",
+            "the selection still covers the content"
+        );
+    }
+
+    #[test]
+    fn a_code_block_selection_toggles_the_fences_off() {
+        let wrapped = apply_format(
+            "one\ntwo",
+            Selection { anchor: 0, head: 7 },
+            Format::CodeBlock,
+        );
+        assert_eq!(show(&wrapped), "```\n|one\ntwo|\n```");
+        let unwrapped = apply_format(&wrapped.text, wrapped.selection, Format::CodeBlock);
+        assert_eq!(show(&unwrapped), "|one\ntwo|");
+    }
+
+    #[test]
+    fn task_flow_starts_an_empty_line_and_flips_the_checkbox() {
+        let started = apply_format("", Selection::caret(0), Format::Task);
+        assert_eq!(show(&started), "- [ ] |");
+        // continue typing on the started task, then Enter starts the next item
+        let typed = format!("{}task", started.text);
+        let entered = enter(&typed, Selection::caret(typed.len()));
+        assert_eq!(show(&entered), "- [ ] task\n- [ ] |");
+
+        let flipped = apply_format("- [ ] task", Selection::caret(10), Format::Task);
+        assert_eq!(show(&flipped), "- [x] task|");
+        let back = apply_format("- [x] task", Selection::caret(10), Format::Task);
+        assert_eq!(show(&back), "- [ ] task|");
+    }
+
+    #[test]
+    fn a_mixed_task_selection_keeps_existing_tasks_and_converts_the_rest() {
+        let input = "- [x] |done\npara|";
+        let (text, selection) = parse_case(input);
+        let change = apply_format(&text, selection, Format::Task);
+        assert_eq!(show(&change), "- [x] |done\n- [ ] para|");
+        let (text, selection) = parse_case("|- [ ] a\n- [ ] b|");
+        let change = apply_format(&text, selection, Format::Task);
+        assert_eq!(show(&change), "|- [x] a\n- [x] b|");
+    }
+
+    const TABLE_TEXT: &str = "|   |   |\n| --- | --- |\n|   |   |\n|   |   |";
+
+    #[test]
+    fn inserting_a_table_puts_the_caret_in_the_first_header_cell() {
+        let change = insert_table("", Selection::caret(0));
+        assert_eq!(change.text, TABLE_TEXT);
+        assert_eq!(change.selection, Selection::caret(2));
+        assert!(change.selection.is_caret());
+
+        let doc = live::parse_document(&change.text);
+        let block = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                LiveBlockKind::Table { columns, rows, .. } => Some((columns, rows)),
+                _ => None,
+            })
+            .expect("a table block");
+        assert_eq!(block.0.len(), 2, "two columns");
+        assert_eq!(block.1.len(), 3, "header + two body rows");
+        assert_eq!(
+            block.1[0].cells[0].start, 2,
+            "the caret sits where the parser puts the first blank header cell"
+        );
+        assert_eq!(block.1[2].cells.len(), 2, "body rows have two cells");
+    }
+
+    #[test]
+    fn inserting_a_table_places_it_on_its_own_lines() {
+        let table_at_end = insert_table("hello", Selection::caret(5));
+        assert_eq!(table_at_end.text, format!("hello\n{TABLE_TEXT}"));
+        assert_eq!(table_at_end.selection, Selection::caret(5 + 1 + 2));
+
+        let after_newline = insert_table("hello\n", Selection::caret(6));
+        assert_eq!(after_newline.text, format!("hello\n{TABLE_TEXT}"));
+        assert_eq!(after_newline.selection, Selection::caret(6 + 2));
+
+        let before_a_line = insert_table("a\nb", Selection::caret(2));
+        assert_eq!(before_a_line.text, format!("a\n{TABLE_TEXT}\n\nb"));
+        assert_eq!(before_a_line.selection, Selection::caret(2 + 2));
+
+        // a selection is replaced by the inserted block
+        let replaced = insert_table("x\ny\nz", Selection { anchor: 2, head: 3 });
+        assert_eq!(replaced.text, format!("x\n{TABLE_TEXT}\n\nz"));
+        assert_eq!(replaced.selection, Selection::caret(2 + 2));
+    }
+
+    #[test]
+    fn inserting_a_callout_puts_the_caret_on_the_content_line() {
+        let change = insert_callout("", Selection::caret(0));
+        assert_eq!(change.text, "> [!note]\n> ");
+        assert_eq!(change.selection, Selection::caret(12));
+        assert!(change.selection.is_caret());
+
+        let doc = live::parse_document(&change.text);
+        let LiveBlockKind::Callout { callout, .. } = &doc.blocks[0].kind else {
+            panic!("a callout block");
+        };
+        assert_eq!(callout, "note");
+        let state = format_state(&doc, 12..12);
+        assert!(state.quote, "the content line is quoted");
+        assert!(state.is_active(Format::Quote));
+        assert!(!state.is_active(Format::CodeBlock));
+
+        let after_text = insert_callout("hello", Selection::caret(5));
+        assert_eq!(after_text.text, "hello\n> [!note]\n> ");
+        assert_eq!(after_text.selection, Selection::caret(5 + 1 + 12));
+    }
+
+    #[test]
+    fn format_state_reports_the_caret_lines_block() {
+        for (text, caret, heading, list, quote, code_block) in [
+            ("# title", 3, Some(1), None, false, false),
+            ("## title", 4, Some(2), None, false, false),
+            ("### title", 5, Some(3), None, false, false),
+            ("- item", 3, None, Some(ListKind::Bullet), false, false),
+            ("1. item", 4, None, Some(ListKind::Numbered), false, false),
+            ("- [ ] item", 7, None, Some(ListKind::Task), false, false),
+            ("- [x] item", 7, None, Some(ListKind::Task), false, false),
+            ("> quote", 4, None, None, true, false),
+            ("plain", 2, None, None, false, false),
+        ] {
+            let doc = live::parse_document(text);
+            let state = format_state(&doc, caret..caret);
+            assert_eq!(
+                (state.heading, state.list, state.quote, state.code_block),
+                (heading, list, quote, code_block),
+                "{text:?}"
+            );
+        }
+
+        // a selection reads the line it starts on
+        let doc = live::parse_document("## one\ntwo");
+        let state = format_state(&doc, 0..8);
+        assert_eq!(state.heading, Some(2));
+        assert!(state.is_active(Format::H2));
+        assert!(!state.is_active(Format::H1));
+
+        // a callout is a quote, not a code block
+        let doc = live::parse_document("> [!note]\n> body");
+        let state = format_state(&doc, 13..13);
+        assert!(state.quote);
+        assert!(state.is_active(Format::Quote));
+
+        // fenced and indented code both light the code-block state
+        let doc = live::parse_document("```rust\nfn main() {}\n```");
+        for caret in [0, 4, 20] {
+            let state = format_state(&doc, caret..caret);
+            assert!(state.code_block, "fence or body at {caret}");
+            assert!(state.is_active(Format::CodeBlock));
+            assert!(!state.is_active(Format::Quote));
+        }
+        let doc = live::parse_document("para\n\n    indented");
+        let state = format_state(&doc, 10..10);
+        assert!(state.code_block);
+
+        let active = format_state(&live::parse_document("- [ ] a"), 2..2);
+        assert!(active.is_active(Format::Task));
+        assert!(!active.is_active(Format::Bullet));
+        assert!(!active.is_active(Format::Numbered));
+        assert!(!active.is_active(Format::Bold));
+        assert!(!active.is_active(Format::Hr));
+    }
+
+    #[test]
+    fn hr_is_separated_from_preceding_text_and_never_a_setext_underline() {
+        for (input, want, rule_line) in [
+            ("|", "---|", 0usize),
+            ("hello|", "hello\n\n---|", 2),
+            ("a\n|b", "a\n\n---|\nb", 2),
+            ("a\n|", "a\n\n---|", 2),
+            ("a\n\n|b", "a\n\n---|\nb", 2),
+        ] {
+            let (text, selection) = parse_case(input);
+            let change = apply_format(&text, selection, Format::Hr);
+            assert_eq!(show(&change), want, "{input:?}");
+            let doc = live::parse_document(&change.text);
+            assert!(
+                matches!(doc.lines[rule_line].kind, LiveLineKind::Rule),
+                "{input:?} produced {:?}",
+                doc.lines[rule_line].kind
+            );
+        }
+    }
+
+    #[test]
+    fn hr_does_not_split_a_setext_underline() {
+        for (text, caret) in [
+            ("a\n---\nb", 4),
+            ("a\n===\nb", 4),
+            ("a\n---", 5),
+            // the heading's text line is half of the same setext pair
+            ("a\n---\nb", 0),
+            ("a\n---\nb", 1),
+            ("a\n===\nb", 0),
+            ("Title\n---", 2),
+            ("Title\n---", 5),
+        ] {
+            let change = apply_format(text, Selection::caret(caret), Format::Hr);
+            assert_eq!(change.text, text, "text preserved at caret {caret}");
+            assert_eq!(
+                change.selection,
+                Selection::caret(caret),
+                "selection preserved"
+            );
+        }
+        let doc = live::parse_document("a\n---\nb");
+        assert!(matches!(
+            doc.lines[0].kind,
+            LiveLineKind::Heading { level: 2, .. }
+        ));
+        assert!(matches!(doc.lines[1].kind, LiveLineKind::SetextUnderline));
+    }
+
+    #[test]
+    fn hr_preserves_selected_text_and_only_removes_rule_lines() {
+        let (text, selection) = parse_case("|---\ntext|");
+        let change = apply_format(&text, selection, Format::Hr);
+        assert_eq!(change.text, "---\ntext\n\n---");
+        assert_eq!(show(&change), "|---\ntext|\n\n---");
+        assert!(change.text.contains("text"), "selected text survives");
+        assert_eq!(change.selection.range(), 0..8);
+
+        // a collapsed caret on a rule does turn it off
+        let off = apply_format("a\n\n---", Selection::caret(6), Format::Hr);
+        assert_eq!(off.text, "a\n\n");
+        assert_eq!(off.selection, Selection::caret(3));
+
+        // a selection of only rule lines removes them
+        let removed = apply_format("---", Selection { anchor: 0, head: 3 }, Format::Hr);
+        assert_eq!(removed.text, "");
+    }
+
+    #[test]
+    fn setext_headings_convert_and_toggle_from_text_and_underline() {
+        // the active level toggles off: the underline goes, the text stays
+        assert_eq!(run("Ti|tle\n---", Format::H2), "Ti|tle");
+        assert_eq!(run("Ti|tle\n===", Format::H1), "Ti|tle");
+        // a caret on the underline works the same
+        assert_eq!(run("Title\n--|-\nbody", Format::H2), "Title|\nbody");
+        assert_eq!(run("Title\n=|==\nbody", Format::H1), "Title|\nbody");
+        // another level converts to ATX and removes the underline
+        assert_eq!(run("Ti|tle\n---", Format::H1), "# Ti|tle");
+        assert_eq!(run("Ti|tle\n===", Format::H2), "## Ti|tle");
+        assert_eq!(run("Ti|tle\n---", Format::H3), "### Ti|tle");
+        assert_eq!(run("Title\n=|==\nbody", Format::H2), "## Title|\nbody");
+        // other block formats remove the underline and convert the text line
+        assert_eq!(run("Ti|tle\n---", Format::Bullet), "- Ti|tle");
+        assert_eq!(run("Ti|tle\n---", Format::Numbered), "1. Ti|tle");
+        assert_eq!(run("Ti|tle\n---", Format::Task), "- [ ] Ti|tle");
+        assert_eq!(run("Ti|tle\n---", Format::Quote), "> Ti|tle");
+        // a selection covering both lines toggles the heading off
+        assert_eq!(run("|Title\n---|", Format::H2), "|Title|");
+
+        // converted, the result is ordinary ATX with no stray underline
+        let (text, selection) = parse_case("Ti|tle\n---");
+        let change = apply_format(&text, selection, Format::H1);
+        let doc = live::parse_document(&change.text);
+        assert_eq!(doc.lines.len(), 1);
+        assert!(matches!(
+            doc.lines[0].kind,
+            LiveLineKind::Heading { level: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn an_inserted_table_does_not_absorb_following_content() {
+        let cases: [(&str, Range<usize>, String, usize); 8] = [
+            ("", 0..0, TABLE_TEXT.to_string(), 2),
+            ("hello", 0..0, format!("{TABLE_TEXT}\n\nhello"), 2),
+            ("hello", 5..5, format!("hello\n{TABLE_TEXT}"), 5 + 1 + 2),
+            ("ab", 1..1, format!("a\n{TABLE_TEXT}\n\nb"), 1 + 1 + 2),
+            ("a\nb", 2..2, format!("a\n{TABLE_TEXT}\n\nb"), 2 + 2),
+            ("a\nb", 3..3, format!("a\nb\n{TABLE_TEXT}"), 3 + 1 + 2),
+            ("a\n\nb", 3..3, format!("a\n\n{TABLE_TEXT}\n\nb"), 3 + 2),
+            // already blank-line-separated: no extra blank line
+            ("a\n\nb", 0..1, format!("{TABLE_TEXT}\n\nb"), 2),
+        ];
+        for (text, range, want, caret) in cases {
+            let change = insert_table(
+                text,
+                Selection {
+                    anchor: range.start,
+                    head: range.end,
+                },
+            );
+            assert_eq!(change.text, want, "table in {text:?}");
+            assert_eq!(change.selection, Selection::caret(caret), "{text:?}");
+            let doc = live::parse_document(&change.text);
+            let tables: Vec<&crate::live::LiveBlock> = doc
+                .blocks
+                .iter()
+                .filter(|block| matches!(block.kind, LiveBlockKind::Table { .. }))
+                .collect();
+            assert_eq!(tables.len(), 1, "one table in {text:?}");
+            let LiveBlockKind::Table { columns, rows, .. } = &tables[0].kind else {
+                unreachable!("filtered to tables");
+            };
+            assert_eq!(columns.len(), 2, "{text:?}");
+            assert_eq!(rows.len(), 3, "header + 2 body rows in {text:?}");
+            assert!(
+                rows.iter().all(|row| row.cells.len() == 2),
+                "two cells per row in {text:?}"
+            );
+            // whatever follows the table is a paragraph, not another row
+            let after = tables[0].lines.end;
+            if let Some(next) = doc.lines.get(after..).and_then(|lines| {
+                lines
+                    .iter()
+                    .find(|line| !matches!(line.kind, LiveLineKind::Blank))
+            }) {
+                assert!(
+                    matches!(next.kind, LiveLineKind::Paragraph),
+                    "following line {next:?} in {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_lists_renumber_their_neighbours() {
+        // adding an item between existing ordered items keeps them sequential
+        assert_eq!(run("1. a\n|b\n2. c", Format::Numbered), "1. a\n2. |b\n3. c");
+        assert_eq!(run("1. a\n|b\nc|", Format::Numbered), "1. a\n2. |b\n3. c|");
+        // removing the middle, first or last item renumbers the neighbours
+        assert_eq!(run("1. a\n2. |b\n3. c", Format::Numbered), "1. a\n|b\n2. c");
+        assert_eq!(run("1. |a\n2. b\n3. c", Format::Numbered), "|a\n1. b\n2. c");
+        assert_eq!(run("1. a\n2. b\n3. |c", Format::Numbered), "1. a\n2. b\n|c");
+    }
+
+    #[test]
+    fn a_whitespace_only_line_puts_the_caret_after_the_marker() {
+        for (format, want) in [
+            (Format::H1, "   # |"),
+            (Format::H2, "   ## |"),
+            (Format::Bullet, "   - |"),
+            (Format::Numbered, "   1. |"),
+            (Format::Task, "   - [ ] |"),
+            (Format::Quote, "   > |"),
+        ] {
+            let (text, selection) = parse_case("|   ");
+            let change = apply_format(&text, selection, format);
+            assert_eq!(show(&change), want, "{format:?}");
+            assert!(
+                change.selection.is_caret(),
+                "{format:?} leaves no selection"
+            );
+        }
+    }
+
+    #[test]
+    fn a_code_block_selection_overlapping_a_fence_removes_the_fences() {
+        let (text, selection) = parse_case("|```\ncode\n```\nafte|r");
+        let change = apply_format(&text, selection, Format::CodeBlock);
+        assert_eq!(change.text, "code\nafter");
+        assert_eq!(show(&change), "|code\nafte|r");
+        assert!(!change.text.contains("```"));
+    }
+
+    #[test]
+    fn frontmatter_and_table_lines_are_not_formatted() {
+        let frontmatter = "---\ntitle: x\n---\nbody";
+        let caret = 7;
+        for format in [
+            Format::H1,
+            Format::H2,
+            Format::H3,
+            Format::Bullet,
+            Format::Numbered,
+            Format::Task,
+            Format::Quote,
+            Format::CodeBlock,
+            Format::Hr,
+        ] {
+            let change = apply_format(frontmatter, Selection::caret(caret), format);
+            assert_eq!(
+                change.text, frontmatter,
+                "{format:?} left frontmatter alone"
+            );
+            assert_eq!(
+                change.selection,
+                Selection::caret(caret),
+                "{format:?} caret"
+            );
+        }
+
+        // a table row is a paragraph line in a Table block: leave it alone
+        let table = "| a | b |\n| - | - |\n| c | d |\n\nafter";
+        for caret in [table.find('a').unwrap(), table.find('c').unwrap()] {
+            for format in [
+                Format::H1,
+                Format::H2,
+                Format::H3,
+                Format::Bullet,
+                Format::Numbered,
+                Format::Task,
+                Format::Quote,
+                Format::CodeBlock,
+                Format::Hr,
+            ] {
+                let change = apply_format(table, Selection::caret(caret), format);
+                assert_eq!(change.text, table, "{format:?} left the table alone");
+                assert_eq!(
+                    change.selection,
+                    Selection::caret(caret),
+                    "{format:?} caret in table"
+                );
+            }
+        }
+        // a paragraph after the table still formats, and the table survives
+        let after = table.find("after").unwrap();
+        let change = apply_format(table, Selection::caret(after), Format::H1);
+        assert!(
+            change.text.contains("# after"),
+            "body after a table formats"
+        );
+        let doc = live::parse_document(&change.text);
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| matches!(block.kind, LiveBlockKind::Table { .. }))
+        );
     }
 }

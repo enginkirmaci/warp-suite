@@ -5,6 +5,7 @@
 
 use super::code::CodeTokens;
 use super::display::{Band, Decor, LineView, Reveal, ViewContext, build_view};
+use super::format::{Format, FormatState};
 use super::frame::{self, Frame, Hit, HitKind, Hover, ShapeCache, TableStrip};
 use super::images::ImageStore;
 use super::layout::Fonts;
@@ -50,7 +51,7 @@ gpui::actions!(
         ToggleItalic,
         /// Turns the selection into a link.
         InsertLink,
-        /// Flips the checkbox on the caret's line.
+        /// Flips the checkbox on the caret's line, or turns plain lines into tasks.
         ToggleTask,
         /// Removes the caret's line.
         DeleteLine,
@@ -916,6 +917,42 @@ impl LiveEditorState {
     /// Replaces the selection with `text`, undoable.
     pub fn insert(&mut self, text: impl AsRef<str>, _window: &mut Window, cx: &mut Context<Self>) {
         self.replace_selection(text.as_ref(), Group::Single, cx);
+    }
+
+    /// Applies one formatting command through the same ops as the editor's
+    /// keys, recorded as one undoable edit with the selection, reveal and
+    /// reparse that any keyboard command gets.
+    pub fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let change = ops::apply_format(&self.text, self.selection, format);
+        self.apply(change, Group::Single, cx);
+    }
+
+    /// The block-level formatting of the caret's line (or the start of the
+    /// selection).
+    pub fn format_state(&self) -> FormatState {
+        super::format::format_state(&self.doc, self.selection.range())
+    }
+
+    /// Inserts a 2-column, 2-body-row table with a header row, leaving the
+    /// caret in the first header cell.
+    pub fn insert_table(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let change = ops::insert_table(&self.text, self.selection);
+        self.apply(change, Group::Single, cx);
+    }
+
+    /// Inserts a `> [!note]` callout with the caret on its content line.
+    pub fn insert_callout(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let change = ops::insert_callout(&self.text, self.selection);
+        self.apply(change, Group::Single, cx);
     }
 
     /// Sets the selection; offsets clamp to the text.
@@ -2294,8 +2331,7 @@ impl LiveEditorState {
     }
 
     pub(super) fn toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) {
-        let change = ops::toggle_wrap(&self.text, self.selection, "**");
-        self.apply(change, Group::Single, cx);
+        self.apply_format(Format::Bold, cx);
     }
 
     pub(super) fn toggle_italic(
@@ -2304,18 +2340,15 @@ impl LiveEditorState {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let change = ops::toggle_wrap(&self.text, self.selection, "*");
-        self.apply(change, Group::Single, cx);
+        self.apply_format(Format::Italic, cx);
     }
 
     pub(super) fn insert_link(&mut self, _: &InsertLink, _: &mut Window, cx: &mut Context<Self>) {
-        let change = ops::insert_link(&self.text, self.selection);
-        self.apply(change, Group::Single, cx);
+        self.apply_format(Format::Link, cx);
     }
 
     pub(super) fn toggle_task(&mut self, _: &ToggleTask, _: &mut Window, cx: &mut Context<Self>) {
-        let change = ops::toggle_task_line(&self.text, self.selection);
-        self.apply(change, Group::Single, cx);
+        self.apply_format(Format::Task, cx);
     }
 
     pub(super) fn delete_line(&mut self, _: &DeleteLine, _: &mut Window, cx: &mut Context<Self>) {

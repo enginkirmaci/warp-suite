@@ -14,8 +14,12 @@
 //!   multi-byte character
 //! - [`highlighter`] — a highlighter for a kit code editor that maps those
 //!   spans onto text styles, fading source markers on lines the caret is not on
-//! - [`apply`] — the toolbar's pure string ops (bold/italic/headings/lists/
-//!   links), plus [`live::toggle_task_at`] for the click-to-toggle task boxes
+//! - [`editor::format`] — the formatting vocabulary shared by a host's toolbar
+//!   and the editor's keys: [`Format`], [`FormatState`] and
+//!   [`LiveEditorState::apply_format`], with [`LiveEditorState::insert_table`]
+//!   and [`LiveEditorState::insert_callout`]; [`apply`] keeps the older pure
+//!   string ops for compatibility, plus [`live::toggle_task_at`] for the
+//!   click-to-toggle task boxes
 //! - [`renders_as_markdown`] — the guard for a surface fed untrusted text: asks
 //!   the parser whether GPUI's markdown `TextView` can lay the text out, so the
 //!   host falls back to plain prose instead of taking the window down
@@ -31,7 +35,8 @@ use std::collections::VecDeque;
 
 pub use editor::read_only_selection_text;
 pub use editor::{
-    CodeBlock, LiveColors, LiveEditor, LiveEditorEvent, LiveEditorState, MenuKeys, note_key,
+    CodeBlock, Format, FormatState, ListKind, LiveColors, LiveEditor, LiveEditorEvent,
+    LiveEditorState, MenuKeys, note_key,
 };
 pub use highlighter::{LIVE_LANGUAGE, live_highlighter_factory};
 pub use live::{MarkdownLiveKind, MarkdownLiveSpan, parse, parse_document, toggle_task_at};

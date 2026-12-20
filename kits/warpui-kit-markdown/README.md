@@ -12,9 +12,10 @@ Two ways in, sharing one parser:
 | Module | Contents |
 | --- | --- |
 | `editor` | The live editor: `LiveEditorState` (document, selection, undo, commands, find/replace) and the `LiveEditor` element |
+| `editor::format` | The formatting API: `Format`, `FormatState`, `ListKind` and `LiveEditorState::apply_format` / `format_state` / `insert_table` / `insert_callout` |
 | `live` | Pure parser: `parse_document` for the line and block model, `parse` for a flat span list, `toggle_task_at` — a deliberately line-based CommonMark subset plus the Obsidian flavor (wikilinks, tags, highlights, callouts, footnotes, frontmatter); splits only at ASCII syntax bytes, so byte ranges never land inside a multi-byte character |
 | `highlighter` | The `InputHighlighter` that maps spans onto editor text styles with caret-line marker fading; install via `live_highlighter_factory(caret)` |
-| `apply` | The toolbar's pure string ops: `markdown_apply` (bold/italic/strike/code/codeblock/link/h1–h3/bullet/task/numbered/quote/hr) |
+| `apply` | The older pure string ops (`markdown_apply`), kept for compatibility; new hosts use the editor's `Format` path |
 
 ## The live editor
 
@@ -57,6 +58,26 @@ an in-app view). `[[wikilinks]]` and relative targets arrive as
 **Colors.** Nothing is hardcoded to Obsidian. Text, accent, link, selection and caret come from the kit theme, which `warpui_kit_core::apply_kit_theme` fills from the live palette's accent, so a palette swap recolors the editor on the next frame. The fixed roles are palette tokens: `TEXT_FAINT` syntax, `DIFF_BG` code wells, `CHIP` inline code, the semantic hues for callouts.
 
 **Keys.** The editor's key context is `Input LiveEditor`, so movement, selection and clipboard keys are the kit's own bindings for each platform. The markdown ones (`secondary-b/i/k/l/d`, `secondary-shift-z`) bind themselves once per app in the `LiveEditor` context. Tab indents, Enter continues lists, typing `*`, `(`, `[` and friends auto-pairs or wraps the selection, Ctrl+F finds, Ctrl+H replaces. Both find keys work from the note and from the bar itself: its own fields bind Ctrl+H to the input's `Replace`, so the bar answers the chord before the field swallows it. The context menu carries those commands: Cut / Copy / Paste / Select all, then Bold / Italic / Link / Task / Delete line, each row printing the key the editor binds. A read-only host takes no focus for that surface, so it names the copy keys it answers for through `LiveEditor::menu_keys`; a host that binds none prints none.
+
+**Toolbar formatting.** A host's toolbar is a shell over the same commands the
+keys use, so undo, selection, reveal and reparsing behave identically:
+
+```rust
+use warpui_kit_markdown::Format;
+
+// click a format button: Ctrl+B and this call give the same edit
+editor.update(cx, |state, cx| state.apply_format(Format::H1, cx));
+// block formats start on an empty line and convert a non-empty one; pressing
+// the same one again toggles it off (Task flips the box instead)
+
+// active button state, from the caret's line (or the selection's start line)
+let state = editor.read(cx).format_state();
+let on = state.is_active(Format::H1); // heading, list, task, quote, code block
+
+// the insert menu's blocks
+editor.update(cx, |state, cx| state.insert_table(cx)); // 2 cols + 2 body rows + header
+editor.update(cx, |state, cx| state.insert_callout(cx)); // > [!note], caret on `> `
+```
 
 **Bold.** gpui's Linux text system only chooses among a family's static faces, so a family that is one variable font file (Adwaita Sans, for one) renders every weight as regular. `Fonts::new` detects that by resolving a bold face and comparing ids, and the painter then emboldens the text itself; a family with real faces is used as is.
 

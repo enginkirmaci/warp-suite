@@ -19,6 +19,7 @@ pub(crate) mod display;
 
 pub use display::note_key;
 pub(crate) mod element;
+pub mod format;
 pub(crate) mod frame;
 pub(crate) mod icons;
 pub(crate) mod images;
@@ -28,5 +29,6 @@ pub(crate) mod state;
 pub(crate) mod theme;
 
 pub use element::{LiveEditor, MenuKeys};
+pub use format::{Format, FormatState, ListKind};
 pub use state::{CodeBlock, LiveEditorEvent, LiveEditorState, read_only_selection_text};
 pub use theme::LiveColors;
