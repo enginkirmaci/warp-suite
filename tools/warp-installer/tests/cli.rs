@@ -217,3 +217,58 @@ fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
     let registry = fs::read_to_string(home.join(".warp/apps.json")).expect("registry");
     assert!(!registry.contains("\"warp-notes\""), "{registry}");
 }
+
+#[test]
+fn install_local_build_flags_are_validated() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+
+    let both = run(home, &["install", "--local", "--build", "--dry-run"]);
+    assert!(!both.status.success());
+    assert!(
+        text(&both).contains("pick --build or --dry-run"),
+        "{}",
+        text(&both)
+    );
+
+    let dirty = run(home, &["install", "--local", "--allow-dirty"]);
+    assert!(!dirty.status.success());
+    assert!(
+        text(&dirty).contains("--allow-dirty requires --build"),
+        "{}",
+        text(&dirty)
+    );
+
+    let outside = run(home, &["install", "--build"]);
+    assert!(!outside.status.success());
+    assert!(
+        text(&outside).contains("require --local"),
+        "{}",
+        text(&outside)
+    );
+}
+
+#[test]
+fn help_lists_common_workflow_examples() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = run(tmp.path(), &["--help"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let body = text(&output);
+    assert!(body.contains("Examples:"), "{body}");
+    for example in [
+        "warp-installer setup --check  # Check app links and setup state without changing anything.",
+        "warp-installer sync  # Fast-forward linked app checkouts on main.",
+        "warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.",
+        "warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.",
+        "warp-installer install --local --build  # Build and install all locally supported apps without archives.",
+        "warp-installer channel list  # Show configured channels, branches and allowed platforms.",
+        "warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.",
+        "warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.",
+        "warp-installer update --channel team  # Install team artifacts that differ from the installed state.",
+    ] {
+        assert!(
+            body.contains(example),
+            "missing `{example}` in help:\n{body}"
+        );
+    }
+}

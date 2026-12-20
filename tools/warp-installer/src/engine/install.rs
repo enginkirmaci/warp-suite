@@ -3,6 +3,7 @@
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use warpui_kit_platform::{paths, registry};
 use super::config::{App, Suite};
 use super::git::{remove_file_if_exists, short_head};
 use super::package;
-use super::support::{copy_file, copy_tree, digest_of_file, host_platform, walk_files, write_text};
+use super::support::{copy_file, copy_tree, host_platform, sha256_hex, walk_files, write_text};
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const BUNDLE_STATE_SCHEMA_VERSION: u32 = 1;
@@ -218,6 +219,18 @@ pub fn install_archive(
         other => bail!("unsupported payload format `{other}`"),
     }
     let payload = package::payload_root(&extracted)?;
+    install_payload_dir(&payload, info, previous, registry_path, roots)
+}
+
+/// Install a payload directory already staged by a build. This is the
+/// archive-free path used by local development builds.
+fn install_payload_dir(
+    payload: &Path,
+    info: &PayloadInfo<'_>,
+    previous: Option<&InstalledApp>,
+    registry_path: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<InstalledApp> {
     for bin in info.bins {
         let path = if info.platform == "windows-x64" {
             payload.join(bin)
@@ -229,9 +242,9 @@ pub fn install_archive(
         }
     }
     let (executable, files) = if info.platform == "windows-x64" {
-        install_windows(&payload, info, roots, registry_path)?
+        install_windows(payload, info, roots, registry_path)?
     } else if info.platform == "linux-x64" {
-        install_linux(&payload, info, roots, registry_path)?
+        install_linux(payload, info, roots, registry_path)?
     } else {
         bail!("unsupported install platform `{}`", info.platform);
     };
@@ -293,6 +306,23 @@ fn payload_bins(payload: &Path, platform: &str) -> anyhow::Result<Vec<String>> {
     Ok(bins)
 }
 
+fn digest_of_payload(root: &Path) -> anyhow::Result<String> {
+    let mut hasher = Sha256::new();
+    for relative in walk_files(root, &[])? {
+        let relative_text = relative.to_string_lossy().replace('\\', "/");
+        hasher.update((relative_text.len() as u64).to_le_bytes());
+        hasher.update(relative_text.as_bytes());
+        let path = root.join(&relative);
+        let data = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        hasher.update((data.len() as u64).to_le_bytes());
+        hasher.update(&data);
+    }
+    Ok(format!(
+        "sha256:{}",
+        sha256_hex(hasher.finalize().as_slice())
+    ))
+}
+
 fn payload_gui_bin(app: &App, bins: &[String], platform: &str) -> anyhow::Result<String> {
     let suffix = if platform == "windows-x64" {
         ".exe"
@@ -339,6 +369,7 @@ pub fn install_local(
     let dist_root = root.join("dist").join(platform);
     let mut state = load_state(state_path)?;
     let mut summary = LocalInstallSummary::default();
+    let mut available = 0usize;
 
     for app in selected {
         if !app.supports(platform) {
@@ -358,14 +389,15 @@ pub fn install_local(
             .or_else(|| archive_name.strip_suffix(".tar.gz"))
             .unwrap_or(&archive_name);
         let out_dir = dist_root.join(&app.name);
-        let archive = out_dir.join(&archive_name);
         let payload_dir = out_dir.join(payload_name);
-        if !archive.is_file() || !payload_dir.is_dir() {
+        if !payload_dir.is_dir() {
             if explicit {
                 bail!(
-                    "no local build for {} at {}; run `warp-installer build --app {}` first",
+                    "no local build for {} at {}; run `warp-installer build --app {}` or \
+                     `warp-installer install --local --build --app {}` first",
                     app.name,
-                    archive.display(),
+                    out_dir.display(),
+                    app.name,
                     app.name
                 );
             }
@@ -377,6 +409,7 @@ pub fn install_local(
             summary.skipped.push(app.name.clone());
             continue;
         }
+        available += 1;
         let previous = state.apps.get(&app.name).cloned();
         if let Some(existing) = &previous
             && existing.channel != "local"
@@ -389,6 +422,36 @@ pub fn install_local(
                 app.name
             );
         }
+        let bins = payload_bins(&payload_dir, platform)?;
+        let gui_bin = payload_gui_bin(app, &bins, platform)?;
+        let format = "dir";
+        let digest = digest_of_payload(&payload_dir)?;
+        let commit = short_head(&app.dir).unwrap_or_else(|| "unknown".to_string());
+        let unchanged = previous.as_ref().is_some_and(|existing| {
+            existing.channel == "local"
+                && existing.platform == platform
+                && existing.version == version
+                && existing.format == format
+                && existing.digest == digest
+                && registry::is_executable(&existing.executable)
+        });
+        if unchanged {
+            if let Some(existing) = previous.as_ref()
+                && existing.commit != commit
+                && !dry_run
+            {
+                let mut refreshed = existing.clone();
+                refreshed.commit = commit.clone();
+                state.apps.insert(app.name.clone(), refreshed);
+                save_state(state_path, &state)?;
+            }
+            println!(
+                "skip         {}: already up to date at {} [local]",
+                app.name, version
+            );
+            summary.skipped.push(app.name.clone());
+            continue;
+        }
         let updating = previous.is_some();
         let action = if updating { "update" } else { "install" };
         if dry_run {
@@ -400,12 +463,6 @@ pub fn install_local(
             }
             continue;
         }
-
-        let bins = payload_bins(&payload_dir, platform)?;
-        let gui_bin = payload_gui_bin(app, &bins, platform)?;
-        let format = package::archive_format(platform)?;
-        let digest = digest_of_file(&archive)?;
-        let commit = short_head(&app.dir).unwrap_or_else(|| "unknown".to_string());
         let display_name = app.display_name();
         let payload = PayloadInfo {
             app_id: &app.name,
@@ -419,9 +476,14 @@ pub fn install_local(
             display_name: &display_name,
             channel: "local",
         };
-        let mut installed =
-            install_archive(&archive, &payload, previous.as_ref(), registry_path, roots)
-                .with_context(|| format!("install {} from {}", app.name, archive.display()))?;
+        let mut installed = install_payload_dir(
+            &payload_dir,
+            &payload,
+            previous.as_ref(),
+            registry_path,
+            roots,
+        )
+        .with_context(|| format!("install {} from {}", app.name, payload_dir.display()))?;
         installed.mode = "local".to_string();
         state.apps.insert(app.name.clone(), installed);
         save_state(state_path, &state)?;
@@ -434,9 +496,10 @@ pub fn install_local(
         }
     }
 
-    if summary.installed.is_empty() && summary.updated.is_empty() {
+    if available == 0 {
         bail!(
-            "no local builds found for {platform} under {}; run `warp-installer build` first",
+            "no local builds found for {platform} under {}; run `warp-installer build` or \
+             `warp-installer install --local --build` first",
             dist_root.display()
         );
     }
@@ -1245,6 +1308,101 @@ mod tests {
                 .apps
                 .contains_key("warp-demo")
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn installs_a_suite_local_payload_without_an_archive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("suite");
+        let app_dir = root.join("apps/warp-demo");
+        fs::create_dir_all(&app_dir).expect("mkdir app");
+        fs::write(
+            root.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n\
+             [apps.warp-demo]\nrepo = \"example/warp-demo\"\ntag = \"v0.1.0\"\n",
+        )
+        .expect("suite");
+        fs::write(
+            app_dir.join("app.toml"),
+            "[app]\npackage = \"warp-demo\"\ndisplay_name = \"Warp Demo\"\n",
+        )
+        .expect("app");
+        fs::write(app_dir.join("version.toml"), "version = \"0.1.0\"\n").expect("version");
+
+        let out_dir = root.join("dist/linux-x64/warp-demo");
+        let payload = out_dir.join("warp-demo-0.1.0-linux");
+        fs::create_dir_all(payload.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(payload.join("applications")).expect("mkdir applications");
+        fs::write(payload.join("bin/warp-demo"), "#!/bin/sh\necho demo\n").expect("binary");
+        fs::write(
+            payload.join("applications/warp-demo.desktop"),
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-demo\n",
+        )
+        .expect("desktop");
+        fs::write(payload.join("LICENSE"), "license").expect("license");
+
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let state_path = tmp.path().join("state.json");
+        let summary = install_local(
+            &root,
+            &["warp-demo".to_string()],
+            false,
+            &registry_path,
+            &roots,
+            &state_path,
+        )
+        .expect("install local payload");
+        assert_eq!(summary.installed, vec!["warp-demo"]);
+
+        let state = load_state(&state_path).expect("state");
+        let installed = state.apps.get("warp-demo").expect("local app");
+        assert_eq!(installed.channel, "local");
+        assert_eq!(installed.mode, "local");
+        assert_eq!(installed.format, "dir");
+        assert!(
+            installed.digest.starts_with("sha256:"),
+            "{}",
+            installed.digest
+        );
+        assert!(roots.bin_root.join("warp-demo").is_file());
+
+        let repeat = install_local(
+            &root,
+            &["warp-demo".to_string()],
+            false,
+            &registry_path,
+            &roots,
+            &state_path,
+        )
+        .expect("repeat local install");
+        assert!(repeat.installed.is_empty(), "{repeat:?}");
+        assert!(repeat.updated.is_empty(), "{repeat:?}");
+        assert_eq!(repeat.skipped, vec!["warp-demo"]);
+
+        fs::write(payload.join("bin/warp-demo"), "#!/bin/sh\necho changed\n")
+            .expect("change binary");
+        let changed = install_local(
+            &root,
+            &["warp-demo".to_string()],
+            false,
+            &registry_path,
+            &roots,
+            &state_path,
+        )
+        .expect("changed local install");
+        assert!(changed.installed.is_empty(), "{changed:?}");
+        assert_eq!(changed.updated, vec!["warp-demo"]);
+        assert!(changed.skipped.is_empty(), "{changed:?}");
+        let state = load_state(&state_path).expect("state");
+        let updated = state.apps.get("warp-demo").expect("local app");
+        assert_ne!(updated.digest, installed.digest);
     }
 
     #[test]

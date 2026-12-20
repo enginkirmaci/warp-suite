@@ -56,6 +56,22 @@ pub struct PackageInfo {
     pub kit: Option<String>,
 }
 
+/// A staged payload that has not been archived. Local development installs use
+/// this to skip creating a `.tar.gz`/`.zip` for every build.
+#[derive(Clone, Debug)]
+pub struct BuiltPayload {
+    pub app_id: String,
+    pub version: String,
+    pub commit: String,
+    pub display_name: String,
+    pub platform: String,
+    pub payload_dir: PathBuf,
+    pub bins: Vec<String>,
+    pub gui_bin: String,
+    pub fingerprint: String,
+    pub kit: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
@@ -373,13 +389,11 @@ fn hex(digest: impl AsRef<[u8]>) -> String {
     text
 }
 
-/// Build one app in the suite workspace. The payload and archive are written
-/// under `dist/<platform>/<app>/`.
-pub fn build_suite_app(
-    suite: &Suite,
-    app: &App,
+fn prepare_suite_build<'a>(
+    suite: &'a Suite,
+    app: &'a App,
     options: &BuildOptions,
-) -> anyhow::Result<PackageInfo> {
+) -> anyhow::Result<(BuildInput<'a>, CargoInfo)> {
     if !app.dir.join("Cargo.toml").is_file() {
         bail!("app checkout is missing at {}", app.dir.display());
     }
@@ -393,7 +407,7 @@ pub fn build_suite_app(
     }
     let facts = facts::facts_for(&dir)?;
     let (cargo, _) = cargo_package(&suite.root, app.package(), false)?;
-    build_app(
+    Ok((
         BuildInput {
             app_id: app.app_id(),
             package: app.package(),
@@ -408,7 +422,29 @@ pub fn build_suite_app(
             fingerprint,
         },
         cargo,
-    )
+    ))
+}
+
+/// Build one app in the suite workspace. The payload and archive are written
+/// under `dist/<platform>/<app>/`.
+pub fn build_suite_app(
+    suite: &Suite,
+    app: &App,
+    options: &BuildOptions,
+) -> anyhow::Result<PackageInfo> {
+    let (input, cargo) = prepare_suite_build(suite, app, options)?;
+    build_app(input, cargo)
+}
+
+/// Build one app in the suite workspace without creating its release archive.
+/// Local development installs consume the staged payload directly.
+pub fn build_suite_payload(
+    suite: &Suite,
+    app: &App,
+    options: &BuildOptions,
+) -> anyhow::Result<BuiltPayload> {
+    let (input, cargo) = prepare_suite_build(suite, app, options)?;
+    build_payload(input, cargo)
 }
 
 /// Build an app in its own repository, as the app release workflow does.
@@ -465,7 +501,7 @@ struct BuildInput<'a> {
     fingerprint: SourceFingerprint,
 }
 
-fn build_app(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<PackageInfo> {
+fn build_payload(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<BuiltPayload> {
     let platform = host_platform();
     let supported = match platform {
         "windows-x64" => !input.manifest.windows_skip,
@@ -565,32 +601,70 @@ fn build_app(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<PackageI
         )?;
     }
 
-    let archive = out_dir.join(&archive_name);
-    if platform == "windows-x64" {
-        package::create_zip(&payload_dir, &archive)?;
-    } else {
-        package::create_tar_gz(&payload_dir, &payload_name, &archive)?;
-    }
-    let digest = digest_of_file(&archive)?;
-    let size = fs::metadata(&archive)
-        .with_context(|| format!("stat {}", archive.display()))?
-        .len();
-    Ok(PackageInfo {
+    Ok(BuiltPayload {
         app_id: input.app_id.to_string(),
         version: input.version,
         commit: input.fingerprint.commit,
         display_name: input.display_name,
         platform: platform.to_string(),
-        format: package::archive_format(platform)?.to_string(),
+        payload_dir,
+        bins: bin_files,
+        gui_bin: gui_file,
+        fingerprint: input.fingerprint.value,
+        kit: input.kit,
+    })
+}
+
+fn build_app(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<PackageInfo> {
+    let BuiltPayload {
+        app_id,
+        version,
+        commit,
+        display_name,
+        platform,
+        payload_dir,
+        bins,
+        gui_bin,
+        fingerprint,
+        kit,
+    } = build_payload(input, cargo)?;
+    let out_dir = payload_dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no output directory", payload_dir.display()))?;
+    let archive_name = package::archive_name(&app_id, &version, &platform)?;
+    let payload_name = payload_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!("{} has no payload directory name", payload_dir.display())
+        })?;
+    let archive = out_dir.join(&archive_name);
+    if platform == "windows-x64" {
+        package::create_zip(&payload_dir, &archive)?;
+    } else {
+        package::create_tar_gz(&payload_dir, payload_name, &archive)?;
+    }
+    let digest = digest_of_file(&archive)?;
+    let size = fs::metadata(&archive)
+        .with_context(|| format!("stat {}", archive.display()))?
+        .len();
+    let format = package::archive_format(&platform)?.to_string();
+    Ok(PackageInfo {
+        app_id,
+        version,
+        commit,
+        display_name,
+        platform,
+        format,
         archive_name,
         archive,
         payload_dir,
         size,
         digest,
-        bins: bin_files,
-        gui_bin: gui_file,
-        fingerprint: input.fingerprint.value,
-        kit: input.kit,
+        bins,
+        gui_bin,
+        fingerprint,
+        kit,
     })
 }
 

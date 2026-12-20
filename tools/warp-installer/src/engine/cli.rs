@@ -37,8 +37,8 @@ warp-installer engine commands:
         fetch only artifacts whose digest differs from the installed state and install them
   install [--bundle DIR]
         install an extracted combined suite bundle for the current user
-  install --local [--root DIR] [--app NAME]... [--dry-run]
-        install locally built suite apps from dist/<platform>/<app>/
+  install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run]
+        install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
   uninstall [--app NAME]... | --all
         remove channel- or locally-installed apps and their recorded files
   uninstall --bundle
@@ -49,6 +49,17 @@ warp-installer engine commands:
         assemble the combined suite from pinned app releases without rebuilding them
   kit build
         write the kit source snapshot, fact file and checksums under dist/kits/
+
+Examples:
+  warp-installer setup --check  # Check app links and setup state without changing anything.
+  warp-installer sync  # Fast-forward linked app checkouts on main.
+  warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.
+  warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.
+  warp-installer install --local --build  # Build and install all locally supported apps without archives.
+  warp-installer channel list  # Show configured channels, branches and allowed platforms.
+  warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
+  warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
+  warp-installer update --channel team  # Install team artifacts that differ from the installed state.
 "
 }
 
@@ -339,6 +350,14 @@ fn print_package(info: &build::PackageInfo) {
         info.app_id, info.version, info.platform
     );
     println!("  archive    {} ({})", info.archive.display(), info.digest);
+}
+
+fn print_payload(info: &build::BuiltPayload) {
+    println!(
+        "built        {}: {} [{}]",
+        info.app_id, info.version, info.platform
+    );
+    println!("  payload    {}", info.payload_dir.display());
 }
 
 fn channel_command(args: &[String]) -> anyhow::Result<()> {
@@ -673,6 +692,8 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     let mut apps = Vec::new();
     let mut root = None;
     let mut dry_run = false;
+    let mut build_local = false;
+    let mut allow_dirty = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -683,6 +704,8 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
             "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
             "--dry-run" => dry_run = true,
+            "--build" => build_local = true,
+            "--allow-dirty" => allow_dirty = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -695,6 +718,12 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         if bundle.is_some() {
             bail!("pick --bundle or --local, not both");
         }
+        if build_local && dry_run {
+            bail!("pick --build or --dry-run, not both");
+        }
+        if allow_dirty && !build_local {
+            bail!("--allow-dirty requires --build");
+        }
         if !install::load_bundle_state(&install::bundle_state_file())?
             .apps
             .is_empty()
@@ -705,6 +734,9 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             );
         }
         let root = suite_root(root.as_deref())?;
+        if build_local {
+            build_local_apps(&root, &apps)?;
+        }
         let summary = install::install_local(
             &root,
             &apps,
@@ -721,8 +753,8 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         );
         return Ok(());
     }
-    if !apps.is_empty() || root.is_some() || dry_run {
-        bail!("--app, --root and --dry-run require --local");
+    if !apps.is_empty() || root.is_some() || dry_run || build_local || allow_dirty {
+        bail!("--app, --root, --dry-run, --build and --allow-dirty require --local");
     }
     if let Some((name, _)) = install::load_state(&install::state_file())?
         .apps
@@ -746,6 +778,34 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         state.files.len(),
         state.apps.len()
     );
+    Ok(())
+}
+
+fn build_local_apps(root: &Path, apps: &[String]) -> anyhow::Result<()> {
+    let suite = Suite::load(root)?;
+    let platform = host_platform();
+    let explicit = !apps.is_empty();
+    let selected = suite.select(apps)?;
+    let options = BuildOptions {
+        require_clean: false,
+    };
+    let mut built = 0usize;
+    for app in selected {
+        if !app.supports(platform) {
+            if explicit {
+                bail!("{} does not support {platform}", app.name);
+            }
+            println!("skip         {}: not built for {platform}", app.name);
+            continue;
+        }
+        let info = build::build_suite_payload(&suite, app, &options)
+            .with_context(|| format!("build {}", app.name))?;
+        print_payload(&info);
+        built += 1;
+    }
+    if built == 0 && !explicit {
+        bail!("no apps support {platform}");
+    }
     Ok(())
 }
 

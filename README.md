@@ -298,15 +298,26 @@ warp-installer install --local --app warp-notes
 
 # Or install every app that has a matching local build:
 warp-installer install --local
+
+# Build and install in one command (uncommitted dev trees allowed):
+warp-installer install --local --build --app warp-notes
+warp-installer install --local --build
 ```
 
-`install --local` reads the archive for the current app version, copies the
-binaries, desktop entries, icons and `share/` payload into `~/.local`, records
+`install --local` reads the current app version's staged payload directory,
+copies the binaries, desktop entries, icons and `share/` payload into `~/.local`, records
 `LICENSE`/`NOTICE` under `~/.local/share/doc/<app>/`, registers the apps and
-records them in the installed state with channel `local`. `--dry-run` previews,
-`--app NAME` narrows the selection, and `--root DIR` points at another suite
-checkout. The apps can then be launched from the menu or `~/.local/bin`; remove
-them with `warp-installer uninstall --app <app>` or `uninstall --all`.
+records them in the installed state with channel `local`. Re-running it skips
+apps whose payload digest matches the installed state, and reports `updated`
+only when the payload changes. `--dry-run` previews, `--app NAME` narrows the
+selection, and `--root DIR` points at another suite checkout. The apps can then
+be launched from the menu or `~/.local/bin`; remove them with
+`warp-installer uninstall --app <app>` or `uninstall --all`.
+`--build` builds the selected apps before installing them, allows uncommitted
+dev trees by default, and skips the `.tar.gz`/`.zip` archive step. Plain
+`warp-installer build` still writes archives for channel and release use and
+requires a clean tree unless `--allow-dirty` is passed. `--build` and `--dry-run`
+are mutually exclusive.
 
 Local installs are separate from the combined bundle. Uninstall a combined
 bundle (`warp-installer uninstall --bundle`) before using `install --local`; an
@@ -353,7 +364,7 @@ fingerprint; the combined suite assembler never runs cargo.
 | `scripts/meta/` | manifest, version, pin, documentation, naming and icon checks used by suite CI |
 | `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` |
 | `kits/` | the seven `warpui-kit-*` crates |
-| `tools/warp-installer/` | the `warp-installer` engine: registry commands and the delivery engine (`setup`, `sync`, `build`, `channel`, `update`, `install`, `uninstall`, `status`, `suite assemble`, `kit build`) |
+| [tools/warp-installer/](tools/warp-installer/README.md) | the `warp-installer` engine: registry commands and the delivery engine (`setup`, `sync`, `build`, `channel`, `update`, `install`, `uninstall`, `status`, `suite assemble`, `kit build`); command examples in its README |
 | `.github/workflows/app-ci.yml` | reusable app CI gate |
 | `.github/workflows/app-release.yml` | reusable app release (standalone engine build, one `SHA256SUMS`, GitHub release) |
 | `.github/workflows/suite-release.yml` | combined suite release: pinned app releases plus engine `suite assemble` |

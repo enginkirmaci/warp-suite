@@ -126,6 +126,7 @@ warp-installer build --app warp-notes                 # suite-local build + pack
 warp-installer build --changed                        # only apps whose fingerprint changed
 warp-installer build --standalone --root ../warp-notes  # app-repo release build
 warp-installer install --local --app warp-notes        # install a built app into ~/.local
+warp-installer install --local --build --app warp-notes  # build + install in one go (dirty allowed)
 warp-installer register --bundle .build/target/release   # local app-to-app launches
 warp-installer kit build                               # kit snapshot in dist/kits/
 warp-installer status
@@ -168,6 +169,12 @@ Use `--app NAME` for one app, `--root DIR` from outside the suite, or
 before installing its local build. Remove local apps with
 `warp-installer uninstall --app <app>` or `--all`. Standalone
 `build --standalone` output under an app's own `dist/` is not picked up.
+Add `--build` to build the selected apps first; it allows uncommitted dev trees
+by default and builds payloads without the release archive step. Plain
+`warp-installer build` still writes the tar.gz/zip for channel and release use
+and needs `--allow-dirty` for a dirty tree. `--build` cannot be combined with
+`--dry-run`. An app whose payload digest is unchanged from the recorded install
+is skipped instead of reported as updated.
 
 ## Team machine (channel consumer)
 
