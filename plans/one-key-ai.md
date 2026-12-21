@@ -2,7 +2,9 @@
 
 Status: **in progress** (approved 2026-12-21; Slice 1 implemented in the kit
 and Notes, Slice 2 implemented in Flow; real-Agent synthetic prompt spot-check
-passed; release pins and the two-week usage tally are pending).
+passed; `kits-v0.2.222` published and both app pins moved; Notes v0.1.67
+release tagged; Flow's Explain source awaits owner triage of its dirty tree;
+the two-week usage tally is pending).
 Source:
 [`docs/ideas/one-key-ai.md`](../docs/ideas/one-key-ai.md). This plan turns the
 approved MVP into an implementation sequence. Decisions are in
@@ -505,8 +507,7 @@ run on the owner's machine.
 
 ### Slice 3 — Suite contract, release and usage gate
 
-- [ ] **S3.1 Contract docs (README bullet and the old-plan correction landed;
-  glossary still optional).** Add the inline-AI bullet to
+- [x] **S3.1 Contract docs.** Add the inline-AI bullet to
   `README.md#cross-app-contracts`: Agent is the only engine; one-key actions use
   the kit runner; protocol-4 `run-prompt`, `general`, `background: true`,
   idempotency, no session/harness/model override; no GUI; passive availability
@@ -516,12 +517,13 @@ run on the owner's machine.
   inline-preview rule) so two proposals do not give different instructions.
   Add the vocabulary ("inline action" / one-key action) to the glossary if it
   lands in the docs.
-- [ ] **S3.2 Pins and release.** Kit changes move the kit crates; Notes and Flow
+- [x] **S3.2 Pins and release.** Kit changes move the kit crates; Notes and Flow
   update their kit pins when they take `ai_action`; `suite.toml` moves the pins
-  together. The Notes pin is still the old `kits-v0.2.203` until the suite
-  publishes the kit tag containing `ai_action`. No door protocol bump, no new
-  per-user file, no schema or settings change. Run the suite's
-  docs/manifest/icon checks if the pins/manifests move.
+  together. `kits-v0.2.222` is published; Notes and Flow pin it; Notes v0.1.67
+  is tagged and released. Flow's app release waits for the owner to separate
+  its Explain source from unrelated dirty work. No door protocol bump, no new
+  per-user file, no schema or settings change. The suite's
+  docs/manifest/icon/pin checks pass.
 - [ ] **S3.3 Usage gate (two weeks; instrumentation landed).** Each app writes
   one contentless tracing line per terminal outcome to its existing log — action id, outcome
   (`completed`/`cancelled`/`error`), and duration; no prompt, answer, context
