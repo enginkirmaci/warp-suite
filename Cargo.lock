@@ -8497,6 +8497,7 @@ name = "warp-installer"
 version = "0.2.219"
 dependencies = [
  "anyhow",
+ "dunce",
  "flate2",
  "serde",
  "serde_json",

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::facts;
-use super::support::host_platform;
+use super::support::{canonicalize, host_platform};
 
 pub const SUITE_FILE: &str = "suite.toml";
 
@@ -289,8 +289,7 @@ fn title_case(value: &str) -> String {
 
 /// Find the warp-suite checkout that owns the current directory.
 pub fn find_suite_root(start: &Path) -> anyhow::Result<PathBuf> {
-    let start =
-        std::fs::canonicalize(start).with_context(|| format!("resolve {}", start.display()))?;
+    let start = canonicalize(start).with_context(|| format!("resolve {}", start.display()))?;
     for ancestor in start.ancestors() {
         if ancestor.join(SUITE_FILE).is_file() && ancestor.join("Cargo.toml").is_file() {
             return Ok(ancestor.to_path_buf());

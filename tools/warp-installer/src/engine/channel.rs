@@ -699,7 +699,7 @@ fn app_checkout_ready(app: &super::config::App) -> Result<bool, String> {
     if !app.dir.join("Cargo.toml").is_file() {
         return Err(format!("checkout missing at {}", app.dir.display()));
     }
-    let dir = fs::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
+    let dir = support::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
     if !git::is_repo(&dir) {
         return Err(format!("{} is not a git checkout", dir.display()));
     }

@@ -6,7 +6,7 @@ use std::process::Command;
 
 use super::config::Suite;
 use super::git::{self, SyncOutcome, SyncStatus};
-use super::support::{output_of, require_success, text_of, write_text};
+use super::support::{canonicalize, output_of, require_success, text_of, write_text};
 
 #[derive(Clone, Debug)]
 pub struct SetupOptions {
@@ -22,8 +22,8 @@ pub struct SetupOptions {
 pub fn setup(root: &Path, options: &SetupOptions) -> anyhow::Result<()> {
     validate_toolchain(root)?;
     let suite = Suite::load(root)?;
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let source = std::fs::canonicalize(&options.source).unwrap_or_else(|_| options.source.clone());
+    let root = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let source = canonicalize(&options.source).unwrap_or_else(|_| options.source.clone());
     let shared_target = shared_target(&root);
     let mut errors = 0_u32;
 
@@ -163,7 +163,7 @@ fn validate_toolchain(root: &Path) -> anyhow::Result<()> {
 
 fn shared_target(root: &Path) -> PathBuf {
     let configured = root.join(".build").join("target");
-    std::fs::canonicalize(&configured).unwrap_or(configured)
+    canonicalize(&configured).unwrap_or(configured)
 }
 
 /// Make `apps/<name>` a directory link to the checkout.
@@ -346,7 +346,7 @@ pub fn sync_apps(
             });
             continue;
         }
-        let dir = std::fs::canonicalize(link).unwrap_or_else(|_| link.clone());
+        let dir = canonicalize(link).unwrap_or_else(|_| link.clone());
         let outcome = git::sync_checkout(&dir, check, dry_run);
         results.push(AppSync {
             name: app.name.clone(),
@@ -420,18 +420,83 @@ mod tests {
         let link = root.join("apps/demo");
         assert!(link.is_symlink());
         assert_eq!(
-            fs::canonicalize(&link).expect("link target"),
-            fs::canonicalize(&checkout).expect("checkout")
+            canonicalize(&link).expect("link target"),
+            canonicalize(&checkout).expect("checkout")
         );
         let target = checkout.join("target");
         assert!(target.is_symlink());
         assert_eq!(
-            fs::canonicalize(&target).expect("target link"),
-            fs::canonicalize(root.join(".build/target")).expect("shared target")
+            canonicalize(&target).expect("target link"),
+            canonicalize(&root.join(".build/target")).expect("shared target")
         );
         let kit_config = fs::read_to_string(checkout.join(".cargo/config.toml")).expect("config");
         assert!(kit_config.contains("kits/k1"), "{kit_config}");
         // A second run is a no-op and remains healthy.
+        setup(&root, &options).expect("second setup");
+    }
+
+    #[test]
+    fn setup_clones_a_missing_app_into_an_existing_empty_checkout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origins/demo");
+        fs::create_dir_all(&origin).expect("origin");
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            command.arg("-C").arg(&origin).args(args);
+            require_success(output_of(command, "git").expect("run git"), "git").expect("git");
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(
+            origin.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        git(&["add", "Cargo.toml"]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        let spec = if cfg!(windows) {
+            format!("file:///{}", origin.to_string_lossy().replace('\\', "/"))
+        } else {
+            origin.to_string_lossy().into_owned()
+        };
+
+        let source = tmp.path().join("Developments");
+        let root = source.join("warp-suite");
+        let checkout = source.join("demo");
+        write(&root.join("Cargo.toml"), "[workspace]\n");
+        write(
+            &root.join("suite.toml"),
+            &format!(
+                "[suite]\nversion = \"0.1.0\"\n[apps.demo]\nrepo = \"{spec}\"\ntag = \"v0.1.0\"\n"
+            ),
+        );
+        write(
+            &root.join("kits/k1/Cargo.toml"),
+            "[package]\nname = \"k1\"\n",
+        );
+        // Git clones into an existing empty directory, and setup should use it.
+        fs::create_dir_all(&checkout).expect("empty checkout");
+        let options = SetupOptions {
+            source: source.clone(),
+            check: false,
+            dry_run: false,
+            clone_missing: true,
+            replace_target: false,
+        };
+
+        setup(&root, &options).expect("setup");
+
+        assert!(checkout.join("Cargo.toml").is_file());
+        assert!(checkout.join(".git").is_dir());
+        assert!(root.join("apps/demo").is_dir());
+        assert!(checkout.join("target").exists());
+        let kit_config = fs::read_to_string(checkout.join(".cargo/config.toml")).expect("config");
+        assert!(
+            !kit_config.contains(r"\\?\"),
+            "verbatim path in {kit_config}"
+        );
         setup(&root, &options).expect("second setup");
     }
 }

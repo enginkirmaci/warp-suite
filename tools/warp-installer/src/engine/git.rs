@@ -6,7 +6,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::support::{output_of, require_success, text_of};
+use super::support::{canonicalize, output_of, require_success, text_of};
 
 pub fn git(dir: &Path, args: &[&str]) -> anyhow::Result<Output> {
     let mut command = Command::new("git");
@@ -189,8 +189,15 @@ pub fn repo_url(spec: &str) -> String {
 
 /// Clone a suite app checkout into `dest`. The parent directory is created.
 pub fn clone_repo(spec: &str, dest: &Path) -> anyhow::Result<()> {
-    if dest.exists() {
-        bail!("{} already exists", dest.display());
+    match std::fs::read_dir(dest) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                bail!("{} already exists and is not empty", dest.display());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) if dest.is_file() => bail!("{} already exists", dest.display()),
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", dest.display())),
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -198,7 +205,7 @@ pub fn clone_repo(spec: &str, dest: &Path) -> anyhow::Result<()> {
     let mut command = Command::new("git");
     command
         .args(["clone", "--quiet", &repo_url(spec)])
-        .arg(dest);
+        .arg(dunce::simplified(dest));
     let output = output_of(command, "git clone")?;
     require_success(output, "git clone")?;
     Ok(())
@@ -206,10 +213,10 @@ pub fn clone_repo(spec: &str, dest: &Path) -> anyhow::Result<()> {
 
 /// Whether `link` (a symlink or a Windows junction) resolves to `target`.
 pub fn link_points_to(link: &Path, target: &Path) -> bool {
-    let Ok(link_target) = std::fs::canonicalize(link) else {
+    let Ok(link_target) = canonicalize(link) else {
         return false;
     };
-    let Ok(target) = std::fs::canonicalize(target) else {
+    let Ok(target) = canonicalize(target) else {
         return false;
     };
     link_target == target
@@ -361,6 +368,14 @@ mod tests {
         head(path).expect("head")
     }
 
+    fn local_repo_spec(repo: &Path) -> String {
+        if cfg!(windows) {
+            format!("file:///{}", repo.to_string_lossy().replace('\\', "/"))
+        } else {
+            repo.to_string_lossy().into_owned()
+        }
+    }
+
     #[test]
     fn sync_fast_forwards_from_a_bare_origin() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -448,5 +463,55 @@ mod tests {
             repo_url("git@example.com:a/b.git"),
             "git@example.com:a/b.git"
         );
+    }
+
+    #[test]
+    fn clone_repo_accepts_an_existing_empty_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin");
+        init_repo(&origin);
+        commit(&origin, "Cargo.toml", "[package]\nname = \"demo\"\n");
+        let dest = tmp.path().join("empty-checkout");
+        fs::create_dir(&dest).expect("empty checkout");
+
+        clone_repo(&local_repo_spec(&origin), &dest).expect("clone into empty directory");
+
+        assert!(dest.join("Cargo.toml").is_file());
+        assert!(dest.join(".git").is_dir());
+    }
+
+    #[test]
+    fn clone_repo_refuses_a_non_empty_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin");
+        init_repo(&origin);
+        commit(&origin, "Cargo.toml", "[package]\nname = \"demo\"\n");
+        let dest = tmp.path().join("occupied");
+        fs::create_dir(&dest).expect("occupied directory");
+        fs::write(dest.join("keep.txt"), "mine").expect("existing file");
+
+        let error = clone_repo(&local_repo_spec(&origin), &dest).expect_err("must refuse");
+
+        assert!(error.to_string().contains("not empty"), "{error:#}");
+        assert_eq!(
+            fs::read_to_string(dest.join("keep.txt")).expect("existing file"),
+            "mine"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clone_repo_accepts_a_verbatim_destination() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin");
+        init_repo(&origin);
+        commit(&origin, "Cargo.toml", "[package]\nname = \"demo\"\n");
+        let dest = tmp.path().join("verbatim-checkout");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", dest.display()));
+
+        clone_repo(&local_repo_spec(&origin), &verbatim).expect("clone into verbatim path");
+
+        assert!(dest.join("Cargo.toml").is_file());
+        assert!(dest.join(".git").is_dir());
     }
 }

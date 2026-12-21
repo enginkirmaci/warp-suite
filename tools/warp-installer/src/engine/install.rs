@@ -15,7 +15,9 @@ use warpui_kit_platform::{paths, registry};
 use super::config::{App, Suite};
 use super::git::{remove_file_if_exists, short_head};
 use super::package;
-use super::support::{copy_file, copy_tree, host_platform, sha256_hex, walk_files, write_text};
+use super::support::{
+    canonicalize, copy_file, copy_tree, host_platform, sha256_hex, walk_files, write_text,
+};
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const BUNDLE_STATE_SCHEMA_VERSION: u32 = 1;
@@ -1074,7 +1076,7 @@ fn replace_directory(source: &Path, destination: &Path) -> anyhow::Result<()> {
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
+    match (canonicalize(left), canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
     }
