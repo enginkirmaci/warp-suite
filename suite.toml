@@ -34,7 +34,7 @@ tag = "v0.2.45"
 
 [apps.warp-flow]
 repo = "enginkirmaci/warp-flow"
-tag = "v0.1.113"
+tag = "v0.1.171"
 
 [apps.warp-snapit]
 repo = "enginkirmaci/warp-snapit"

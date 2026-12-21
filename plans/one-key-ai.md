@@ -2,9 +2,8 @@
 
 Status: **in progress** (approved 2026-12-21; Slice 1 implemented in the kit
 and Notes, Slice 2 implemented in Flow; real-Agent synthetic prompt spot-check
-passed; `kits-v0.2.222` published and both app pins moved; Notes v0.1.67
-release tagged; Flow's Explain source awaits owner triage of its dirty tree;
-the two-week usage tally is pending).
+passed; `kits-v0.2.222` published and both app pins moved; Notes v0.1.67 and
+Flow v0.1.171 released; the two-week usage tally is pending).
 Source:
 [`docs/ideas/one-key-ai.md`](../docs/ideas/one-key-ai.md). This plan turns the
 approved MVP into an implementation sequence. Decisions are in
@@ -520,10 +519,9 @@ run on the owner's machine.
 - [x] **S3.2 Pins and release.** Kit changes move the kit crates; Notes and Flow
   update their kit pins when they take `ai_action`; `suite.toml` moves the pins
   together. `kits-v0.2.222` is published; Notes and Flow pin it; Notes v0.1.67
-  is tagged and released. Flow's app release waits for the owner to separate
-  its Explain source from unrelated dirty work. No door protocol bump, no new
-  per-user file, no schema or settings change. The suite's
-  docs/manifest/icon/pin checks pass.
+  and Flow v0.1.171 are tagged and released. The Windows standalone-release
+  workflow fix is on suite main. No door protocol bump, no new per-user file,
+  no schema or settings change. The suite's docs/manifest/icon/pin checks pass.
 - [ ] **S3.3 Usage gate (two weeks; instrumentation landed).** Each app writes
   one contentless tracing line per terminal outcome to its existing log — action id, outcome
   (`completed`/`cancelled`/`error`), and duration; no prompt, answer, context
