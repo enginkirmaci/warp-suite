@@ -10,8 +10,9 @@ Keep it in warp-suite when it is about:
 
 - the kits under `kits/`, the one workspace, the lockfile or the toolchain pin;
 - the pin table (`suite.toml`), the build, deploy or release scripts;
-- an interface two repositories must change in the same commit — the two doors,
-  the notes store, SnapIt settings, the `~/.warp` layout, version facts. The
+- an interface two repositories must change in the same commit — the Warp Agent
+  runtime/companion CLI and protocol-4 door, warp-flow's door, the notes store,
+  SnapIt settings, the `~/.warp` layout, version facts. The
   full text is
   [`README.md#cross-app-contracts`](../../README.md#cross-app-contracts).
 

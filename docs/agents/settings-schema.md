@@ -33,9 +33,12 @@ current-schema rules that must not drift.
 | `~/.warp/station/cache/repos.json` | warp-station | regenerable status |
 | `~/.warp/station/cache/models.json` | warp-station | regenerable model catalog |
 | `~/.warp/station/cache/flow.json` | warp-station | regenerable per-branch flow record |
-| `~/.warp/agent/settings.json` | warp-agent | versioned settings |
-| `~/.warp/agent/ui.json` | warp-agent | versioned window/session state |
-| `~/.warp/agent/cache/models.json` | warp-agent | regenerable model catalog |
+| `~/.warp/agent/settings.json` | warp-agent runtime host | versioned settings (single writer; GUI edits through the door) |
+| `~/.warp/agent/ui.json` | warp-agent GUI | versioned window/session presentation state |
+| `~/.warp/agent/cache/models.json` | warp-agent runtime host | regenerable model catalog |
+| `~/.warp/agent/runtime.json` | warp-agent runtime host | versioned workspace/session/run index and ownership |
+| `~/.warp/agent/runs/*.json` | warp-agent runtime host | durable runtime-owned run records |
+| `~/.warp/agent/ipc.port`, `ipc.token` | warp-agent runtime host | private (`0600`) loopback door endpoint |
 | `~/.warp/notes/settings.json` | warp-notes | versioned window state |
 | `~/.warp/pomodoro/settings.json` | warp-pomodoro | versioned settings |
 | `~/.warp/pomodoro/history.json` | warp-pomodoro | versioned session history |
@@ -231,6 +234,9 @@ passes answer again.
   registry entry instead of failing the whole file.
 - No v2 URL or password is stored here: the adapter reads the CLI registration
   file at start and after a 401.
+- The CLI-hosted runtime is the single writer of this file; the GUI's settings
+  save points send `settings-set` over the protocol-4 door and apply the
+  returned snapshot.
 
 ## warp-agent UI state
 
@@ -243,6 +249,9 @@ passes answer again.
 
 `workspaces[]`: `path`, `sessions`, `active_session`, `open_sessions`,
 `collapsed`. Session ids and folder paths inside the maps are opaque.
+
+`ui.json` is the only warp-agent file the GUI writes; runtime state, settings,
+model caches and runs come from the CLI-owned runtime over the door.
 
 A `workspaces[]` entry may be a worktree folder (`<repo>/.worktrees/<slug>`):
 warp-agent keeps that row out of the sidebar and renders its chats under the

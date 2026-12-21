@@ -14,9 +14,9 @@ Currently in the suite:
 | App | Repository | What it is |
 |---|---|---|
 | warp-station | [warp-station](https://github.com/enginkirmaci/warp-station) | Repository workbench (Rust/GPUI) |
-| warp-agent | [warp-agent](https://github.com/enginkirmaci/warp-agent) | Chat client over `opencode serve` and `dsh web` (Rust/GPUI) |
+| warp-agent | [warp-agent](https://github.com/enginkirmaci/warp-agent) | Headless runtime + `warp-agent-cli` and a GPUI chat client; owns the protocol-4 door (Rust/GPUI) |
 | warp-snapit | [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | Rust port of the SnapIt zone snapper (Windows-only, portable zip) |
-| warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on warp-agent's door (Rust/GPUI) |
+| warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on Warp Agent's CLI-owned runtime (Rust/GPUI) |
 | warp-notes | [warp-notes](https://github.com/enginkirmaci/warp-notes) | Per-repo markdown notes with a live editor (Rust/GPUI) |
 | warp-pomodoro | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | Pomodoro focus timer with a live Station rail page, a countdown ring and a mini always-on-top card (Rust/GPUI) |
 | warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first dictation at the cursor with a live overlay, History, Settings and (Linux) an fcitx5 addon (Rust/GPUI); its Windows slice (GUI + console client, native Windows backends) ships in the pinned release |
@@ -349,7 +349,10 @@ setup `.exe` is built. Windows installation, shortcuts and uninstall go
 through `warp-installer` (combined suite, team channel or `install --local`).
 Linux tarballs and Windows ZIPs both include the app's `LICENSE`/`NOTICE` when
 present. A missing declared hook or extra asset fails the build; a build never
-silently omits one.
+silently omits one. Warp Agent's two bins ship together this way: the GUI
+`warp-agent` (selected by `gui_bin = "warp-agent"` for the desktop entry) and
+the console companion `warp-agent-cli` beside it, which clients resolve through
+`warpui-kit-platform::agent` without a `PATH` or neighbour fallback.
 
 `warp-installer build` in the suite home writes `dist/<platform>/<app>/`; the
 standalone form (used by app releases) writes flat assets under the app's
@@ -411,33 +414,72 @@ together. When one changes, update the other side in the **same** commit.
   suite-app executable settings (agent, notes, pomodoro, SnapIt) are removed;
   their enable switches, the Notes store path and external-tool paths stay.
   Old hand-entered executable paths are ignored, not migrated.
-- **warp-agent loopback door** (`~/.warp/agent/ipc.port` + `ipc.token`,
-  token-authenticated NDJSON on `127.0.0.1`, protocol **3**): commands `ping`,
-  `open-workspace`, `new-chat`, `run-prompt`, `cancel`, `models`, `status`
-  (+ status pushes), plus the `harness`, `subscribe` and `unsubscribe`
-  commands. `harness` carries `{method, params}` and dispatches the app-level
-  harness operations with typed errors (`unknown:`, `disabled:`,
-  `unavailable:`, `unsupported:`); `subscribe` takes a `subscription` id and
-  optional `harness`/`session`/`run` filters, acks the id, and pushes
-  `harness-event` frames; overflow and shutdown are explicit
-  (`subscribe-overflow`, `subscribe-closed`). `status` and `harness metadata`
-  list only enabled harnesses with `available`, `state`, `connection` and
-  `capabilities`.
-  `new-chat`/`run-prompt` take a folder, or `general` for warp-agent's
-  built-in Tasks workspace, where the AI wands run: a wand prompt carries its
-  own diff or file tree, so it must not add the repo to warp-agent's sidebar
-  as a workspace.
-  A worktree chat uses the same command: Warp Station sends `new-chat` with the
-  checkout's folder (`<repo>/.worktrees/<branch>`), which warp-agent opens as a
-  workspace and nests under the repository's row.
-  `new-chat`/`run-prompt` accept `harness`/`model`/`variant`, and `models`
-  answers with the harnesses and each model's variants. `models` also takes
-  `refresh: true`: the door re-reads that harness's backend (starting it when
-  needed) instead of answering from its in-memory catalog, which is what the
-  settings refresh buttons ask for; without the flag the answer may be the
-  catalog loaded earlier in the session. warp-agent owns the protocol; Warp
-  Station is the client — a missing warp-agent binary turns Warp Station's AI
-  features off, a closed one is launched on demand.
+- **Warp Agent runtime and protocol-4 door** (`~/.warp/agent/ipc.port` +
+  `ipc.token`, token-authenticated NDJSON on `127.0.0.1`, protocol **4**): the
+  CLI-owned headless host serves the door; the Warp Agent GUI, Warp Station and
+  warp-flow are clients, and no GUI owns a listener, harness child or endpoint
+  write. `ping` answers `{version: 4, app: "warp-agent"}`; an old v3/unknown
+  owner is refused (never used or replaced). Commands are `ping`, `status`,
+  `models`, `run-prompt`, `run`, `runs`, `cancel`, `subscribe`/`unsubscribe`,
+  `harness`, `asks`, `settings`/`settings-set`, `shutdown`, `gui-attach`,
+  `gui-reply` and the GUI-only `open-workspace`/`new-chat`. `run-prompt`
+  answers immediately with a durable `{run, state}`; a client idempotency key
+  dedupes, and `run`/`runs`/`cancel` and run subscriptions use stable durable
+  ids. Run snapshots/summaries never carry prompts or transcripts, and a
+  result survives reconnect and host restart. `status` carries
+  workspaces/sessions (with `parent`, `origin`, `created_ms`, `updated_ms` and
+  `ownership`), enabled harnesses, `gui_attached`, the run summary, `asks` and
+  the auto-allow policy; status pushes refresh it. `asks` and `ask` pushes
+  (`asked`/`updated`/`resolved`/`reply-failed`) expose pending permissions and
+  questions without transcript content; replies stay in the harness namespace
+  (`reply_permission`/`reply_form`). A hidden background session stays out of
+  status and session listings and suppresses raw harness content, except the
+  ask lifecycle events and the `permissions`/`forms`/`reply_permission`/
+  `reply_form` methods so a client can resolve its cards.
+  `harness create` records an **external** session by default; the GUI's draft
+  slash/catalog path passes `"ownership": "runtime"`, `harness fork` inherits
+  the parent's ownership and `harness send_prompt` turns are client-owned.
+  External/unmanaged sessions are never auto-continued, auto-answered or
+  auto-deleted, and `run-prompt` into an external session is `invalid:`.
+  `open-workspace`/`new-chat` require an attached GUI: without one they answer
+  `gui-required:`, with one the host sends a correlated `gui-call` push and the
+  GUI answers with `gui-reply`; a mid-call disconnect is `gui-disconnected:`
+  and a timeout `unavailable: gui call timed out`. `gui-attach` is exclusive; a
+  second attach gets `gui-already-attached` and the live GUI gets `focus`.
+  Closing the GUI detaches it without stopping the runtime.
+  The runtime owns harnesses/children, sessions, runs, settings, model caches,
+  durable state and auto-allow; `~/.warp/agent/ui.json` is the GUI's only
+  owned state. `settings`/`settings-set` route settings edits through the
+  runtime; invalid input is `invalid:` and changes nothing. `new-chat`/
+  `run-prompt` take a folder or `general` for the built-in General workspace
+  (the AI wands' workspace; a wand prompt carries its own diff/file tree and
+  must not add the repo to the sidebar); a worktree chat's `new-chat` uses the
+  checkout folder (`<repo>/.worktrees/<branch>`). `models` answers the enabled
+  harnesses and each model's variants; `refresh: true` requires `harness` and
+  re-reads that backend, while the omitted-harness form is a cache read that
+  may refresh on a miss. Error prefixes stay `unknown:`, `disabled:`,
+  `unavailable:`, `unsupported:`, `invalid:`, `not-found:`, `gui-required:`,
+  `gui-disconnected:` and `gui-already-attached:`. Only runtime-owned prompt
+  turns (door `run-prompt`, CLI `run`, GUI chat sends) recover after a host
+  restart; recovery is bounded and same-session, never re-sends an accepted or
+  completed prompt, never auto-answers a question, and keeps Flow's workflow
+  gates outside the auto-allow policy.
+- **Warp Agent companion CLI**: `warp-agent-cli` is a console binary staged
+  beside the registered `warp-agent` GUI, not a second suite app or desktop
+  entry. Clients resolve it only from the verified registered `warp-agent`
+  executable's directory (`warp-agent-cli[.exe]`, no `PATH` or neighbour
+  fallback) through `warpui-kit-platform::agent`. `probe` is passive; explicit
+  actions call `ensure_started`, which spawns detached `warp-agent-cli serve`
+  with null stdio and no Windows console, single-flights per process, re-reads
+  endpoint/token files and waits for an authenticated protocol-4 ping; it never
+  launches the GUI. Watchers and catalog reads stay passive. `serve` holds
+  `instance.lock` and live protocol-4 admission; `start` uses the `start.lock`
+  flight and converges on one host; `stop` is passive and never kills an old
+  owner; `doctor` is standalone and read-only. Endpoint files are private
+  (`0600`) and token-first. The suite build stages both Warp Agent binaries
+  (`gui_bin = "warp-agent"` selects the desktop entry's executable), and the
+  app CI passes `core_crate: warp-agent-core`, `build_bins: true`,
+  `windows: true`.
 - **warp-flow loopback door** (`~/.warp/flow/ipc.port` + `ipc.token`,
   token-authenticated NDJSON on `127.0.0.1`, warp-flow's own protocol **1**,
   documents at `schema_version` 1): commands `ping`, `runs`, `run`, `answer`,
@@ -480,7 +522,7 @@ together. When one changes, update the other side in the **same** commit.
   it runs it publishes the family's token-authenticated door (`ipc.port` +
   `ipc.token`) with `ping`, `status`, `start`, `pause`, `reset`, `skip` and
   `focus`. Its `ping` answers `protocol: 1`, deliberately not the family door's
-  `3`: the framing is shared and the two command vocabularies are not, so a
+  `4`: the framing is shared and the two command vocabularies are not, so a
   client that reads one number for both must fail rather than mis-route a
   command. Warp Station's rail page is the only client: it polls `status` once
   a second while it is on screen, falls back to `state.json` when the app is
@@ -550,8 +592,9 @@ payload root when declared. `gui_bin` names the binary in the Linux desktop
 entry's `Exec=` line (default: the package-named bin, else the first bin).
 Windows also stages **every** bin target of the package (plus
 `packaging/windows/settings` and `windows_extra` when present), so Warp Scribe
-ships both `warp-scribe.exe` and `warp-scribe-cli.exe` and Warp Flow keeps its
-CLI. `windows_skip = true` keeps an app out of a Windows host build and
+ships both `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp Agent ships
+`warp-agent.exe` and `warp-agent-cli.exe`, and Warp Flow keeps its CLI.
+`windows_skip = true` keeps an app out of a Windows host build and
 `linux_skip = true` out of a Linux host build (currently only the
 Windows-only SnapIt); platform support is per host, and the combined suite
 simply has no artifact for a skipped platform. The engine writes a portable
@@ -582,8 +625,11 @@ ZIP for Windows; there is no per-app setup exe.
   checks.
 - Each app repository's `ci.yml` calls the reusable `app-ci.yml` gate and
   passes only its differences (extra core crate, extra apt packages or
-  environment, locked bin build, Windows job). Warp Scribe's fcitx5
-  addon job stays inline because it is genuinely app-specific.
+  environment, locked bin build, Windows job). Warp Agent passes
+  `core_crate: warp-agent-core`, `build_bins: true`, `windows: true` so both
+  binaries build on Linux and Windows and the headless crate's gates run.
+  Warp Scribe's fcitx5 addon job stays inline because it is genuinely
+  app-specific.
 - Each app's `release.yml` calls the reusable `app-release.yml` pipeline. The
   pipeline checks tag vs `version.toml`, builds with the engine's standalone
   form, writes one `SHA256SUMS`, and publishes the independent GitHub release.

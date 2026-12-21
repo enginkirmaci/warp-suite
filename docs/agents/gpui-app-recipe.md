@@ -133,7 +133,8 @@ fn main() {
 
     // 3. single instance (when it makes sense): a live door owner takes the
     //    launch args (a bare liveness probe when there are none) and this
-    //    launch exits — see apps/warp-agent/src/ipc.rs
+    //    launch exits — warp-agent resolves its companion CLI and attaches as
+    //    a GUI client in its startup module (see apps/warp-agent/src/startup.rs)
     // if ipc::try_forward(&folders) { return; }
 
     application()
@@ -330,7 +331,8 @@ impl AppPaths {
 ```
 
 Settings are serde JSON loaded from `AppPaths::settings_file()`. warp-agent's
-`Store` owns them, notes' `UiPrefs` owns its `settings.json`, and Warp Station's
+headless runtime owns them (the GUI reads and edits them through the
+protocol-4 door), notes' `UiPrefs` owns its `settings.json`, and Warp Station's
 `Store` wraps an `Arc<SettingsService>` from `warp-station-core`; KwmSwitcher
 (outside the suite) shares an `Arc<RwLock<AppConfig>>` across its threads.
 New settings use `warpui_kit_platform::config::Store` and the versioned
@@ -388,7 +390,8 @@ ignores any older location.
   stages
   **every** bin target of the package (plus `packaging/windows/settings` and
   `windows_extra` when present), so a GUI + console app keeps both exes: Warp
-  Scribe ships `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp Flow keeps
+  Scribe ships `warp-scribe.exe` and `warp-scribe-cli.exe`, Warp Agent ships
+  `warp-agent.exe` and `warp-agent-cli.exe`, Warp Flow keeps
   `warp-flow-cli.exe`. A Windows-only app sets `linux_skip = true` (see
   `apps/warp-snapit` in its `app.toml`); a Linux-only app may set
   `windows_skip = true` and is skipped for a Windows host build instead of

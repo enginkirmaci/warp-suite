@@ -4,7 +4,7 @@ How the engineering skills consume this repo's domain documentation when
 exploring the codebase. warp-suite is **single-context**: one glossary and one
 ADR folder, both at the root. An app repository repeats that shape when its own
 vocabulary or decisions outgrow its `AGENTS.md` — warp-flow has a `GLOSSARY.md`
-and four ADRs, warp-agent four ADRs — and those files win when the work is in
+and four ADRs, warp-agent seven ADRs — and those files win when the work is in
 the app.
 
 ## Before exploring, read these
