@@ -362,7 +362,8 @@ ignores any older location.
 - A shipped app lives in `apps/<name>/` and carries build knobs in its own
   `app.toml` (`package`, `linux_build`, `linux_skip`, `linux_extra_build`,
   `gui_bin`, `windows_skip`, `windows_extra`, `display_name`, `icon_prefix`,
-  `scalable_svg`); it documents its contracts under *Cross-app contracts* in
+  `scalable_svg`, `cargo_patch`); it documents its contracts under
+  *Cross-app contracts* in
   the suite README and carries its own
   `AGENTS.md`; the suite-wide rules are in the root `AGENTS.md` and the deep
   guides live in `docs/agents/`. Existing apps may omit the optional keys; the

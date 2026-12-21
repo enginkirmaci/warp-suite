@@ -64,11 +64,6 @@ on:
         required: false
         type: string
         default: ''
-      windows_libclang:
-        description: 'Locate libclang.dll for bindgen on Windows'
-        required: false
-        type: boolean
-        default: false
       linux_artifact:
         description: 'Actions artifact name for the Linux tarball'
         required: false
@@ -243,26 +238,6 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Locate libclang for bindgen
-        if: ${{ inputs.windows_libclang }}
-        # The checked-in bindings are Linux/glibc; Windows generates its own.
-        run: |
-          $candidates = @(
-            "$env:ProgramFiles\LLVM\bin",
-            "${env:ProgramFiles(x86)}\LLVM\bin"
-          )
-          $dir = $candidates |
-            Where-Object { $_ -and (Test-Path (Join-Path $_ 'libclang.dll')) } |
-            Select-Object -First 1
-          if (-not $dir) {
-            $dll = Get-ChildItem 'C:\Program Files\LLVM' -Recurse -Filter libclang.dll -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if (-not $dll) { throw 'libclang.dll not found; install LLVM for bindgen' }
-            $dir = $dll.DirectoryName
-          }
-          "LIBCLANG_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "LIBCLANG_PATH=$dir"
 
       - name: Format check (app)
         if: ${{ inputs.gate }}

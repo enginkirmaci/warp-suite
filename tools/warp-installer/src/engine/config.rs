@@ -62,6 +62,12 @@ pub struct AppConfig {
     /// Extra Cargo arguments an app needs on Linux, when its build declares them.
     #[serde(default)]
     pub linux_build: Option<String>,
+    /// Crates.io packages this app patches to a path inside its checkout.
+    /// The app's own `[patch.crates-io]` covers standalone builds; the suite
+    /// workspace ignores a member's patch table, so the engine passes these
+    /// to cargo as `--config` arguments when building in suite mode.
+    #[serde(default)]
+    pub cargo_patch: BTreeMap<String, String>,
     /// Files copied beside the Windows executables (for example a readme or an
     /// icon the installer also uses). Paths are relative to the app checkout.
     #[serde(default)]

@@ -64,6 +64,10 @@ repositories from `suite.toml` there unless `--no-clone` is given.
   `app.toml` declares `linux_extra_build` also needs that hook's prerequisites
   at build time (Warp Scribe's fcitx5 addon needs CMake plus the fcitx5 5.1.x
   development packages; its CI and release workflows list them).
+- A Windows build host additionally needs the MSVC C++ build tools (Visual
+  Studio Build Tools with the "Desktop development with C++" workload) and
+  CMake for the C++ app builds (Warp Scribe's bundled whisper.cpp). Install
+  CMake with `winget install Kitware.CMake`; no LLVM/libclang is needed.
 - Team machines that only consume the channel need Git and `warp-installer`,
   not Rust. Each suite release carries standalone
   `warp-installer-<version>-windows-x64.exe` / `warp-installer-<version>-linux-x64`
@@ -143,7 +147,14 @@ installation, shortcuts and uninstall go through `warp-installer` (combined
 suite, team channel or `install --local`); there is no per-app setup exe. A
 missing or failing declared hook or extra asset is an error, never silently
 skipped. The app `app.toml` owns these knobs; see the packaging rules in
-[`README.md`](../../README.md#packaging-rules).
+[`README.md`](../../README.md#packaging-rules). An app that patches a
+crates.io dependency to a path in its checkout declares it as
+`cargo_patch = { "<crate>" = "<path>" }`; suite-workspace builds receive it
+as cargo `--config` patches, while standalone builds use the app's
+`[patch.crates-io]`. A workspace ignores a member's own patch table, so build
+such an app on Windows through `warp-installer build --app <name>` or
+`warp-installer install --local --build --app <name>` rather than a bare
+suite-root `cargo build -p <name>`.
 
 `sync` never merges, rebases, resets or stashes: an uncommitted tree, a feature
 branch or diverged history is reported and left alone. `--check` only fetches

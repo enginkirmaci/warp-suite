@@ -562,6 +562,11 @@ fn build_payload(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<Buil
             command.args(extra.split_whitespace());
         }
     }
+    if !input.standalone {
+        for arg in cargo_patch_args(&input.source_dir, &input.manifest)? {
+            command.arg(arg);
+        }
+    }
     facts::apply_to(&mut command, &input.facts);
     run_streaming(command, &format!("cargo build for {}", input.app_id))?;
 
@@ -613,6 +618,27 @@ fn build_payload(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<Buil
         fingerprint: input.fingerprint.value,
         kit: input.kit,
     })
+}
+
+/// `--config` arguments that apply the app's `cargo_patch` entries when its
+/// manifest is a member of the suite workspace (which ignores member-level
+/// `[patch]` tables). Standalone builds use the app manifest's own patch.
+fn cargo_patch_args(source_dir: &Path, manifest: &AppConfig) -> anyhow::Result<Vec<String>> {
+    let mut args = Vec::new();
+    for (package, relative) in &manifest.cargo_patch {
+        let path = source_dir.join(relative);
+        if !path.join("Cargo.toml").is_file() {
+            bail!(
+                "cargo_patch `{package}` has no Cargo.toml at {}",
+                path.display()
+            );
+        }
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = toml::Value::String(path.to_string_lossy().into_owned());
+        args.push("--config".to_string());
+        args.push(format!("patch.crates-io.{package}.path = {path}"));
+    }
+    Ok(args)
 }
 
 fn build_app(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<PackageInfo> {
@@ -948,5 +974,39 @@ mod tests {
         let committed = fingerprint_suite(&suite, &app).expect("fingerprint");
         assert!(!committed.dirty);
         assert_ne!(before, committed.value);
+    }
+
+    #[test]
+    fn cargo_patch_entries_become_quoted_config_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("vendor/dep")).expect("mkdir");
+        fs::write(
+            dir.path().join("vendor/dep/Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write");
+        let manifest: AppConfig =
+            toml::from_str("package = \"app\"\ncargo_patch = { dep = \"vendor/dep\" }\n")
+                .expect("manifest");
+        let args = cargo_patch_args(dir.path(), &manifest).expect("args");
+        let expected_path =
+            std::fs::canonicalize(dir.path().join("vendor/dep")).expect("canonical");
+        let expected_path = toml::Value::String(expected_path.to_string_lossy().into_owned());
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--config");
+        assert_eq!(
+            args[1],
+            format!("patch.crates-io.dep.path = {expected_path}")
+        );
+    }
+
+    #[test]
+    fn cargo_patch_rejects_a_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest: AppConfig =
+            toml::from_str("package = \"app\"\ncargo_patch = { dep = \"missing\" }\n")
+                .expect("manifest");
+        let error = cargo_patch_args(dir.path(), &manifest).expect_err("missing path");
+        assert!(error.to_string().contains("no Cargo.toml at"), "{error}");
     }
 }

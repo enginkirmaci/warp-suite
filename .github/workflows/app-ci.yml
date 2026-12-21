@@ -13,9 +13,8 @@ name: app-ci
 # clippy and tests on the app, an optional extra headless crate (warp-flow-core,
 # warp-scribe-core), an optional locked build of every binary, and the per-app
 # extra apt packages and environment. The Windows job is the same gate for the
-# Windows-capable apps (warp-scribe, warp-snapit), with optional libclang
-# discovery for bindgen. The fcitx5 addon job stays inline in warp-scribe's own
-# ci.yml because it is Linux-only and app-specific.
+# Windows-capable apps (warp-scribe, warp-snapit). The fcitx5 addon job stays
+# inline in warp-scribe's own ci.yml because it is Linux-only and app-specific.
 
 on:
   workflow_call:
@@ -47,11 +46,6 @@ on:
         default: 1
       windows:
         description: 'Run the gate on windows-latest too'
-        required: false
-        type: boolean
-        default: false
-      windows_libclang:
-        description: 'Windows job locates libclang.dll for bindgen'
         required: false
         type: boolean
         default: false
@@ -150,26 +144,6 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Locate libclang for bindgen
-        if: ${{ inputs.windows_libclang }}
-        # The checked-in bindings are Linux/glibc; Windows generates its own.
-        run: |
-          $candidates = @(
-            "$env:ProgramFiles\LLVM\bin",
-            "${env:ProgramFiles(x86)}\LLVM\bin"
-          )
-          $dir = $candidates |
-            Where-Object { $_ -and (Test-Path (Join-Path $_ 'libclang.dll')) } |
-            Select-Object -First 1
-          if (-not $dir) {
-            $dll = Get-ChildItem 'C:\Program Files\LLVM' -Recurse -Filter libclang.dll -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if (-not $dll) { throw 'libclang.dll not found; install LLVM for bindgen' }
-            $dir = $dll.DirectoryName
-          }
-          "LIBCLANG_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "LIBCLANG_PATH=$dir"
 
       - name: Version consistency
         run: python scripts/version.py check

@@ -250,7 +250,11 @@ version/manifest helpers, and the GPUI build packages on Linux
 (`build-essential pkg-config jq libwayland-dev libxkbcommon-dev
 libxkbcommon-x11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev`). Warp
 Scribe's addon hook also needs CMake and the fcitx5 5.1.x development packages
-at build time; its CI and release workflows list them.
+at build time; its CI and release workflows list them. A Windows build host
+needs the MSVC C++ build tools and CMake for the C++ app builds (Warp Scribe's
+bundled whisper.cpp): `winget install Microsoft.VisualStudio.2022.BuildTools`
+(with the C++ workload) and `winget install Kitware.CMake`. No LLVM/libclang
+is needed.
 
 ```sh
 cargo build --release -p warp-installer
@@ -330,7 +334,11 @@ installed. This command installs suite-local builds; standalone
 The app repository owns its assets (`packaging/linux/<app>.desktop`, icons;
 `packaging/windows/` `.ico`, `settings/`) and its `app.toml` knobs:
 `package`, `display_name`, `linux_build`, `linux_skip`, `linux_extra_build`,
-`gui_bin`, `windows_skip`, `windows_extra`, `icon_prefix`, `scalable_svg`.
+`gui_bin`, `windows_skip`, `windows_extra`, `icon_prefix`, `scalable_svg`,
+`cargo_patch`. `cargo_patch` maps a crates.io package to a path inside the
+app checkout and is passed to cargo as `--config patch.crates-io.<crate>.path`
+for suite-workspace builds (a workspace ignores a member's own `[patch]`);
+standalone builds use the app's `[patch.crates-io]` instead.
 The shared engine performs the build and packaging: `warp-installer build` stages
 every bin target, copies `share/` and the desktop entry (keeping the
 `Exec=__WARP_SUITE_BIN__/...` placeholder for install time), renders icons,
@@ -533,8 +541,9 @@ together. When one changes, update the other side in the **same** commit.
 
 The app's `app.toml` carries the build knobs (`package`, `display_name`,
 `linux_build`, `linux_skip`, `linux_extra_build`, `gui_bin`, `windows_skip`,
-`windows_extra`, `icon_prefix`, `scalable_svg`); the engine reads it through
-the `apps/<name>` link and existing apps may omit optional keys. Linux stages
+`windows_extra`, `icon_prefix`, `scalable_svg`, `cargo_patch`); the engine
+reads it through the `apps/<name>` link and existing apps may omit optional
+keys. Linux stages
 **every** bin target of the package, merges the app's top-level `share/`
 payload into the bundle's `share/` tree, and runs `linux_extra_build` with the
 payload root when declared. `gui_bin` names the binary in the Linux desktop
@@ -573,7 +582,7 @@ ZIP for Windows; there is no per-app setup exe.
   checks.
 - Each app repository's `ci.yml` calls the reusable `app-ci.yml` gate and
   passes only its differences (extra core crate, extra apt packages or
-  environment, locked bin build, Windows job, libclang). Warp Scribe's fcitx5
+  environment, locked bin build, Windows job). Warp Scribe's fcitx5
   addon job stays inline because it is genuinely app-specific.
 - Each app's `release.yml` calls the reusable `app-release.yml` pipeline. The
   pipeline checks tag vs `version.toml`, builds with the engine's standalone
