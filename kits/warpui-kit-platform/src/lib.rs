@@ -10,6 +10,7 @@
 //! io/logging halves.
 
 pub mod agent;
+pub mod ai_action;
 pub mod alert;
 pub mod config;
 pub mod desktop_notify;

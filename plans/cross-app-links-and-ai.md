@@ -1,9 +1,13 @@
 # Suite links and AI across the apps
 
-Status: **proposal, not started** (2026-12-18). This plan records what the
-suite has today, recommends one link contract and one AI hand-off path, and
-slices the work. Decisions that still need an owner answer are in
-[Open decisions](#open-decisions); the recommended default is named for each.
+Status: **proposal, not started** (2026-12-18) — **partially superseded
+(2026-12-21)**. The Notes AI half is settled and being implemented in
+[`one-key-ai.md`](one-key-ai.md) as the explicit, selection-only "Rewrite
+selection with Agent" action; the link slices and the AI hand-off slices
+remain proposals. This plan records what the suite has today, recommends one
+link contract and one AI hand-off path, and slices the work. Decisions that
+still need an owner answer are in [Open decisions](#open-decisions); the
+recommended default is named for each.
 
 ## The ask
 
@@ -18,8 +22,9 @@ a context-carrying link.
 At the same time AI lives almost only in Station's AI surfaces (commit/README/
 pull-request wands, the daily summary, repo auto-tags). Warp Agent is the hub
 and harness host, and Flow already drives harness sessions through Agent's
-door, but Notes (which explicitly defers AI actions), Scribe, Pomodoro and the
-link back from Agent to the other apps have no AI path at all.
+door. Notes now has one explicit one-key rewrite (see
+[`one-key-ai.md`](one-key-ai.md)); Scribe, Pomodoro and the link back from
+Agent to the other apps still have no AI path.
 
 This plan does two things:
 
@@ -126,9 +131,11 @@ string and drops any context.
   verb. A run's serialized record carries its sessions, but neither the
   worktree path nor a session directory is stored in the session record. Flow
   has no AI default settings; workflow steps declare or choose a harness.
-- **Notes** has no AI by decision (`apps/warp-notes/AGENTS.md`: "Still
-  deferred, by decision: … AI actions"). It has a curated command palette and
-  note row menus, the open note path/buffer and selection, and no Agent client.
+- **Notes** had no AI by decision until the explicit, selection-only rewrite
+  in [`one-key-ai.md`](one-key-ai.md) was approved. That action is its only AI
+  path; note history, print and the rest of AI actions stay deferred. It has a
+  curated command palette and note row menus, the open note path/buffer and
+  selection, and now uses the shared kit inline runner.
 - **Scribe** is transcription (ElevenLabs cloud or local Whisper), not an
   Agent harness consumer. It has a History detail with Copy/Paste/Delete, a
   CLI and its own door (protocol 1, custom envelope), and no Agent path. Its
@@ -150,8 +157,9 @@ string and drops any context.
   approval UI or harness lifecycle.
 - **A link is navigation, not AI.** It carries the user to a typed destination
   with the thing they were looking at. **A hand-off is AI:** it opens a
-  prefilled Agent draft; **inline AI** is a background one-shot result shown
-  for review. Never a silent edit or send.
+  prefilled Agent draft. **Inline AI** is an explicit background one-shot
+  result; it applies immediately only when reversible (one undoable edit) and
+  otherwise is shown for review. Never a silent edit or send.
 - **Context when unambiguous, home otherwise.** A link carries the selected
   repo, note, run or section when the source has one; otherwise it opens the
   destination's normal home. Notes stays multi-instance: a Notes link opens a
@@ -419,7 +427,8 @@ explicit.
   prompt builder (selection else whole note, scope/repo path, cap); hand-off
   via shared client; hide/disable with reason when Agent is unavailable; no
   store changes. Update Notes AGENTS/README to record that only this explicit
-  hand-off is allowed; inline rewrite remains later.
+  hand-off is allowed; inline rewrite is now the separate explicit action in
+  [`one-key-ai.md`](one-key-ai.md).
 - Scribe: History detail "Ask Agent about this transcript" action; prompt
   builder with entry metadata; explicit confirmation/label decision; no
   transcript in logs/toasts/notifications; update `docs/privacy.md`,
@@ -553,9 +562,9 @@ Only after Slices 1–4 are used:
 Recommended defaults are in bold; Slice 1 can be adapted to either answer where
 noted.
 
-1. **Notes AI:** approve reopening the deferred "AI actions" only for an
-   explicit, non-writing "Ask Agent about this note" hand-off? (**Yes,
-   recommended**; inline rewrite stays a later decision.)
+1. **Notes AI:** resolved for now by [`one-key-ai.md`](one-key-ai.md): only the
+   explicit, selection-only "Rewrite selection with Agent" action was approved;
+   the "Ask Agent about this note" hand-off remains a later decision.
 2. **Scribe transcripts:** approve sending one explicitly selected transcript
    to Warp Agent (which may use the user's cloud harness/model), with the
    prompt editable and not sent until the user presses Send in Agent? Suggested

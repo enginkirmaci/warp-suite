@@ -482,6 +482,29 @@ together. When one changes, update the other side in the **same** commit.
   (`gui_bin = "warp-agent"` selects the desktop entry's executable), and the
   app CI passes `core_crate: warp-agent-core`, `build_bins: true`,
   `windows: true`.
+- **One-key inline AI actions** (`warpui-kit-platform::ai_action`): an
+  explicit user action in a source app sends a bounded, labeled prompt through
+  protocol-4 `run-prompt` (`workspace: "general"`, `background: true`, no
+  session/harness/model override, one idempotency key) and polls `run`; the
+  runner appends the shared no-tools suffix (prompt-level only — protocol 4
+  has no hard tool-free field), returns the terminal `result` or a named
+  failure (`waiting` is canceled), honors a cancel token and a 150 s
+  whole-action deadline, and reconnects/requeries by durable id with the same
+  key. It calls `agent::ensure_started` only on that explicit action, never
+  opens the GUI, and uses `agent::companion_path` as the passive install
+  check. `ContextRef` and `ActionEffect` live in the kit; each app owns the
+  apply policy (a read-only result or one undoable edit; irreversible or
+  data-leaving actions still gate). The runner writes no app content and logs
+  no prompt, context or answer; Agent's durable run record persists the prompt
+  and result under `~/.warp/agent/runs/`, so clients disclose that. No
+  protocol change or new settings; Warp Notes' explicit "Rewrite selection
+  with Agent" and Warp Flow's explicit "Explain this failure" are the clients.
+  Flow's engine, host driver and CLI keep their no-`run-prompt` rule; only the
+  app-level read-only explanation uses the runner, and it changes nothing in
+  the run folder. Each app writes one contentless tracing line per terminal
+  outcome — action id, outcome and duration only — to its existing log; no
+  prompt, answer, context or new file. Warp Notes adds one contentless
+  `undone` line when an applied rewrite is undone immediately.
 - **warp-flow loopback door** (`~/.warp/flow/ipc.port` + `ipc.token`,
   token-authenticated NDJSON on `127.0.0.1`, warp-flow's own protocol **1**,
   documents at `schema_version` 1): commands `ping`, `runs`, `run`, `answer`,
