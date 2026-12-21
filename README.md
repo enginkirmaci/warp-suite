@@ -275,7 +275,7 @@ Daily work:
 
 ```sh
 cargo build -p warp-notes                          # direct cargo build, local kits
-warp-installer sync                                    # fast-forward linked apps' main
+warp-installer sync                                    # fast-forward suite and linked apps' main
 warp-installer sync --app warp-notes --check
 warp-installer build --app warp-notes                  # suite-local build + package
 warp-installer build --changed                         # only apps whose fingerprint changed
@@ -283,8 +283,10 @@ warp-installer build --standalone --root ../warp-notes # app-repo release build
 warp-installer kit build                               # kits snapshot under dist/kits/
 ```
 
-`sync` never merges, rebases, resets or stashes: dirty checkouts, other branches
-and diverged histories are reported and left alone. After a local build,
+`sync` fast-forwards the warp-suite checkout itself and every linked app on
+`main`; `--app` narrows the run to the named apps. It never merges, rebases,
+resets or stashes: dirty checkouts, other branches and diverged histories are
+reported and left alone. After a local build,
 register the binaries for app-to-app launches with
 `warp-installer register --bundle .build/target/release` (debug:
 `.build/target/debug`); a plain `cargo build` does not do that. The combined

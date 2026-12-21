@@ -12,16 +12,17 @@ a warp-suite checkout, or pass `--root DIR` to point at one.
 warp-installer setup  # Clone missing repositories and link app checkouts.
 warp-installer setup --check  # Check app links and setup state without changing anything.
 warp-installer setup --dry-run  # Show setup operations without applying them.
-warp-installer sync  # Fast-forward linked app checkouts on main.
+warp-installer sync  # Fast-forward the suite and linked app checkouts on main.
 warp-installer sync --app warp-notes  # Fast-forward only Warp Notes.
 warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.
 warp-installer sync --dry-run  # Show sync operations without updating checkouts.
 ```
 
 `setup` clones missing app repositories, links them under `apps/`, and repairs
-target and kit links. `sync` only fast-forwards linked app checkouts on `main`;
-it never merges, rebases, resets or stashes, and leaves diverged or dirty trees
-alone.
+target and kit links. `sync` fast-forwards the warp-suite checkout itself and
+then every linked app checkout on `main`; `--app` narrows the run to the named
+apps. It never merges, rebases, resets or stashes, and leaves diverged or dirty
+trees alone.
 
 ## Local build and install
 

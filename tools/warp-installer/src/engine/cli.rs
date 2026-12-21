@@ -22,7 +22,7 @@ warp-installer engine commands:
   setup [--root DIR] [--source DIR] [--check] [--dry-run] [--no-clone] [--replace-target]
         clone missing app repositories, link them into apps/, and repair target and kit links
   sync [--root DIR] [--app NAME]... [--check] [--dry-run]
-        fast-forward the linked app checkouts
+        fast-forward the suite checkout and linked app checkouts; --app narrows the run to apps
   build [--root DIR] [--app NAME]... [--changed] [--allow-dirty]
         build apps and write their canonical payloads and platform packages
   build --standalone [--root APP_DIR] [--allow-dirty]
@@ -32,7 +32,7 @@ warp-installer engine commands:
         platforms default to the current host for a new channel and are preserved otherwise
   channel default <name>
   channel publish [NAME] [--app NAME]... [--no-sync] [--dry-run]
-        sync, build only changed apps, and publish their artifact tags and manifest
+        sync apps, build only changed apps, and publish their artifact tags and manifest
   update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run]
         fetch only artifacts whose digest differs from the installed state and install them
   install [--bundle DIR]
@@ -52,7 +52,7 @@ warp-installer engine commands:
 
 Examples:
   warp-installer setup --check  # Check app links and setup state without changing anything.
-  warp-installer sync  # Fast-forward linked app checkouts on main.
+  warp-installer sync  # Fast-forward the suite and linked app checkouts on main.
   warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.
   warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.
   warp-installer install --local --build  # Build and install all locally supported apps without archives.
@@ -179,11 +179,17 @@ fn sync_command(args: &[String]) -> anyhow::Result<()> {
         index += 1;
     }
     let root = suite_root(root.as_deref())?;
+    let mut results = Vec::new();
+    if apps.is_empty() {
+        results.push(setup::sync_suite(&root, check, dry_run));
+    }
+    // Load the pin table after the suite fast-forward so an updated suite.toml
+    // selects the apps it names.
     let suite = Suite::load(&root)?;
-    let results = setup::sync_apps(&suite, &apps, check, dry_run)?;
+    results.extend(setup::sync_apps(&suite, &apps, check, dry_run)?);
     let failed = setup::report_sync(&results);
     if failed > 0 {
-        bail!("{failed} app(s) need attention");
+        bail!("{failed} checkout(s) need attention");
     }
     Ok(())
 }

@@ -123,7 +123,7 @@ cargo test -p warp-station -p warp-station-core
 cargo fmt --all                        # the whole linked workspace
 cargo clippy --locked --all-targets -p warp-agent -- -D warnings
 
-warp-installer sync                                   # pull the apps' main
+warp-installer sync                                   # pull the suite and the apps' main
 warp-installer sync --app warp-notes --check          # report, change nothing
 warp-installer sync --dry-run
 warp-installer build --app warp-notes                 # suite-local build + package
@@ -156,12 +156,14 @@ such an app on Windows through `warp-installer build --app <name>` or
 `warp-installer install --local --build --app <name>` rather than a bare
 suite-root `cargo build -p <name>`.
 
-`sync` never merges, rebases, resets or stashes: an uncommitted tree, a feature
-branch or diverged history is reported and left alone. `--check` only fetches
-and reports; `--dry-run` prints the git operations. `warp-installer channel publish`
-runs the same sync before it decides what to build, then publishes changed apps
-to the configured team channel; `warp-installer update` is the consumer side. Those
-commands are documented in [`README.md`](../../README.md#team-channel).
+`sync` fast-forwards the warp-suite checkout itself and then the linked apps on
+`main`; `--app` narrows the run to the named apps. It never merges, rebases,
+resets or stashes: an uncommitted tree, a feature branch or diverged history is
+reported and left alone. `--check` only fetches and reports; `--dry-run` prints
+the git operations. `warp-installer channel publish` runs the same app sync
+before it decides what to build, then publishes changed apps to the configured
+team channel; `warp-installer update` is the consumer side. Those commands are
+documented in [`README.md`](../../README.md#team-channel).
 
 Apps resolve each other through `~/.warp/apps.json`; they do not search `PATH`
 or their own folder. A plain `cargo build` does not register anything. After

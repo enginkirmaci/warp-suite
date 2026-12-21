@@ -313,11 +313,22 @@ fn write_kit_config(checkout: &Path, root: &Path, options: &SetupOptions) -> any
     Ok(true)
 }
 
-/// Sync one app checkout, or report why it could not be reached.
-pub struct AppSync {
+/// Sync one checkout, or report why it could not be reached.
+pub struct CheckoutSync {
     pub name: String,
     pub dir: Option<PathBuf>,
     pub outcome: SyncOutcome,
+}
+
+/// Fast-forward the warp-suite checkout itself so its pin table and engine
+/// sources move with the linked apps.
+pub fn sync_suite(root: &Path, check: bool, dry_run: bool) -> CheckoutSync {
+    let dir = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    CheckoutSync {
+        name: "suite".to_string(),
+        outcome: git::sync_checkout(&dir, check, dry_run),
+        dir: Some(dir),
+    }
 }
 
 /// Fast-forward every linked app checkout. Missing checkouts are reported, not
@@ -327,13 +338,13 @@ pub fn sync_apps(
     names: &[String],
     check: bool,
     dry_run: bool,
-) -> anyhow::Result<Vec<AppSync>> {
+) -> anyhow::Result<Vec<CheckoutSync>> {
     let selected = suite.select(names)?;
     let mut results = Vec::with_capacity(selected.len());
     for app in selected {
         let link = &app.dir;
         if !link.join("Cargo.toml").is_file() {
-            results.push(AppSync {
+            results.push(CheckoutSync {
                 name: app.name.clone(),
                 dir: None,
                 outcome: SyncOutcome {
@@ -348,7 +359,7 @@ pub fn sync_apps(
         }
         let dir = std::fs::canonicalize(link).unwrap_or_else(|_| link.clone());
         let outcome = git::sync_checkout(&dir, check, dry_run);
-        results.push(AppSync {
+        results.push(CheckoutSync {
             name: app.name.clone(),
             dir: Some(dir),
             outcome,
@@ -358,7 +369,7 @@ pub fn sync_apps(
 }
 
 /// Print sync outcomes and return the number that need attention.
-pub fn report_sync(results: &[AppSync]) -> usize {
+pub fn report_sync(results: &[CheckoutSync]) -> usize {
     let width = results
         .iter()
         .map(|result| result.name.len())

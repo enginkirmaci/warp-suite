@@ -4,7 +4,7 @@
 //! through the engine's local-git fixtures.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn binary() -> &'static str {
@@ -26,6 +26,84 @@ fn text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {} failed:\n{}",
+        args.join(" "),
+        text(&output)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn write_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(path, body).expect("write");
+}
+
+struct RepoFixture {
+    seed: PathBuf,
+    checkout: PathBuf,
+}
+
+impl RepoFixture {
+    fn new(root: &Path, name: &str, checkout: PathBuf, files: &[(&str, &str)]) -> Self {
+        let origin = root.join(format!("{name}-origin.git"));
+        let seed = root.join(format!("{name}-seed"));
+        fs::create_dir_all(&origin).expect("mkdir origin");
+        git(&origin, &["init", "--quiet", "--bare", "-b", "main"]);
+        fs::create_dir_all(&seed).expect("mkdir seed");
+        git(&seed, &["init", "--quiet", "-b", "main"]);
+        git(&seed, &["config", "user.email", "test@example.com"]);
+        git(&seed, &["config", "user.name", "Test"]);
+        for (path, body) in files {
+            write_file(&seed.join(path), body);
+        }
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "--quiet", "-m", "initial"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", origin.to_str().expect("utf8")],
+        );
+        git(&seed, &["push", "--quiet", "-u", "origin", "main"]);
+        if let Some(parent) = checkout.parent() {
+            fs::create_dir_all(parent).expect("mkdir checkout parent");
+        }
+        let output = Command::new("git")
+            .args(["clone", "--quiet"])
+            .arg(&origin)
+            .arg(&checkout)
+            .output()
+            .expect("run git clone");
+        assert!(output.status.success(), "{}", text(&output));
+        Self { seed, checkout }
+    }
+
+    fn advance(&self, path: &str, body: &str) -> String {
+        write_file(&self.seed.join(path), body);
+        git(&self.seed, &["add", "-A"]);
+        git(
+            &self.seed,
+            &["commit", "--quiet", "-m", &format!("update {path}")],
+        );
+        let head = git(&self.seed, &["rev-parse", "HEAD"]);
+        git(&self.seed, &["push", "--quiet", "origin", "main"]);
+        head
+    }
+
+    fn head(&self) -> String {
+        git(&self.checkout, &["rev-parse", "HEAD"])
+    }
 }
 
 #[cfg(unix)]
@@ -257,7 +335,7 @@ fn help_lists_common_workflow_examples() {
     assert!(body.contains("Examples:"), "{body}");
     for example in [
         "warp-installer setup --check  # Check app links and setup state without changing anything.",
-        "warp-installer sync  # Fast-forward linked app checkouts on main.",
+        "warp-installer sync  # Fast-forward the suite and linked app checkouts on main.",
         "warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.",
         "warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.",
         "warp-installer install --local --build  # Build and install all locally supported apps without archives.",
@@ -271,4 +349,97 @@ fn help_lists_common_workflow_examples() {
             "missing `{example}` in help:\n{body}"
         );
     }
+}
+
+#[test]
+fn sync_fast_forwards_the_suite_checkout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout = tmp.path().join("warp-suite");
+    let suite = RepoFixture::new(
+        tmp.path(),
+        "suite",
+        checkout.clone(),
+        &[(
+            "suite.toml",
+            "[suite]\nversion = \"0.1.0\"\n[kits]\ntag = \"kits-v0.1.0\"\n",
+        )],
+    );
+    let before = suite.head();
+    let after = suite.advance("note.txt", "updated\n");
+    let root = checkout.to_str().expect("utf8");
+
+    let check = run(tmp.path(), &["sync", "--root", root, "--check"]);
+    assert!(!check.status.success(), "{}", text(&check));
+    let check_text = text(&check);
+    assert!(
+        check_text.contains("suite") && check_text.contains("behind"),
+        "{check_text}"
+    );
+    assert_eq!(suite.head(), before);
+
+    let dry = run(tmp.path(), &["sync", "--root", root, "--dry-run"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let dry_text = text(&dry);
+    assert!(
+        dry_text.contains("suite") && dry_text.contains("plan"),
+        "{dry_text}"
+    );
+    assert_eq!(suite.head(), before);
+
+    let updated = run(tmp.path(), &["sync", "--root", root]);
+    assert!(updated.status.success(), "{}", text(&updated));
+    let updated_text = text(&updated);
+    assert!(
+        updated_text.contains("suite") && updated_text.contains("updated"),
+        "{updated_text}"
+    );
+    assert_eq!(suite.head(), after);
+
+    let again = run(tmp.path(), &["sync", "--root", root]);
+    assert!(again.status.success(), "{}", text(&again));
+    assert!(text(&again).contains("up to date"), "{}", text(&again));
+}
+
+#[test]
+fn sync_app_filter_leaves_the_suite_checkout_alone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout = tmp.path().join("warp-suite");
+    let suite = RepoFixture::new(
+        tmp.path(),
+        "suite",
+        checkout.clone(),
+        &[(
+            "suite.toml",
+            "[suite]\nversion = \"0.1.0\"\n[kits]\ntag = \"kits-v0.1.0\"\n\
+             [apps.demo]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
+        )],
+    );
+    let app = RepoFixture::new(
+        tmp.path(),
+        "demo",
+        checkout.join("apps/demo"),
+        &[("Cargo.toml", "[package]\nname = \"demo\"\n")],
+    );
+    let suite_before = suite.head();
+    let suite_after = suite.advance("note.txt", "suite update\n");
+    let app_after = app.advance(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+    );
+    let root = checkout.to_str().expect("utf8");
+
+    let filtered = run(tmp.path(), &["sync", "--root", root, "--app", "demo"]);
+    assert!(filtered.status.success(), "{}", text(&filtered));
+    let filtered_text = text(&filtered);
+    assert!(
+        filtered_text.contains("demo") && filtered_text.contains("updated"),
+        "{filtered_text}"
+    );
+    assert!(!filtered_text.contains("suite"), "{filtered_text}");
+    assert_eq!(app.head(), app_after);
+    assert_eq!(suite.head(), suite_before);
+
+    let plain = run(tmp.path(), &["sync", "--root", root]);
+    assert!(plain.status.success(), "{}", text(&plain));
+    assert_eq!(suite.head(), suite_after);
 }
