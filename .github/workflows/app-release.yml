@@ -277,8 +277,7 @@ jobs:
       - name: Build and package the release
         working-directory: target/warp-installer-helper
         run: |
-          cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- \
-            build --standalone --root $env:GITHUB_WORKSPACE
+          cargo run --quiet --manifest-path Cargo.toml -p warp-installer -- build --standalone --root $env:GITHUB_WORKSPACE
 
       - name: Upload the release artifact
         uses: actions/upload-artifact@v7
