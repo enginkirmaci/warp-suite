@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+dunce = "1"
 flate2 = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

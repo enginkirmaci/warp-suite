@@ -13,7 +13,7 @@ use super::install;
 use super::package;
 use super::setup::{self, SetupOptions};
 use super::suite;
-use super::support::{host_platform, write_text};
+use super::support::{canonicalize, host_platform, write_text};
 
 pub fn usage() -> &'static str {
     "\
@@ -91,8 +91,7 @@ pub fn run(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
 fn suite_root(root: Option<&Path>) -> anyhow::Result<PathBuf> {
     match root {
         Some(root) => {
-            Ok(std::fs::canonicalize(root)
-                .with_context(|| format!("resolve {}", root.display()))?)
+            Ok(canonicalize(root).with_context(|| format!("resolve {}", root.display()))?)
         }
         None => find_suite_root(&std::env::current_dir().context("read current directory")?),
     }

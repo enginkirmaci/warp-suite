@@ -171,7 +171,7 @@ pub fn fingerprint_suite(suite: &Suite, app: &App) -> anyhow::Result<SourceFinge
     if !app.dir.join("Cargo.toml").is_file() {
         bail!("app checkout is missing at {}", app.dir.display());
     }
-    let dir = std::fs::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
+    let dir = support::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
     let commit = git::head(&dir)
         .ok_or_else(|| anyhow::anyhow!("{} is not a git checkout", dir.display()))?;
     let dirty = !git::is_clean(&dir, true)?;
@@ -195,7 +195,7 @@ pub fn fingerprint_suite(suite: &Suite, app: &App) -> anyhow::Result<SourceFinge
 }
 
 pub fn fingerprint_standalone(app: &Standalone) -> anyhow::Result<SourceFingerprint> {
-    let dir = std::fs::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
+    let dir = support::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
     let commit = git::head(&dir)
         .ok_or_else(|| anyhow::anyhow!("{} is not a git checkout", dir.display()))?;
     let dirty = !git::is_clean(&dir, true)?;
@@ -397,7 +397,7 @@ fn prepare_suite_build<'a>(
     if !app.dir.join("Cargo.toml").is_file() {
         bail!("app checkout is missing at {}", app.dir.display());
     }
-    let dir = std::fs::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
+    let dir = support::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
     let fingerprint = fingerprint_suite(suite, app)?;
     if options.require_clean && fingerprint.dirty {
         bail!(
@@ -452,7 +452,7 @@ pub fn build_standalone_app(
     app: &Standalone,
     options: &BuildOptions,
 ) -> anyhow::Result<PackageInfo> {
-    let dir = std::fs::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
+    let dir = support::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
     let fingerprint = fingerprint_standalone(app)?;
     if options.require_clean && fingerprint.dirty {
         bail!(
@@ -633,7 +633,7 @@ fn cargo_patch_args(source_dir: &Path, manifest: &AppConfig) -> anyhow::Result<V
                 path.display()
             );
         }
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = support::canonicalize(&path).unwrap_or(path);
         let path = toml::Value::String(path.to_string_lossy().into_owned());
         args.push("--config".to_string());
         args.push(format!("patch.crates-io.{package}.path = {path}"));
@@ -990,7 +990,7 @@ mod tests {
                 .expect("manifest");
         let args = cargo_patch_args(dir.path(), &manifest).expect("args");
         let expected_path =
-            std::fs::canonicalize(dir.path().join("vendor/dep")).expect("canonical");
+            support::canonicalize(&dir.path().join("vendor/dep")).expect("canonical");
         let expected_path = toml::Value::String(expected_path.to_string_lossy().into_owned());
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], "--config");

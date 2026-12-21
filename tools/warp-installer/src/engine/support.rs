@@ -25,6 +25,12 @@ pub fn exe_suffix() -> &'static str {
     if cfg!(windows) { ".exe" } else { "" }
 }
 
+/// Resolve a path for commands and generated config without the Windows
+/// verbatim (`\\?\`) prefix. Git and Cargo accept the regular form everywhere.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
 /// Run a command and capture its output, naming the program in the error.
 pub fn output_of(mut command: Command, what: &str) -> anyhow::Result<Output> {
     command
