@@ -762,6 +762,16 @@ fn is_unformattable_line(doc: &LiveDocument, index: usize) -> bool {
         || is_table_line(doc, index)
 }
 
+/// Code and frontmatter are literal: neither footnote labels nor a new
+/// footnote reference belong in them. Table cells are ordinary content.
+fn is_literal_line(doc: &LiveDocument, index: usize) -> bool {
+    let line = &doc.lines[index];
+    matches!(
+        line.kind,
+        LiveLineKind::Fence | LiveLineKind::Code | LiveLineKind::IndentedCode
+    ) || is_frontmatter_line(doc, index)
+}
+
 fn is_list_line(kind: &LiveLineKind) -> bool {
     matches!(
         kind,
@@ -1357,7 +1367,7 @@ pub fn insert_callout(text: &str, selection: Selection) -> Change {
 }
 
 /// Labels already used by footnote references or definitions, read through
-/// the parser so code, frontmatter and table cells never count.
+/// the parser so code and frontmatter never count while table cells do.
 fn used_footnote_numbers(doc: &LiveDocument, text: &str) -> Vec<u32> {
     fn push_number(label: &str, out: &mut Vec<u32>) {
         if let Ok(number) = label.parse::<u32>()
@@ -1369,7 +1379,7 @@ fn used_footnote_numbers(doc: &LiveDocument, text: &str) -> Vec<u32> {
 
     let mut used = Vec::new();
     for (ix, line) in doc.lines.iter().enumerate() {
-        if is_unformattable_line(doc, ix) {
+        if is_literal_line(doc, ix) {
             continue;
         }
         if let LiveLineKind::FootnoteDefinition { label, .. } = &line.kind {
@@ -1396,6 +1406,12 @@ fn used_footnote_numbers(doc: &LiveDocument, text: &str) -> Vec<u32> {
 /// separated line. The caret stays right after the reference in the body.
 pub fn insert_footnote(text: &str, selection: Selection) -> Change {
     let doc = live::parse_document(text);
+    // pressing Footnote inside code or the frontmatter panel would put a
+    // reference where the parser cannot see it: leave the document alone
+    let start_line = doc.line_at(selection.range().start);
+    if is_literal_line(&doc, start_line) {
+        return Change::new(text.to_string(), selection);
+    }
     let used = used_footnote_numbers(&doc, text);
     let mut number = 1u32;
     while used.contains(&number) {
@@ -1516,15 +1532,10 @@ pub fn apply_format(text: &str, selection: Selection, format: Format) -> Change 
     }
 }
 
-/// Removes `range` from the text, maps `selection` through that removal, then
-/// applies `format` to the result as one change: a host's slash command can
-/// accept its token and apply the format in a single undo step.
-pub fn apply_format_removing(
-    text: &str,
-    selection: Selection,
-    range: Range<usize>,
-    format: Format,
-) -> Change {
+/// Removes `range` from the text and maps `selection` through the removal:
+/// endpoints before or at the range's start stay, endpoints inside or at its
+/// end collapse to its start, and endpoints after it shift left.
+fn remove_range(text: &str, selection: Selection, range: Range<usize>) -> (String, Selection) {
     let length = text.len();
     let (raw_start, raw_end) = if range.start <= range.end {
         (range.start, range.end)
@@ -1547,7 +1558,38 @@ pub fn apply_format_removing(
         anchor: map(selection.anchor).min(body.len()),
         head: map(selection.head).min(body.len()),
     };
+    (body, mapped)
+}
+
+/// Removes `range` from the text, maps `selection` through that removal, then
+/// applies `format` to the result as one change: a host's slash command can
+/// accept its token and apply the format in a single undo step.
+pub fn apply_format_removing(
+    text: &str,
+    selection: Selection,
+    range: Range<usize>,
+    format: Format,
+) -> Change {
+    let (body, mapped) = remove_range(text, selection, range);
     apply_format(&body, mapped, format)
+}
+
+/// Removes a slash token and inserts a table in one change.
+pub fn insert_table_removing(text: &str, selection: Selection, range: Range<usize>) -> Change {
+    let (body, mapped) = remove_range(text, selection, range);
+    insert_table(&body, mapped)
+}
+
+/// Removes a slash token and inserts a callout in one change.
+pub fn insert_callout_removing(text: &str, selection: Selection, range: Range<usize>) -> Change {
+    let (body, mapped) = remove_range(text, selection, range);
+    insert_callout(&body, mapped)
+}
+
+/// Removes a slash token and inserts a footnote in one change.
+pub fn insert_footnote_removing(text: &str, selection: Selection, range: Range<usize>) -> Change {
+    let (body, mapped) = remove_range(text, selection, range);
+    insert_footnote(&body, mapped)
 }
 
 /// Removes the caret's line, leaving the caret at the same offset.
@@ -3226,12 +3268,8 @@ mod next_format_tests {
     }
 
     #[test]
-    fn footnote_labels_in_code_frontmatter_and_tables_do_not_count() {
-        for text in [
-            "```\n[^1]\n```",
-            "---\nref: [^1]\n---\nbody",
-            "| a | b |\n| - | - |\n| [^1] | x |\n\nbody",
-        ] {
+    fn footnote_labels_in_code_and_frontmatter_do_not_count_but_table_cells_do() {
+        for text in ["```\n[^1]\n```\nbody", "---\nref: [^1]\n---\nbody"] {
             let caret = text.len();
             let change = insert_footnote(text, Selection::caret(caret));
             assert!(
@@ -3241,6 +3279,51 @@ mod next_format_tests {
             );
             assert_eq!(change.selection, Selection::caret(caret + 4));
         }
+
+        // a table cell is ordinary content now: its `[^1]` occupies 1
+        let table = "| a | b |\n| - | - |\n| [^1] | x |\n\nbody";
+        let caret = table.len();
+        let change = insert_footnote(table, Selection::caret(caret));
+        assert!(
+            change.text.ends_with("body[^2]\n\n[^2]: "),
+            "a table-cell label counts: {:?}",
+            change.text
+        );
+        assert_eq!(change.selection, Selection::caret(caret + 4));
+    }
+
+    #[test]
+    fn footnote_insert_is_refused_inside_code_and_frontmatter() {
+        for (text, caret) in [
+            ("```\ncode", 8),
+            ("```\ncode\n```", 8),
+            ("---\ntitle: x\n---\nbody", 7),
+        ] {
+            let change = insert_footnote(text, Selection::caret(caret));
+            assert_eq!(change.text, text, "literal line left alone for {text:?}");
+            assert_eq!(
+                change.selection,
+                Selection::caret(caret),
+                "selection left alone for {text:?}"
+            );
+        }
+
+        // normal text and table cells still insert
+        let normal = insert_footnote("hello", Selection::caret(5));
+        assert_eq!(normal.text, "hello[^1]\n\n[^1]: ");
+        let table = "| a | b |\n| - | - |\n| c | d |";
+        let caret = table.find('c').unwrap();
+        let change = insert_footnote(table, Selection::caret(caret));
+        let body = format!("{}[^1]{}", &table[..caret], &table[caret..]);
+        assert_eq!(change.text, format!("{body}\n\n[^1]: "));
+        assert_eq!(change.selection, Selection::caret(caret + 4));
+
+        // a table cell counts existing labels too, including in itself
+        let counted = "| [^1] | b |\n| - | - |\n| c | d |";
+        let caret = counted.find('c').unwrap();
+        let change = insert_footnote(counted, Selection::caret(caret));
+        assert!(change.text.ends_with("\n\n[^2]: "), "{:?}", change.text);
+        assert_eq!(change.selection, Selection::caret(caret + 4));
     }
 
     #[test]
@@ -3275,5 +3358,38 @@ mod next_format_tests {
         );
         assert_eq!(change.text, "x==yz==");
         assert_eq!(change.selection, Selection { anchor: 3, head: 5 });
+    }
+
+    const TABLE_TEXT: &str = "|   |   |\n| --- | --- |\n|   |   |\n|   |   |";
+
+    #[test]
+    fn insert_removing_ops_accept_slash_tokens() {
+        let table = insert_table_removing("/table", Selection::caret(6), 0..6);
+        assert_eq!(table.text, TABLE_TEXT);
+        assert_eq!(table.selection, Selection::caret(2));
+
+        let callout = insert_callout_removing("/callout", Selection::caret(8), 0..8);
+        assert_eq!(callout.text, "> [!note]\n> ");
+        assert_eq!(callout.selection, Selection::caret(12));
+
+        let footnote = insert_footnote_removing("/footnote", Selection::caret(9), 0..9);
+        assert_eq!(footnote.text, "[^1]\n\n[^1]: ");
+        assert_eq!(footnote.selection, Selection::caret(4));
+    }
+
+    #[test]
+    fn insert_removing_maps_selection_and_clamps_char_boundaries() {
+        // a caret after the removed token shifts left with the text and the
+        // block lands at the mapped caret
+        let text = "abc/h1 def";
+        let callout = insert_callout_removing(text, Selection::caret(10), 3..6);
+        assert_eq!(callout.text, "abc def\n> [!note]\n> ");
+        assert_eq!(callout.selection, Selection::caret(20));
+
+        // a range ending inside a multibyte char clamps down to its boundary
+        let text = "/tableé";
+        let table = insert_table_removing(text, Selection::caret(6), 0..7);
+        assert_eq!(table.text, format!("{TABLE_TEXT}\n\né"));
+        assert_eq!(table.selection, Selection::caret(2));
     }
 }

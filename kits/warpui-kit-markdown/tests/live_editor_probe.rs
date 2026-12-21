@@ -400,6 +400,14 @@ impl Harness {
         self.cx.read(|cx| self.editor.read(cx).scroll_top())
     }
 
+    fn value(&self) -> String {
+        self.cx.read(|cx| self.editor.read(cx).value().to_string())
+    }
+
+    fn selected_range(&self) -> std::ops::Range<usize> {
+        self.cx.read(|cx| self.editor.read(cx).selected_range())
+    }
+
     /// The text with `¦` at the caret, or around the selection.
     fn state(&self) -> String {
         self.cx.read(|cx| {
@@ -1561,5 +1569,170 @@ fn a_selection_washes_the_code_chips_it_crosses(tcx: &mut TestAppContext) {
             && selection.origin.x + selection.size.width >= pill.origin.x + pill.size.width - 0.5,
         "a selected chip is washed whole, its padding included: \
          {selection:?} vs {pill:?}"
+    );
+}
+
+#[gpui::test]
+fn clicking_a_footnote_reference_jumps_to_its_definition(tcx: &mut TestAppContext) {
+    let body = "alpha[^1] beta\n\n[^1]: note\n\nend";
+    let reference = body.find("[^1]").unwrap();
+    let definition = body.rfind("[^1]: note").unwrap();
+    let marker_end = definition + "[^1]: ".len();
+    let mut h = Harness::open(tcx, "alpha[^1] beta\n\n[^1]: note\n\nend¦");
+    // one real edit so Undo proves the jump added no history entry
+    h.typed("x");
+    let point = h.point_of(reference + 2);
+    h.click(point);
+    assert_eq!(
+        h.selected_range(),
+        marker_end..marker_end,
+        "the caret lands at the start of the definition content"
+    );
+    assert_eq!(h.value(), format!("{body}x"));
+    h.act(Undo);
+    assert_eq!(h.value(), body, "one Undo undoes the edit, not the jump");
+    assert_eq!(h.selected_range(), body.len()..body.len());
+}
+
+#[gpui::test]
+fn clicking_a_footnote_definition_label_returns_to_the_reference(tcx: &mut TestAppContext) {
+    let body = "alpha[^1] beta\n\n[^1]: note\n\nend";
+    let reference = body.find("[^1]").unwrap();
+    let reference_end = reference + "[^1]".len();
+    let definition = body.rfind("[^1]: note").unwrap();
+    let label = definition + 2;
+    let marker_end = definition + "[^1]: ".len();
+    let mut h = Harness::open(tcx, "alpha[^1] beta\n\n[^1]: note\n\nend¦");
+    let reference_point = h.point_of(reference + 2);
+    h.click(reference_point);
+    assert_eq!(h.selected_range(), marker_end..marker_end);
+
+    // the compact definition's superscript label returns to the reference
+    let label_point = h.point_of_range(label..label + 1);
+    h.click(label_point);
+    assert_eq!(
+        h.selected_range(),
+        reference_end..reference_end,
+        "the caret lands immediately after the reference span"
+    );
+    assert_eq!(h.value(), body, "navigation never edits the text");
+}
+
+#[gpui::test]
+fn a_revealed_footnote_definition_label_returns_to_the_first_reference(tcx: &mut TestAppContext) {
+    let body = "alpha[^1] beta\n\n[^1]: note\n\nend";
+    let reference = body.find("[^1]").unwrap();
+    let reference_end = reference + "[^1]".len();
+    let definition = body.rfind("[^1]: note").unwrap();
+    let label = definition + 2;
+    let mut h = Harness::open(tcx, "alpha[^1] beta\n\n[^1]: note\n\nend¦");
+    // a caret inside the marker reveals the definition's source line
+    h.select(definition..definition);
+    let label_point = h.point_of_range(label..label + 1);
+    h.click(label_point);
+    assert_eq!(
+        h.selected_range(),
+        reference_end..reference_end,
+        "with no jump remembered, the first reference is the way back"
+    );
+    assert_eq!(h.value(), body);
+}
+
+#[gpui::test]
+fn multiple_footnote_references_return_to_the_one_clicked(tcx: &mut TestAppContext) {
+    let body = "a[^1] b[^1]\n\n[^1]: note\n\nend";
+    let definition = body.rfind("[^1]: note").unwrap();
+    let references: Vec<usize> = body[..definition]
+        .match_indices("[^1]")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(references.len(), 2);
+    let label = definition + 2;
+    let marker_end = definition + "[^1]: ".len();
+    let mut h = Harness::open(tcx, "a[^1] b[^1]\n\n[^1]: note\n\nend¦");
+
+    for reference in [references[1], references[0]] {
+        let point = h.point_of(reference + 2);
+        h.click(point);
+        assert_eq!(h.selected_range(), marker_end..marker_end);
+        let label_point = h.point_of_range(label..label + 1);
+        h.click(label_point);
+        assert_eq!(
+            h.selected_range(),
+            reference + 4..reference + 4,
+            "the jump returns to the reference that was clicked"
+        );
+    }
+    assert_eq!(h.value(), body);
+}
+
+#[gpui::test]
+fn footnote_clicks_with_a_missing_counterpart_fall_back_to_text(tcx: &mut TestAppContext) {
+    // a reference with no definition is an ordinary text click
+    let body = "alpha[^1] beta\n\nend";
+    let reference = body.find("[^1]").unwrap();
+    let mut h = Harness::open(tcx, "alpha[^1] beta\n\nend¦");
+    let point = h.point_of(reference + 2);
+    h.click(point);
+    assert_eq!(h.selected_range(), reference + 2..reference + 2);
+    assert_eq!(h.value(), body);
+
+    // a definition label with no reference is an ordinary text click
+    let body = "body\n\n[^2]: note\n\nend";
+    let definition = body.find("[^2]: note").unwrap();
+    let label = definition + 2;
+    let mut h = Harness::open(tcx, "body\n\n[^2]: note\n\nend¦");
+    let point = h.point_of_range(label..label + 1);
+    h.click(point);
+    assert_eq!(h.selected_range(), label..label);
+    assert_eq!(h.value(), body);
+}
+
+#[gpui::test]
+fn dragging_off_a_footnote_reference_does_not_jump(tcx: &mut TestAppContext) {
+    let body = "alpha[^1] beta\n\n[^1]: note\n\nend";
+    let reference = body.find("[^1]").unwrap();
+    let definition = body.rfind("[^1]: note").unwrap();
+    let marker_end = definition + "[^1]: ".len();
+    let mut h = Harness::open(tcx, "alpha[^1] beta\n\n[^1]: note\n\nend¦");
+    let start = h.point_of(reference + 2);
+    let elsewhere = h.point_of(body.len() - 1);
+    h.cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    h.cx.simulate_mouse_move(elsewhere, Some(MouseButton::Left), Modifiers::default());
+    h.cx.simulate_mouse_up(elsewhere, MouseButton::Left, Modifiers::default());
+    h.settle();
+    assert_ne!(
+        h.selected_range(),
+        marker_end..marker_end,
+        "a drag cancels the footnote jump"
+    );
+    assert_eq!(
+        h.selected_range(),
+        body.len()..body.len(),
+        "the press stays in place on a drag"
+    );
+}
+
+#[gpui::test]
+fn footnote_navigation_works_in_a_read_only_editor(tcx: &mut TestAppContext) {
+    let body = "see[^1]\n\n[^1]: note";
+    let reference = body.find("[^1]").unwrap();
+    let definition = body.rfind("[^1]: note").unwrap();
+    let marker_end = definition + "[^1]: ".len();
+    let mut h = Harness::open_read_only(tcx, body);
+    let point = h.point_of(reference + 2);
+    h.click(point);
+    assert_eq!(
+        h.selected_range(),
+        marker_end..marker_end,
+        "a read-only surface follows footnote references too"
+    );
+    let label = definition + 2;
+    let label_point = h.point_of_range(label..label + 1);
+    h.click(label_point);
+    assert_eq!(
+        h.selected_range(),
+        reference + 4..reference + 4,
+        "and its definition label returns to the reference"
     );
 }

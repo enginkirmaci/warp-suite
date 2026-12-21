@@ -12,7 +12,7 @@ Two ways in, sharing one parser:
 | Module | Contents |
 | --- | --- |
 | `editor` | The live editor: `LiveEditorState` (document, selection, undo, commands, find/replace) and the `LiveEditor` element |
-| `editor::format` | The formatting API: `Format`, `FormatState`, `ListKind` and `LiveEditorState::apply_format` / `apply_format_removing` / `format_state` / `insert_footnote` / `insert_table` / `insert_callout` |
+| `editor::format` | The formatting API: `Format`, `FormatState`, `ListKind` and the `LiveEditorState` commands (`apply_format`, `apply_format_removing`, `format_state`, `insert_*`, `insert_*_removing`) |
 | `live` | Pure parser: `parse_document` for the line and block model, `parse` for a flat span list, `toggle_task_at` — a deliberately line-based CommonMark subset plus the Obsidian flavor (wikilinks, tags, highlights, callouts, footnotes, frontmatter); splits only at ASCII syntax bytes, so byte ranges never land inside a multi-byte character |
 | `highlighter` | The `InputHighlighter` that maps spans onto editor text styles with caret-line marker fading; install via `live_highlighter_factory(caret)` |
 | `apply` | The older pure string ops (`markdown_apply`), kept for compatibility; new hosts use the editor's `Format` path |
@@ -86,20 +86,46 @@ editor.update(cx, |state, cx| {
 // the insert menu's blocks
 editor.update(cx, |state, cx| state.insert_table(cx)); // 2 cols + 2 body rows + header
 editor.update(cx, |state, cx| state.insert_callout(cx)); // > [!note], caret on `> `
+// slash insert acceptance removes the token first, in the same one-step edit:
+editor.update(cx, |state, cx| {
+    state.insert_table_removing(0..6, cx); // `/table` at the caret's start
+});
+editor.update(cx, |state, cx| state.insert_callout_removing(0..8, cx));
+editor.update(cx, |state, cx| state.insert_footnote_removing(0..9, cx));
 // a footnote: `[^N]` replaces the selection (N is the smallest positive
 // integer unused by any reference or definition in the body), the caret stays
 // right after the reference, and `[^N]: ` is appended at the end on its own
-// blank-line-separated line. One undo step; read-only editors ignore it.
+// blank-line-separated line. One undo step; read-only editors ignore it, and
+// code/frontmatter lines refuse it.
 editor.update(cx, |state, cx| state.insert_footnote(cx));
 ```
 
 Footnote labels are collected through the parser, so `[^1]` inside a fenced
-code block, the frontmatter panel or a table cell does not consume a number.
+code block or the frontmatter panel does not consume a number, while a `[^1]`
+in a table cell does. `insert_footnote` is a no-op when the selection starts
+on a fence, code or frontmatter line (a table cell is allowed), and
+`insert_table_removing` / `insert_callout_removing` / `insert_footnote_removing`
+remove a slash token, map the selection through that removal, run the matching
+insert, and record one undo step that restores the token and the pre-command
+selection. A slash host that wants the caret after the restored token places
+the caret at the token's end before calling; the notes app's slash menu does.
 The definition appended at the end is separated from the body by a blank line
 (`\n\n` when the body has no trailing newline, one more `\n` when it ends in
 one, and nothing when it already ends in two or more). The caret lands
 immediately after the inserted `[^N]` in the body, never in the definition;
 the reference replacement and the appended definition are one undoable edit.
+
+**Footnote navigation.** Clicking a `[^N]` reference jumps to its matching
+`FootnoteDefinition`, scrolling it into view and putting the caret at the
+start of its content (`marker.end`). Clicking a definition's label (the
+superscript label, also while the line is revealed as source) returns to the
+reference the jump came from, or the first matching reference when no jump is
+remembered; with several references sharing a label it returns to the one
+clicked, leaving the caret immediately after that reference span. A reference
+or label without a counterpart behaves as an ordinary text click. Both use the
+press/release-in-place pattern (dragging cancels) and change only the
+selection and scroll — no edit and no undo entry; read-only surfaces follow
+the same jumps.
 
 **Bold.** gpui's Linux text system only chooses among a family's static faces, so a family that is one variable font file (Adwaita Sans, for one) renders every weight as regular. `Fonts::new` detects that by resolving a bold face and comparing ids, and the painter then emboldens the text itself; a family with real faces is used as is.
 

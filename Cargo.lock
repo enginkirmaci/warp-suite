@@ -8404,7 +8404,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.113"
+version = "0.1.128"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8427,6 +8427,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "unicode-segmentation",
+ "warp-agent-core",
  "warpui-kit-build",
  "warpui-kit-core",
  "warpui-kit-diff",
@@ -8437,8 +8438,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "warp-agent-core"
+version = "0.1.128"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "futures-util",
+ "libc",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-appender",
+ "warpui-kit-build",
+ "warpui-kit-platform",
+ "warpui-kit-worktree",
+]
+
+[[package]]
 name = "warp-flow"
-version = "0.1.152"
+version = "0.1.166"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8460,18 +8482,19 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.152"
+version = "0.1.166"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "warpui-kit-platform",
  "warpui-kit-worktree",
 ]
 
 [[package]]
 name = "warp-installer"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "anyhow",
  "flate2",
@@ -8487,7 +8510,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.63"
+version = "0.1.65"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8532,7 +8555,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.62"
+version = "0.1.65"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8558,7 +8581,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.62"
+version = "0.1.65"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8649,14 +8672,14 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8672,7 +8695,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -8684,7 +8707,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8698,7 +8721,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-picker"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -8707,7 +8730,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8726,7 +8749,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-worktree"
-version = "0.2.217"
+version = "0.2.218"
 dependencies = [
  "anyhow",
  "tempfile",

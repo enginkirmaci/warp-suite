@@ -122,6 +122,29 @@ impl Harness {
         self.settle();
     }
 
+    fn insert_table_removing(&mut self, range: std::ops::Range<usize>) {
+        let editor = self.editor.clone();
+        self.cx
+            .update(|_, cx| editor.update(cx, |state, cx| state.insert_table_removing(range, cx)));
+        self.settle();
+    }
+
+    fn insert_callout_removing(&mut self, range: std::ops::Range<usize>) {
+        let editor = self.editor.clone();
+        self.cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.insert_callout_removing(range, cx))
+        });
+        self.settle();
+    }
+
+    fn insert_footnote_removing(&mut self, range: std::ops::Range<usize>) {
+        let editor = self.editor.clone();
+        self.cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.insert_footnote_removing(range, cx))
+        });
+        self.settle();
+    }
+
     fn act(&mut self, action: impl gpui::Action) {
         self.cx
             .update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
@@ -384,11 +407,122 @@ fn read_only_formatting_and_inserts_change_nothing(tcx: &mut TestAppContext) {
     h.insert_callout();
     h.insert_footnote();
     h.format_removing(0..1, Format::H1);
+    h.insert_table_removing(0..1);
+    h.insert_callout_removing(0..1);
+    h.insert_footnote_removing(0..1);
 
     assert_eq!(
         (h.value(), h.selected_range(), h.revision()),
         before,
         "read-only formatting, inserts and slash acceptance are no-ops"
+    );
+}
+
+#[gpui::test]
+fn slash_insert_acceptance_is_one_undo_step_for_each_insert(tcx: &mut TestAppContext) {
+    let mut h = Harness::open(tcx, "/table");
+    h.select(6..6);
+    h.insert_table_removing(0..6);
+    assert_eq!(h.value(), "|   |   |\n| --- | --- |\n|   |   |\n|   |   |");
+    assert_eq!(h.selected_range(), 2..2);
+    h.act(Undo);
+    assert_eq!(h.value(), "/table");
+    assert_eq!(
+        h.selected_range(),
+        6..6,
+        "undo restores a collapsed token caret"
+    );
+
+    let editor = h.editor.clone();
+    h.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value("/callout".to_string(), window, cx);
+            state.set_selected_range(8..8, cx);
+            state.focus(window, cx);
+        });
+    });
+    h.settle();
+    h.insert_callout_removing(0..8);
+    assert_eq!(h.value(), "> [!note]\n> ");
+    assert_eq!(h.selected_range(), 12..12);
+    h.act(Undo);
+    assert_eq!(h.value(), "/callout");
+    assert_eq!(h.selected_range(), 8..8);
+
+    let editor = h.editor.clone();
+    h.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value("/footnote".to_string(), window, cx);
+            state.set_selected_range(9..9, cx);
+            state.focus(window, cx);
+        });
+    });
+    h.settle();
+    h.insert_footnote_removing(0..9);
+    assert_eq!(h.value(), "[^1]\n\n[^1]: ");
+    assert_eq!(h.selected_range(), 4..4);
+    h.act(Undo);
+    assert_eq!(h.value(), "/footnote");
+    assert_eq!(h.selected_range(), 9..9);
+}
+
+#[gpui::test]
+fn insert_removing_clamps_ranges_and_maps_a_caret_after_the_token(tcx: &mut TestAppContext) {
+    // a selection after the removed token shifts left with the text
+    let mut h = Harness::open(tcx, "pre /table");
+    h.select(10..10);
+    h.insert_table_removing(4..10);
+    assert_eq!(
+        h.value(),
+        "pre \n|   |   |\n| --- | --- |\n|   |   |\n|   |   |"
+    );
+    assert_eq!(h.selected_range(), 7..7);
+
+    // a range whose start sits inside a multibyte char clamps down to a char
+    // boundary; the removed token may run past the end
+    let editor = h.editor.clone();
+    h.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value("é/table".to_string(), window, cx);
+            state.set_selected_range(8..8, cx);
+            state.focus(window, cx);
+        });
+    });
+    h.settle();
+    h.insert_table_removing(1..99);
+    assert_eq!(h.value(), "|   |   |\n| --- | --- |\n|   |   |\n|   |   |");
+    assert_eq!(h.selected_range(), 2..2);
+}
+
+#[gpui::test]
+fn footnote_insert_inside_an_unclosed_fence_or_frontmatter_changes_nothing(
+    tcx: &mut TestAppContext,
+) {
+    let mut h = Harness::open(tcx, "```\ncode");
+    h.select(8..8);
+    let before = (h.value(), h.selected_range(), h.revision());
+    h.insert_footnote();
+    assert_eq!(
+        (h.value(), h.selected_range(), h.revision()),
+        before,
+        "Ekle -> Footnote inside an unclosed fence is a no-op"
+    );
+
+    let editor = h.editor.clone();
+    h.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value("---\ntitle: x\n---\nbody".to_string(), window, cx);
+            state.set_selected_range(7..7, cx);
+            state.focus(window, cx);
+        });
+    });
+    h.settle();
+    let before = (h.value(), h.selected_range(), h.revision());
+    h.insert_footnote();
+    assert_eq!(
+        (h.value(), h.selected_range(), h.revision()),
+        before,
+        "Footnote inside frontmatter is a no-op"
     );
 }
 

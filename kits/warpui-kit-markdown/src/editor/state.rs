@@ -12,8 +12,8 @@ use super::layout::Fonts;
 use super::ops::{self, Change, Selection};
 use super::theme::LiveColors;
 use crate::live::{
-    InlineObjectKind, LiveBlock, LiveBlockKind, LiveDocument, LiveLineKind, Property,
-    is_external_url, parse_document, toggle_task_at,
+    InlineObjectKind, LiveBlock, LiveBlockKind, LiveDocument, LiveLineKind, MarkdownLiveKind,
+    Property, is_external_url, parse_document, toggle_task_at,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -290,6 +290,25 @@ enum Press {
         kind: InlineObjectKind,
         origin: Point<Pixels>,
     },
+    /// Holding a footnote reference or definition label: released in place,
+    /// it jumps to the other end of the pair.
+    Footnote {
+        target: FootnoteClick,
+        origin: Point<Pixels>,
+    },
+}
+
+/// Where a footnote click goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FootnoteClick {
+    /// A reference: remember it and move the caret to the definition.
+    ToDefinition {
+        label: String,
+        reference: Range<usize>,
+        target: usize,
+    },
+    /// A definition's label: return to the remembered (or first) reference.
+    ToReference { label: String },
 }
 
 /// Where Tab goes from a property.
@@ -345,6 +364,9 @@ pub struct LiveEditorState {
     tokens: CodeTokens,
     tokens_revision: u64,
     press: Option<Press>,
+    /// The reference the last footnote jump started from, by label, so the
+    /// definition's label can return to that exact reference.
+    footnote_back: Option<(String, Range<usize>)>,
     caret_on: bool,
     blink_epoch: usize,
     /// The pointer's shape where the text's I-beam does not apply.
@@ -452,6 +474,7 @@ impl LiveEditorState {
             tokens: CodeTokens::default(),
             tokens_revision: u64::MAX,
             press: None,
+            footnote_back: None,
             caret_on: true,
             blink_epoch: 0,
             pointer: None,
@@ -800,6 +823,7 @@ impl LiveEditorState {
         self.marked = None;
         self.goal_x = None;
         self.draft = None;
+        self.footnote_back = None;
         self.scroll.set_top(0.);
         self.reparse();
         self.selection = Selection::caret(self.note_start());
@@ -981,6 +1005,45 @@ impl LiveEditorState {
             return;
         }
         let change = ops::insert_footnote(&self.text, self.selection);
+        self.apply(change, Group::Single, cx);
+    }
+
+    /// Removes a slash token and inserts a table as one undoable edit. Undo
+    /// restores the token and the pre-command selection; a slash host that
+    /// wants the caret after the token places its caret at `range.end` first.
+    pub fn insert_table_removing(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let start = self.clamp_offset(range.start);
+        let end = self.clamp_offset(range.end);
+        let change = ops::insert_table_removing(&self.text, self.selection, start..end);
+        self.apply(change, Group::Single, cx);
+    }
+
+    /// Removes a slash token and inserts a callout as one undoable edit. Undo
+    /// restores the token and the pre-command selection; a slash host that
+    /// wants the caret after the token places its caret at `range.end` first.
+    pub fn insert_callout_removing(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let start = self.clamp_offset(range.start);
+        let end = self.clamp_offset(range.end);
+        let change = ops::insert_callout_removing(&self.text, self.selection, start..end);
+        self.apply(change, Group::Single, cx);
+    }
+
+    /// Removes a slash token and inserts a footnote as one undoable edit. Undo
+    /// restores the token and the pre-command selection; a slash host that
+    /// wants the caret after the token places its caret at `range.end` first.
+    pub fn insert_footnote_removing(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let start = self.clamp_offset(range.start);
+        let end = self.clamp_offset(range.end);
+        let change = ops::insert_footnote_removing(&self.text, self.selection, start..end);
         self.apply(change, Group::Single, cx);
     }
 
@@ -2687,6 +2750,72 @@ impl LiveEditorState {
         (!revealed && hit.offset < object.range.end).then(|| object.kind.clone())
     }
 
+    /// The footnote jump a click would make: a reference whose definition
+    /// exists, or a definition's label whose reference exists. A missing
+    /// counterpart returns `None`, so the press becomes an ordinary text
+    /// click.
+    fn footnote_click(&self, hit: &Hit) -> Option<FootnoteClick> {
+        if hit.past_end || hit.kind != HitKind::Text {
+            return None;
+        }
+        let line = &self.doc.lines[self.doc.line_at(hit.offset)];
+        if let LiveLineKind::FootnoteDefinition { label, .. } = &line.kind
+            && label.start <= hit.offset
+            && hit.offset <= label.end
+        {
+            let name = self.text[label.clone()].to_string();
+            return (!footnote_references(&self.doc, &self.text, &name).is_empty())
+                .then_some(FootnoteClick::ToReference { label: name });
+        }
+        for span in &line.spans {
+            if span.kind != MarkdownLiveKind::FootnoteRef {
+                continue;
+            }
+            // a definition's own marker is not a reference
+            if let LiveLineKind::FootnoteDefinition { marker, .. } = &line.kind
+                && span.range.start < marker.end
+            {
+                continue;
+            }
+            if span.range.start <= hit.offset && hit.offset <= span.range.end {
+                let label = footnote_reference_label(&self.text, &span.range)?.to_string();
+                let target = footnote_definition_end(&self.doc, &self.text, &label)?;
+                return Some(FootnoteClick::ToDefinition {
+                    label,
+                    reference: span.range.clone(),
+                    target,
+                });
+            }
+        }
+        None
+    }
+
+    /// Moves the selection (and with it the scroll into view) for a footnote
+    /// click; no text edit and no undo entry are recorded.
+    fn jump_footnote(&mut self, click: FootnoteClick, cx: &mut Context<Self>) {
+        match click {
+            FootnoteClick::ToDefinition {
+                label,
+                reference,
+                target,
+            } => {
+                self.footnote_back = Some((label, reference));
+                self.set_selection(Selection::caret(target), cx);
+            }
+            FootnoteClick::ToReference { label } => {
+                let references = footnote_references(&self.doc, &self.text, &label);
+                let remembered = self.footnote_back.as_ref().and_then(|(back, range)| {
+                    (back == &label && references.iter().any(|found| found == range))
+                        .then(|| range.clone())
+                });
+                let target = remembered.or_else(|| references.first().cloned());
+                if let Some(reference) = target {
+                    self.set_selection(Selection::caret(reference.end), cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2717,6 +2846,14 @@ impl LiveEditorState {
                 if plain && let Some(kind) = self.link_at(&hit, focused) {
                     self.press = Some(Press::Link {
                         kind,
+                        origin: event.position,
+                    });
+                    cx.notify();
+                    return;
+                }
+                if plain && let Some(target) = self.footnote_click(&hit) {
+                    self.press = Some(Press::Footnote {
+                        target,
                         origin: event.position,
                     });
                     cx.notify();
@@ -2824,7 +2961,7 @@ impl LiveEditorState {
                 }
                 self.drag_scroll(event.position, cx);
             }
-            Some(Press::Link { origin, .. }) => {
+            Some(Press::Link { origin, .. }) | Some(Press::Footnote { origin, .. }) => {
                 let moved =
                     (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs();
                 if moved > px(4.) {
@@ -2835,7 +2972,10 @@ impl LiveEditorState {
             _ => {
                 let focused = self.focus_handle.is_focused(window);
                 let pointer = self.hit_at(event.position).and_then(|hit| match hit.kind {
-                    HitKind::Text if self.link_at(&hit, focused).is_some() => {
+                    HitKind::Text
+                        if self.link_at(&hit, focused).is_some()
+                            || self.footnote_click(&hit).is_some() =>
+                    {
                         Some(CursorStyle::PointingHand)
                     }
                     HitKind::Text => None,
@@ -2885,6 +3025,10 @@ impl LiveEditorState {
         match self.press.take() {
             Some(Press::Link { kind, .. }) => {
                 self.follow(kind, window, cx);
+                cx.notify();
+            }
+            Some(Press::Footnote { target, .. }) => {
+                self.jump_footnote(target, cx);
                 cx.notify();
             }
             Some(Press::Selecting) | None => {}
@@ -3170,6 +3314,47 @@ impl EntityInputHandler for LiveEditorState {
         let hit = self.hit_at(position)?;
         Some(self.offset_to_utf16(hit.offset))
     }
+}
+
+/// The label inside a `[^label]` reference span (a definition's marker span
+/// strips the same way).
+fn footnote_reference_label<'a>(text: &'a str, range: &Range<usize>) -> Option<&'a str> {
+    let raw = text.get(range.clone())?;
+    let rest = raw.strip_prefix("[^")?;
+    let close = rest.find(']')?;
+    Some(&rest[..close])
+}
+
+/// Where a definition's content starts, when `label` has one.
+fn footnote_definition_end(doc: &LiveDocument, text: &str, label: &str) -> Option<usize> {
+    doc.lines.iter().find_map(|line| match &line.kind {
+        LiveLineKind::FootnoteDefinition { label: own, marker } if &text[own.clone()] == label => {
+            Some(marker.end)
+        }
+        _ => None,
+    })
+}
+
+/// Every reference span carrying `label`, in document order. A definition's
+/// own marker is not a reference, but references in its body are.
+fn footnote_references(doc: &LiveDocument, text: &str, label: &str) -> Vec<Range<usize>> {
+    let mut references = Vec::new();
+    for line in &doc.lines {
+        for span in &line.spans {
+            if span.kind != MarkdownLiveKind::FootnoteRef {
+                continue;
+            }
+            if let LiveLineKind::FootnoteDefinition { marker, .. } = &line.kind
+                && span.range.start < marker.end
+            {
+                continue;
+            }
+            if footnote_reference_label(text, &span.range) == Some(label) {
+                references.push(span.range.clone());
+            }
+        }
+    }
+    references
 }
 
 /// The scrollbar for `scroll`.
