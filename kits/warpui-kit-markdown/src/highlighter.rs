@@ -9,7 +9,7 @@ use crate::live::{self, MarkdownLiveKind};
 
 use gpui::{
     Context, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle,
-    UnderlineStyle, Window, hsla, px,
+    UnderlineStyle, Window, px,
 };
 use gpui_kit::component::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
@@ -97,11 +97,11 @@ impl MarkdownLiveHighlighter {
                 style.color = Some(palette::accent_ink().into());
             }
             MarkdownLiveKind::CodeFence => {
-                style.background_color = Some(hsla(0., 0., 0., 0.16));
+                style.background_color = Some(palette::CODE_FENCE_BG);
                 style.color = Some(palette::text_muted().into());
             }
             MarkdownLiveKind::CodeBlock => {
-                style.background_color = Some(hsla(0., 0., 0., 0.16));
+                style.background_color = Some(palette::CODE_FENCE_BG);
             }
             MarkdownLiveKind::LinkText | MarkdownLiveKind::WikiLink | MarkdownLiveKind::Embed => {
                 style.color = Some(palette::accent_ink().into());

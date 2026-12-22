@@ -214,3 +214,67 @@ fn the_bar_carries_a_bare_glyph(cx: &mut TestAppContext) {
 fn minimize_follows_the_session_through_the_seam(_cx: &mut TestAppContext) {
     assert_eq!(shell::minimize_control_visible(), !shell::is_hyprland());
 }
+
+struct FamilyRow;
+
+impl Render for FamilyRow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(shell::family_links(AppId::Station, false))
+    }
+}
+
+/// The shared family row is every windowed sibling except the current app, in
+/// suite order, and never the hosted SnapIt.
+#[gpui_kit::gpui::test]
+fn family_links_are_the_windowed_siblings_in_suite_order(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_root, visual) = cx.add_window_view(|_, _| FamilyRow);
+    visual.simulate_resize(size(px(900.), px(60.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| drop(window.draw(cx)));
+
+    let order = ["agent", "notes", "flow", "pomodoro", "scribe"];
+    let mut last = -1.0_f32;
+    for key in order {
+        let selector: &'static str = Box::leak(format!("station-launch-{key}").into_boxed_str());
+        let at = bounds(visual, selector);
+        assert!(
+            at.origin.x.as_f32() > last,
+            "{selector} follows the previous sibling ({at:?})"
+        );
+        last = at.origin.x.as_f32();
+    }
+    assert!(visual.debug_bounds("station-launch-station").is_none());
+    assert!(visual.debug_bounds("station-launch-snapit").is_none());
+}
+
+struct FilteredFamilyRow;
+
+impl Render for FilteredFamilyRow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(shell::family_links_with(
+            AppId::Station,
+            false,
+            |id| matches!(id, AppId::Agent | AppId::Notes),
+            |_, _, _, _| {},
+        ))
+    }
+}
+
+/// `family_links_with` keeps the current app out and narrows the row to the
+/// caller's availability filter.
+#[gpui_kit::gpui::test]
+fn family_links_with_honours_the_availability_filter(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_root, visual) = cx.add_window_view(|_, _| FilteredFamilyRow);
+    visual.simulate_resize(size(px(900.), px(60.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(visual.debug_bounds("station-launch-agent").is_some());
+    assert!(visual.debug_bounds("station-launch-notes").is_some());
+    assert!(visual.debug_bounds("station-launch-flow").is_none());
+    assert!(visual.debug_bounds("station-launch-station").is_none());
+}

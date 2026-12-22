@@ -373,6 +373,8 @@ pub fn tint(color: Rgba) -> Hsla {
 // ---- code ------------------------------------------------------------------
 
 pub const CODE_FG: Rgba = TEXT;
+/// The translucent black wash under an inline code fence in the live editor.
+pub const CODE_FENCE_BG: Hsla = hsla(0., 0., 0., 0.16);
 
 // ---- diffs -----------------------------------------------------------------
 

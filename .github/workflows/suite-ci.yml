@@ -96,6 +96,12 @@ jobs:
         # the check the audit that found 10 drifted names never had.
         run: python3 scripts/meta/check-icons.py
 
+      - name: UI system
+        # Radii, literal type, raw colours, the shared control/dialog/family
+        # shapes and the docs' compact tier: the visual rules the audit found
+        # drifting, checked at the source before a screenshot can catch them.
+        run: python3 scripts/meta/check-ui.py
+
       - name: cargo clippy
         run: |
           cargo clippy --all-targets \

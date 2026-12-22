@@ -18,6 +18,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Div, ElementId, FontWeight, IntoElement, SharedString, Stateful, canvas, div, px,
 };
+use std::rc::Rc;
 
 use crate::a11y::A11y as _;
 use crate::icon::icon;
@@ -184,7 +185,7 @@ pub(crate) fn selector_for(id: &ElementId) -> String {
 /// One linked app in [`app_links`]: a 28px tile in the app's own mark.
 ///
 /// The element id doubles as the debug selector, so a probe reaches the link
-/// by the same name the app passed in (`notes-toggle`, `launch-station`) and
+/// by the same name the app passed in (`notes-launch-station`) and
 /// the callers do not have to restate it. The mark is the family's two-tone
 /// one from [`crate::about`], so a link reads in the same graphite as the
 /// titlebar's own tile.
@@ -212,6 +213,58 @@ pub fn app_link(
         .hover(|d| d.bg(palette::raised()))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(crate::about::mark(app, 18.))
+}
+
+/// The family row every window's title bar carries: the windowed siblings in
+/// suite order, each in its own mark, minus the app that is drawing it. SnapIt
+/// is hosted (no window), so it is not a title-bar destination.
+///
+/// The default opens a sibling through the suite registry; an app with its own
+/// launch path uses [`family_links_with`] instead.
+pub fn family_links(current: crate::about::AppId, show_tooltips: bool) -> Div {
+    family_links_with(
+        current,
+        show_tooltips,
+        |_| true,
+        |app, _, _, _| {
+            let binary = crate::about::app(app).binary;
+            if let Err(error) = warpui_kit_platform::sibling::open(binary) {
+                tracing::warn!("could not launch {binary}: {error}");
+            }
+        },
+    )
+}
+
+type FamilyVisible = dyn Fn(crate::about::AppId) -> bool;
+type FamilyOpen = dyn Fn(crate::about::AppId, &gpui::ClickEvent, &mut gpui::Window, &mut gpui::App);
+
+/// [`family_links`] with an availability filter and a caller-owned launch
+/// action: Warp Station gates Agent and Notes behind its own settings, and it
+/// opens both through its store rather than the generic sibling spawner.
+pub fn family_links_with(
+    current: crate::about::AppId,
+    show_tooltips: bool,
+    visible: impl Fn(crate::about::AppId) -> bool + 'static,
+    on_open: impl Fn(crate::about::AppId, &gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)
+    + 'static,
+) -> Div {
+    let visible: Rc<FamilyVisible> = Rc::new(visible);
+    let on_open: Rc<FamilyOpen> = Rc::new(on_open);
+    let mut row = app_links();
+    for app in crate::about::SUITE {
+        if app.hosted || app.id == current || !visible(app.id) {
+            continue;
+        }
+        let label = format!("Open {}", app.name);
+        let id = ElementId::Name(format!("{}-launch-{}", current.key(), app.key()).into());
+        let callback = on_open.clone();
+        let link = app_link(id, app.id, label.clone());
+        let link = crate::tooltip::with_tooltip(link, show_tooltips, label);
+        let app_id = app.id;
+        row =
+            row.child(link.on_click(move |event, window, cx| callback(app_id, event, window, cx)));
+    }
+    row
 }
 
 /// The titlebar zoom button's glyph: the window-state mark, one square while

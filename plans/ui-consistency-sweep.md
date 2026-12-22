@@ -80,6 +80,7 @@ then split into safe visual corrections and owner decisions.
 - `cargo clippy --all-targets` with `-D warnings` on the four kits
 - `cargo clippy --no-deps --all-targets` with `-D warnings` on the six apps
 - `python3 scripts/meta/check-icons.py`
+- `python3 scripts/meta/check-ui.py`
 
 ## Owner-approved follow-up landed
 
@@ -113,6 +114,34 @@ then split into safe visual corrections and owner decisions.
 7. **Compact tier.** The design system documents a 26px compact icon verb
    (`icon_small` 16) for Pomodoro's stepper/mini controls, Notes' list heads and
    Station's diff header; dense row/tab verbs remain 22–24px with `icon_tiny`.
+
+## Second pass
+
+- **Shared family row.** `shell::family_links(current, show_tooltips)` and
+  `shell::family_links_with` now draw every windowed sibling in suite order,
+  minus the current app and hosted SnapIt. All six windowed apps use the row;
+  Station keeps its Agent/Notes gates and store-backed launch paths through the
+  `_with` form. Notes drops its wordmark only while repository-scoped so the
+  scope chip, up verb and family row fit the 1180 window.
+- **Remaining Station findings:** Settings/Tools buttons and page heads,
+  Formatters segmented control, tool card edges/captions, Clipboard password
+  clear, PR preview geometry, issue loading state, Pipelines focus divider,
+  busy primary, failed-run tint, worktree Remove danger ink, tag/sort trigger
+  heights, list-head geometry, PR commit rail/type, merge base toggle and empty
+  detail.
+- **Remaining Agent findings:** sidebar row verbs (24px/4px), sidebar title at
+  `font_name`, settings subheads, padded gutter/attachment/state controls.
+- **Remaining Notes findings:** disabled AI row matches the kit disabled shape;
+  format-bar icons and labels share one hover treatment.
+- **Remaining Flow/Pomodoro findings:** status group 30px/44px header, rail
+  verb 26px, Pomodoro cycle dots 8/6 on `line_strong`.
+- **Regression check.** `scripts/meta/check-ui.py` scans the kit sources and,
+  when app checkouts are linked, every app source for off-grid radii, literal
+  text sizes, raw colours, the shared menu/diff/dialog/picker invariants, the
+  family row and the documented compact tier. Suite CI runs its kit half (a
+  fresh clone has no app checkouts); every app now also carries a
+  `family_shapes_probe` assertion that its title bar uses the shared row, so
+  the app half is caught in the app's own CI.
 
 ## Deliberately not changed
 

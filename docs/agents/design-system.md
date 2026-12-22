@@ -436,13 +436,12 @@ mockup, and use the shared helper where one exists.
   and the 34px kit buttons made the same card carry three heights. Notes'
   prompt, quick open, shortcut sheet and Trash are this same card.
 - **Primary action:** one to a surface. Fill with `.bg(accent())` and
-  `.text_color(on_accent())`; Warp Station's primary paths hover
-  `accent_hover()`, while warp-notes' primary button and warp-agent's shared
-  `controls::button(…, BtnKind::Primary(accent), …)` dim to 0.9. The **fill**
-  marks it primary — every button label is `MEDIUM` at `font_control`, the
-  same as the chip beside it. A semibold primary read as a taller control next
-  to a medium chip (the About head's `Release notes` / `Copy version` pair),
-  so the family keeps one button weight.
+  `.text_color(on_accent())`. The filled primary dims to 0.9 on hover in every
+  app, including Warp Station's split and hand-built primaries. The **fill**
+  marks it primary — every button label is `MEDIUM` at `font_control`, the same
+  as the chip beside it. A semibold primary read as a taller control next to a
+  medium chip (the About head's `Release notes` / `Copy version` pair), so the
+  family keeps one button weight.
 - **Ghost action:** `ghost_bg()` / `ghost_border()` (station) read the live
   ramp; `GHOST_BORDER_HOVER` is still a Copper constant on the dialogs'
   secondary hover edge.
@@ -465,7 +464,7 @@ mockup, and use the shared helper where one exists.
   working, and the trigger closes the menu by hitting the catcher instead of
   toggling it straight back open. Warp Station's pull-request head menus
   (`ui::pull_request::menu_layer`) are this one.
-- **Title bar:** one shape in all five windows, assembled from the kit's
+- **Title bar:** one shape in all six windows, assembled from the kit's
   shapes rather than by hand. `[glyph] [wordmark] │ [siblings] … [icons] │
   [minimize] [zoom] [close]`, and the cluster ends at the window edge.
   1. **Lockup.** `about::glyph(id, icon_large(), accent_ink())` — the app's
@@ -474,11 +473,15 @@ mockup, and use the shared helper where one exists.
      `accent_ink()`, one lowercase token with no hyphen (`warpstation`,
      `warpflow`, `warppomodoro`). The word comes from `AppId::key()`, never a
      literal, so a bar cannot name an app it is not. The About screen keeps
-     its two-tone tiled marks; only the bar is bare.
-  2. **Family row.** `shell::app_links()` holding the siblings this window can
-     open, always in suite order (`station`, `agent`, `notes`, `flow`,
-     `pomodoro`), so the row reads the same everywhere. An app draws only what
-     it can actually launch — no window gains a link it cannot serve.
+     its two-tone tiled marks; only the bar is bare. A repository-scoped Notes
+     bar drops the wordmark but keeps the mark: the scope chip, the up verb and
+     the family row together need that width at the 1180 window.
+  2. **Family row.** `shell::family_links(current, show_tooltips)` draws every
+     windowed sibling in suite order (`station`, `agent`, `notes`, `flow`,
+     `pomodoro`, `scribe`), minus the app drawing the bar. SnapIt is hosted and
+     has no window, so it is not a link. `family_links_with` adds an
+     availability filter and a caller-owned launch action for an app that gates
+     or routes a sibling itself (Warp Station does this for Agent and Notes).
   3. **Rules.** Three `shell::bar_separator()`s: after the wordmark, before the
      right-hand icons, and between the icons and the window cluster.
   4. **Flush cluster.** `shell::window_cluster()`, box to box with no gap, and
