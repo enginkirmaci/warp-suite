@@ -8455,6 +8455,7 @@ dependencies = [
  "tracing-appender",
  "warpui-kit-build",
  "warpui-kit-platform",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8493,7 +8494,7 @@ dependencies = [
 
 [[package]]
 name = "warp-installer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "dunce",
