@@ -8,13 +8,13 @@
 # `version` names the combined suite release. It is deliberately independent of
 # the kit and app versions.
 [suite]
-version = "0.2.226"
+version = "0.2.231"
 
 [kits]
 # The newest **published** kit tag, not the workspace version: an app pins a
 # tag that exists so its own CI can resolve it. The suite's `suite-ci.yml` job
 # resolves this tag and refuses the build when it is missing.
-tag = "kits-v0.2.224"
+tag = "kits-v0.2.225"
 
 [apps.warp-station]
 repo = "enginkirmaci/warp-station"
@@ -22,7 +22,7 @@ tag = "v0.1.173"
 
 [apps.warp-agent]
 repo = "enginkirmaci/warp-agent"
-tag = "v0.1.147"
+tag = "v0.1.149"
 
 [apps.warp-notes]
 repo = "enginkirmaci/warp-notes"
