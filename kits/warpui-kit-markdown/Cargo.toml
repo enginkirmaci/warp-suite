@@ -1,6 +1,6 @@
 [package]
 name = "warpui-kit-markdown"
-version = "0.2.224"
+version = "0.2.225"
 edition.workspace = true
 description = "Obsidian-style live markdown engine for gpui-kit editors: span parser, editor highlighter and formatting ops"
 license = "MIT"

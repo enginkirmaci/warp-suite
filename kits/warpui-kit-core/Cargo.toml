@@ -1,6 +1,6 @@
 [package]
 name = "warpui-kit-core"
-version = "0.2.224"
+version = "0.2.225"
 edition.workspace = true
 description = "Theme palette, bundled fonts, type scale and shared control helpers for the warpui-kit GPUI components"
 license = "MIT"

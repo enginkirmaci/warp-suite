@@ -1,6 +1,6 @@
 [package]
 name = "warpui-kit-build"
-version = "0.2.224"
+version = "0.2.225"
 edition.workspace = true
 description = "Build-script facts (version, commit, channel) and Windows resource metadata shared by the warp-suite binaries"
 license = "MIT"

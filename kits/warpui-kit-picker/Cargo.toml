@@ -1,6 +1,6 @@
 [package]
 name = "warpui-kit-picker"
-version = "0.2.224"
+version = "0.2.225"
 edition.workspace = true
 description = "Filtered select-style picker for gpui-kit applications: trigger, filter input, virtualized rows and overlay popups"
 license = "MIT"
