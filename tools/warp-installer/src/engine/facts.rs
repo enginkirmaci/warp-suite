@@ -1,6 +1,7 @@
 //! Version and build facts shared by the engine and the binaries it builds.
 
 use anyhow::{Context, bail};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -39,6 +40,50 @@ fn validate_version(version: &str) -> anyhow::Result<()> {
         bail!("version {version:?} is not MAJOR.MINOR.PATCH");
     }
     Ok(())
+}
+
+/// The kit line's version and its per-crate versions, from `version.toml`'s
+/// `[kit]` tables. The suite line above them is the combined release's
+/// version and is deliberately not used for a kit snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KitFacts {
+    pub version: String,
+    pub crates: BTreeMap<String, String>,
+}
+
+pub fn read_kit_facts(root: &Path) -> anyhow::Result<KitFacts> {
+    let path = root.join("version.toml");
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let value: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let kit = value
+        .get("kit")
+        .ok_or_else(|| anyhow::anyhow!("{} has no [kit] table", path.display()))?;
+    let version = kit
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{} has no [kit].version", path.display()))?;
+    validate_version(version)?;
+    let mut crates = BTreeMap::new();
+    if let Some(table) = kit.get("crates").and_then(toml::Value::as_table) {
+        for (name, value) in table {
+            let Some(crate_version) = value.as_str().map(str::trim) else {
+                bail!("{} [kit.crates].{name} is not a string", path.display());
+            };
+            validate_version(crate_version)?;
+            crates.insert(name.clone(), crate_version.to_string());
+        }
+    }
+    if crates.is_empty() {
+        bail!("{} [kit.crates] is empty", path.display());
+    }
+    Ok(KitFacts {
+        version: version.to_string(),
+        crates,
+    })
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {

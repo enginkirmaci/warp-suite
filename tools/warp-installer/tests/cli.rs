@@ -352,6 +352,30 @@ fn help_lists_common_workflow_examples() {
 }
 
 #[test]
+fn version_names_the_engine_line() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = run(tmp.path(), &["--version"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains(&format!("warp-installer {}", env!("CARGO_PKG_VERSION"))),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn build_dry_run_needs_changed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = run(tmp.path(), &["build", "--dry-run"]);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("--dry-run requires --changed"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
 fn sync_fast_forwards_the_suite_checkout() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let checkout = tmp.path().join("warp-suite");

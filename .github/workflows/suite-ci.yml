@@ -78,6 +78,15 @@ jobs:
         # fails only on the states that cannot be right.
         run: python3 scripts/meta/check-pins.py
 
+      - name: Version lines
+        # Three independent lines live in version.toml: the suite PATCH, the
+        # kit line with one version per crate, and the engine line. The kit
+        # and engine versions are literal in their manifests so an ordinary
+        # commit never rewrites a Cargo file; this step proves the copies did
+        # not drift and that no suite version crept back into the workspace
+        # manifest, where it would invalidate every app fingerprint.
+        run: python3 scripts/meta/version.py check
+
       - name: cargo fmt --check
         run: cargo fmt --all --check
 

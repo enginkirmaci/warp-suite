@@ -17,38 +17,51 @@ use super::support::{canonicalize, host_platform, write_text};
 
 pub fn usage() -> &'static str {
     "\
-warp-installer engine commands:
+warp-installer engine commands, grouped by what you are doing:
 
+Develop
   setup [--root DIR] [--source DIR] [--check] [--dry-run] [--no-clone] [--replace-target]
         clone missing app repositories, link them into apps/, and repair target and kit links
   sync [--root DIR] [--app NAME]... [--check] [--dry-run]
         fast-forward the suite checkout and linked app checkouts; --app narrows the run to apps
-  build [--root DIR] [--app NAME]... [--changed] [--allow-dirty]
-        build apps and write their canonical payloads and platform packages
+  build [--root DIR] [--app NAME]... [--changed] [--dry-run] [--allow-dirty]
+        build apps and write their canonical payloads and platform packages;
+        --changed builds only apps whose fingerprint changed, --dry-run only reports
+
+Release
   build --standalone [--root APP_DIR] [--allow-dirty]
         build one app from its own repository (used by the app release workflow)
+  kit build
+        write the kit source snapshot, fact file and checksums under dist/kits/,
+        named by the kit line ([kit].version), not by the suite version
+  suite assemble --version V [--artifacts DIR] [--out DIR] [--helper-linux PATH] [--helper-windows PATH]
+        assemble the combined suite from pinned app releases without rebuilding them
+
+Publish
   channel list
   channel set <name> <repo> [--branch BRANCH] [--default] [--platform PLATFORM]...
         platforms default to the current host for a new channel and are preserved otherwise
   channel default <name>
   channel publish [NAME] [--app NAME]... [--no-sync] [--dry-run]
         sync apps, build only changed apps, and publish their artifact tags and manifest
-  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run]
-        fetch only artifacts whose digest differs from the installed state and install them
+
+Install
   install [--bundle DIR]
         install an extracted combined suite bundle for the current user
   install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run]
         install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
+  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run]
+        fetch only artifacts whose digest differs from the installed state and install them
   uninstall [--app NAME]... | --all
         remove channel- or locally-installed apps and their recorded files
   uninstall --bundle
         remove the combined suite bundle installed by `install --bundle`
+
+Inspect
   status
         show configured channels and managed installs
-  suite assemble --version V [--artifacts DIR] [--out DIR] [--helper-linux PATH] [--helper-windows PATH]
-        assemble the combined suite from pinned app releases without rebuilding them
-  kit build
-        write the kit source snapshot, fact file and checksums under dist/kits/
+  version | --version
+        print the delivery engine's version
 
 Examples:
   warp-installer setup --check  # Check app links and setup state without changing anything.
@@ -60,6 +73,8 @@ Examples:
   warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
   warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
   warp-installer update --channel team  # Install team artifacts that differ from the installed state.
+  warp-installer build --changed --dry-run  # Report which apps would rebuild without starting a build.
+  warp-installer --version  # Print the delivery engine version.
 "
 }
 
@@ -228,6 +243,7 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     let mut standalone = false;
     let mut allow_dirty = false;
     let mut changed = false;
+    let mut dry_run = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -236,6 +252,7 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
             "--standalone" => standalone = true,
             "--allow-dirty" => allow_dirty = true,
             "--changed" => changed = true,
+            "--dry-run" => dry_run = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -244,9 +261,12 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
         }
         index += 1;
     }
+    if dry_run && !changed {
+        bail!("--dry-run requires --changed");
+    }
     let platform = host_platform();
     let options = BuildOptions {
-        require_clean: !allow_dirty,
+        require_clean: !allow_dirty && !dry_run,
     };
     if standalone {
         if !apps.is_empty() {
@@ -268,6 +288,14 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
                 && archive.is_file()
             {
                 println!("unchanged    {}", app.app_id);
+                return Ok(());
+            }
+            if dry_run {
+                println!(
+                    "would build  {}: {}",
+                    app.app_id,
+                    short_commit(&fingerprint.commit)
+                );
                 return Ok(());
             }
             let info = build::build_standalone_app(&app, &options)?;
@@ -315,6 +343,14 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
                 println!("unchanged    {}", app.name);
                 continue;
             }
+            if dry_run {
+                println!(
+                    "would build  {}: {}",
+                    app.name,
+                    short_commit(&fingerprint.commit)
+                );
+                continue;
+            }
         }
         match build::build_suite_app(&suite, app, &options) {
             Ok(info) => {
@@ -329,7 +365,7 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
             }
         }
     }
-    if changed {
+    if changed && !dry_run {
         record.schema_version = 1;
         save_record(&record_path, &record)?;
     }
@@ -347,6 +383,10 @@ fn built_archive(root: &Path, app: &super::config::App, platform: &str) -> anyho
     let version = app.version()?;
     let name = package::archive_name(&app.name, &version, platform)?;
     Ok(root.join("dist").join(platform).join(&app.name).join(name))
+}
+
+fn short_commit(commit: &str) -> &str {
+    &commit[..commit.len().min(7)]
 }
 
 fn print_package(info: &build::PackageInfo) {

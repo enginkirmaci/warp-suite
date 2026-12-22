@@ -128,6 +128,7 @@ warp-installer sync --app warp-notes --check          # report, change nothing
 warp-installer sync --dry-run
 warp-installer build --app warp-notes                 # suite-local build + package
 warp-installer build --changed                        # only apps whose fingerprint changed
+warp-installer build --changed --dry-run              # report the same decision, build nothing
 warp-installer build --standalone --root ../warp-notes  # app-repo release build
 warp-installer install --local --app warp-notes        # install a built app into ~/.local
 warp-installer install --local --build --app warp-notes  # build + install in one go (dirty allowed)
@@ -155,6 +156,12 @@ as cargo `--config` patches, while standalone builds use the app's
 such an app on Windows through `warp-installer build --app <name>` or
 `warp-installer install --local --build --app <name>` rather than a bare
 suite-root `cargo build -p <name>`.
+
+`--changed` compares one fingerprint per app. The suite version line and
+`Cargo.lock` are not inputs, so an ordinary warp-suite commit rebuilds
+nothing; a kit source or kit release version change rebuilds the apps whose
+kit closure includes it. The full contract, and every other delivery command,
+is in [`delivery.md`](delivery.md).
 
 `sync` fast-forwards the warp-suite checkout itself and then the linked apps on
 `main`; `--app` narrows the run to the named apps. It never merges, rebases,

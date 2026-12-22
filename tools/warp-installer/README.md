@@ -3,8 +3,12 @@
 The delivery engine for warp-suite: clone and sync app checkouts, build and
 install payloads, publish and update team channels, and assemble releases.
 
-Run `warp-installer --help` for the full command list. Run suite commands from
-a warp-suite checkout, or pass `--root DIR` to point at one.
+Run `warp-installer --help` for the command list grouped by workflow (develop,
+release, publish, install), and `warp-installer --version` for the engine line.
+Run suite commands from a warp-suite checkout, or pass `--root DIR` to point at
+one. The agent-facing intent-to-command map, the change-detection contract and
+the safety rules are in
+[`docs/agents/delivery.md`](../../docs/agents/delivery.md).
 
 ## Setup and sync
 
@@ -24,6 +28,25 @@ then every linked app checkout on `main`; `--app` narrows the run to the named
 apps. It never merges, rebases, resets or stashes, and leaves diverged or dirty
 trees alone.
 
+## Builds and changed-only builds
+
+```sh
+warp-installer build --app warp-notes  # One app: payload and archive under dist/<platform>/<app>/.
+warp-installer build --changed --dry-run  # Report what would rebuild; build nothing.
+warp-installer build --changed  # Build only apps whose fingerprint changed.
+warp-installer build --standalone --root ../warp-notes  # One app's release asset, in its own repository.
+```
+
+`build --changed` keeps one fingerprint per app in
+`.build/warp-suite-build.json` and skips an app whose fingerprint and archive
+already agree. The fingerprint covers the app commit and dirty state, the
+workspace config with the suite version normalized out, the kit crates that app
+compiles (manifest versions included), the toolchain, `app.toml`, the platform
+and the engine's `FINGERPRINT_VERSION`. The suite's version line and
+`Cargo.lock` are deliberately not inputs, so a docs-only commit rebuilds
+nothing. `--dry-run` prints `would build` or `unchanged` without starting
+cargo.
+
 ## Local build and install
 
 ```sh
@@ -41,6 +64,20 @@ skipped instead of reported as `updated`. Plain `warp-installer build` still
 writes archives for channel and release use and requires clean checkouts unless
 `--allow-dirty` is passed.
 
+## Kit output and versions
+
+```sh
+warp-installer kit build  # Snapshot the kits into dist/kits/.
+```
+
+`kit build` writes `dist/kits/warp-suite-kits-<kit version>.tar.gz`, a
+`kits.toml` recording the kit line's commit, tag and per-crate versions, and
+`SHA256SUMS`. The snapshot is named by the kit line (`version.toml [kit]`), not
+by the suite version. Versions move only through
+`python3 scripts/meta/version.py bump-kit` (changed crates plus the kit line)
+and `bump-engine` (the engine line); see
+[`docs/agents/versioning.md`](../../docs/agents/versioning.md).
+
 ## Channel and update
 
 ```sh
@@ -55,7 +92,16 @@ warp-installer update --channel team --dry-run  # Show what would be fetched and
 
 `channel set` saves a named channel repository. New channels default to the
 current host platform, and `--platform` lists the platforms allowed to publish
-to that channel. `channel publish` syncs and publishes only changed apps, and
-refuses to run on a platform the channel does not allow. `update` fetches and
-installs artifacts whose digest differs from the installed state on a team
-machine.
+to that channel. `channel publish` syncs and publishes only changed apps,
+reusing an artifact whose fingerprint still matches the manifest, and refuses to
+run on a platform the channel does not allow. `update` fetches and installs
+artifacts whose digest differs from the installed state on a team machine.
+
+## Inspect
+
+```sh
+warp-installer --version  # The engine line, not the suite version.
+warp-installer status  # Host platform, configured channels, managed installs.
+warp-installer list  # The ~/.warp/apps.json registry this engine owns.
+warp-installer doctor  # Fail when a registered path is missing.
+```

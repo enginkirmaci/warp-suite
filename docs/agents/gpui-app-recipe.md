@@ -28,10 +28,11 @@ exception now, not the rule.
 ```toml
 [package]
 name = "myapp"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 description = "One line"
-license.workspace = true
+license = "GPL-3.0"
+repository = "https://github.com/enginkirmaci/myapp"
 publish = false
 
 # src/lib.rs is the probe boundary (tests/ build the real views); the binary is

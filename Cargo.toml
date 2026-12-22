@@ -37,12 +37,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.226"
 edition = "2024"
-# Apps inherit GPL-3.0; every kit overrides this with "MIT" in its own
-# manifest. The publishable kits inherit the suite URL the same way.
-license = "GPL-3.0"
+# Licences stay literal per manifest: apps are GPL-3.0, kits are MIT, and the
+# engine is GPL-3.0. Only the publishable kits inherit the suite URL.
 repository = "https://github.com/enginkirmaci/warp-suite"
+# Deliberately no `version` here. The suite line lives in version.toml and is
+# not a Cargo fact; each kit crate and the warp-installer engine carry a
+# literal version that scripts/meta/version.py writes only on a release, and
+# an app checkout carries its own version.toml. A version key here would make
+# every commit rewrite this file and invalidate every app's build fingerprint.
 
 # One owner for every dependency more than one member uses.
 #

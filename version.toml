@@ -1,4 +1,33 @@
-# The suite's version: the one source of truth.
+# The suite's version: the one source of truth for the suite release line.
 # scripts/meta/version.py is the only writer. MINOR/MAJOR move by hand; PATCH moves
 # on every commit (pre-commit hook) and never resets.
-version = "0.2.226"
+#
+# Three independent lines live in this file because this repository carries
+# three kinds of release: the suite line above (the combined release tag
+# `v<version>`), the kit line (`kits-v<version>`) with one version per crate,
+# and the delivery engine's own line. An ordinary commit touches only the suite
+# PATCH; the other two move only with the thing they describe.
+version = "0.2.227"
+
+[kit]
+# The kit line's release version: the `kits-v<version>` tag. It moves when a
+# kit release is cut (`version.py bump-kit`), never on an ordinary commit.
+version = "0.2.224"
+
+[kit.crates]
+# One version per kit crate, written into that crate's `Cargo.toml`. A crate's
+# version moves only in the release that ships its changed bytes, so a version
+# bump alone never rebuilds an app.
+warpui-kit-build = "0.2.224"
+warpui-kit-core = "0.2.224"
+warpui-kit-diff = "0.2.224"
+warpui-kit-markdown = "0.2.224"
+warpui-kit-picker = "0.2.224"
+warpui-kit-platform = "0.2.224"
+warpui-kit-worktree = "0.2.224"
+
+[engine]
+# The warp-installer engine's own line. It moves by hand (`version.py
+# bump-engine`) when the CLI surface or a published schema changes; it is not
+# the suite version, and the engine ships inside suite releases.
+version = "0.2.0"

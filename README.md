@@ -88,6 +88,10 @@ shell profile.
 All delivery commands are subcommands of `warp-installer`. It is the only
 writer of `~/.warp/apps.json`; the registry commands (`register`, `ensure`,
 `set`, `list`, `doctor`) remain available alongside the engine commands.
+`warp-installer --help` groups the engine commands by workflow (develop,
+release, publish, install), and `warp-installer --version` names the engine
+build. [`docs/agents/delivery.md`](docs/agents/delivery.md) is the
+intent-to-command map agents follow for every build, publish and install.
 
 Combined bundles also carry a legacy `warp-suite` / `warp-suite.exe` copy next
 to `warp-installer` so app releases built before the rename can still ask the
@@ -160,10 +164,12 @@ builds only changed apps. A checkout that is missing or unusable keeps its
 previous entry in the manifest and is marked `source_available: false`; an app
 never published at all is reported missing. A build failure is reported and
 makes the command exit non-zero. Fingerprints cover the app commit/dirty
-state, the workspace config and the kit crates that app actually compiles,
-toolchain, app manifest and config, platform and packaging schema — not the
-version string alone. A kit change therefore rebuilds only the apps that
-depend on it.
+state, the workspace config with the suite version normalized out, the kit
+crates that app actually compiles byte for byte (each kit manifest version
+included), the toolchain, the app manifest and config, the platform and the
+packaging schema. The suite's own version line is not an input, so a docs-only
+commit in warp-suite rebuilds nothing, and a kit change rebuilds only the apps
+whose kit closure includes it.
 
 The channel repository has no LFS. `main` holds only `manifest.json`; each
 payload is one orphan commit behind its own tag
@@ -277,6 +283,7 @@ Daily work:
 cargo build -p warp-notes                          # direct cargo build, local kits
 warp-installer sync                                    # fast-forward suite and linked apps' main
 warp-installer sync --app warp-notes --check
+warp-installer build --changed --dry-run               # report what would rebuild
 warp-installer build --app warp-notes                  # suite-local build + package
 warp-installer build --changed                         # only apps whose fingerprint changed
 warp-installer build --standalone --root ../warp-notes # app-repo release build
@@ -291,6 +298,14 @@ register the binaries for app-to-app launches with
 `warp-installer register --bundle .build/target/release` (debug:
 `.build/target/debug`); a plain `cargo build` does not do that. The combined
 bundle's installer and the channel updater register the apps themselves.
+
+A kit release moves only the crates it describes; the suite line and an
+ordinary commit never touch the kit versions:
+
+```sh
+python3 scripts/meta/version.py bump-kit --dry-run   # which crates changed since the last tag
+python3 scripts/meta/version.py bump-kit             # bump them plus the kit line, print the tag
+```
 
 ### Install locally built apps
 
@@ -368,12 +383,12 @@ fingerprint; the combined suite assembler never runs cargo.
 | `AGENTS.md` | suite-wide agent instructions (pins, gates, contracts, traps) |
 | `apps/<name>` | local links to the sibling app checkouts (gitignored), created by `warp-installer setup` |
 | `plans/` | suite-level plans and proposals (kits, release, cross-app contracts), one file per topic; app plans live in the app repository |
-| `docs/agents/` | the agent playbook: design system, app recipe, testing, settings, versioning, setup |
+| `docs/agents/` | the agent playbook: design system, app recipe, testing, settings, delivery, versioning, setup |
 | `docs/adr/` | the family's contract decisions (the door protocol, the worktree rule); app decisions live in the app's `docs/adr/` |
 | `GLOSSARY.md` | the suite's domain vocabulary |
 | `.flow/workflow.toml` | this repository's workflow template for warp-flow |
 | `suite.toml` | the pin table: the kit tag and one tag per app |
-| `version.toml` | the kit line's version; `scripts/meta/version.py` keeps `Cargo.toml` and `Cargo.lock` in step |
+| `version.toml` | the suite line, the kit line with one version per crate, and the engine line; `scripts/meta/version.py` writes the literal manifest versions and keeps `Cargo.lock` in step |
 | `scripts/meta/` | manifest, version, pin, documentation, naming and icon checks used by suite CI |
 | `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` |
 | `kits/` | the seven `warpui-kit-*` crates |
@@ -394,9 +409,12 @@ The build, packaging, channel, install and suite-assembly logic lives in
 
 Agents start at [`AGENTS.md`](AGENTS.md) for the suite-wide rules, then the
 app repository's `AGENTS.md`; the deep guides are in `docs/agents/`,
-including [`settings-schema.md`](docs/agents/settings-schema.md). Design plans
-and proposals for the suite go in [`plans/`](plans/), one file per topic, and
-are deleted once the work lands; an app's plans live in that app's `plans/`.
+including [`settings-schema.md`](docs/agents/settings-schema.md) and
+[`delivery.md`](docs/agents/delivery.md). Builds, publishes and installs go
+through `warp-installer`; the delivery guide maps an intent to its command.
+Design plans and proposals for the suite go in [`plans/`](plans/), one file per
+topic, and are deleted once the work lands; an app's plans live in that app's
+`plans/`.
 
 ## Cross-app contracts
 
@@ -587,11 +605,13 @@ together. When one changes, update the other side in the **same** commit.
   `warpui-kit-core`. Both keys are additive: a file that lacks one keeps the
   other.
 
-- **Version facts**: each repository owns its `version.toml`. The kit line
-  moves PATCH on every warp-suite commit through its pre-commit hook; each app
-  line does the same in its own repository. `kits/warpui-kit-build` stamps the
-  app's version, commit, channel and released facts into each binary (About,
-  `--version`, the Windows file version). One `Copy version` line
+- **Version facts**: each repository owns its `version.toml`. In warp-suite the
+  suite line moves PATCH on every commit; the kit line and its per-crate
+  versions move only in a kit release (`version.py bump-kit`), and the engine
+  line moves by hand. Each app line moves PATCH on every commit in its own
+  repository. `kits/warpui-kit-build` stamps the app's version, commit, channel
+  and released facts into each binary (About, `--version`, the Windows file
+  version), and `warpui-kit-core` embeds its own kit version. One `Copy version` line
   (`Warp Station 0.1.8 (d904edc) · dev`) is the family contract;
   `docs/agents/versioning.md` is the rulebook.
 

@@ -81,8 +81,8 @@ build as normal.
 
 `cargo fmt --all --check`, clippy with `-D warnings` on the seven kit crates and
 the `warp-installer` engine, and `cargo test` on them are what
-`.github/workflows/suite-ci.yml` runs, along with the manifest, documentation
-and icon checks; each app's own `ci.yml` runs its fmt,
+`.github/workflows/suite-ci.yml` runs, along with the manifest, version,
+documentation, residue, icon and UI checks; each app's own `ci.yml` runs its fmt,
 clippy and tests. Run the same gate locally for the crates you touched. Fix
 clippy instead of silencing it; where a lint genuinely does not apply, use
 `#[expect(clippy::..., reason = "...")]` on that one item. Run `cargo fmt --all`
@@ -149,6 +149,11 @@ shortcuts and the recorded uninstall. Keep the desktop entry's
 time. The internal channel repository URL is local configuration
 (`~/.warp/channels.json`), never committed here.
 
+Agents drive all of this through `warp-installer`, never by hand:
+[`docs/agents/delivery.md`](docs/agents/delivery.md) maps an intent (inner
+loop, package, publish, install, update) to the exact command, states the
+change-detection contract, and lists when the engine may skip a build.
+
 ## Docs map
 
 Read the entry your change lands in; plans go to `plans/<topic>.md` in the
@@ -162,6 +167,7 @@ when the work lands. A new app starts at
 | A new GPUI app | [`gpui-app-recipe.md`](docs/agents/gpui-app-recipe.md) |
 | Tests, probes, a capture | [`testing-and-captures.md`](docs/agents/testing-and-captures.md) |
 | Settings, a cache, an import | [`settings-schema.md`](docs/agents/settings-schema.md) |
+| Build, package, publish, install | [`delivery.md`](docs/agents/delivery.md) |
 | A version bump, a release | [`versioning.md`](docs/agents/versioning.md) |
 | A slow build | [`build-times.md`](docs/agents/build-times.md) |
 | Cloning, links, app checkouts | [`local-setup.md`](docs/agents/local-setup.md) |

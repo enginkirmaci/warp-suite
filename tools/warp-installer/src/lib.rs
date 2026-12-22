@@ -119,6 +119,10 @@ pub fn run_with_registry(registry_path: &Path, args: Vec<String>) -> anyhow::Res
             print!("\n{}", engine::cli::usage());
             Ok(())
         }
+        "version" | "--version" | "-V" => {
+            println!("warp-installer {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "list" => list_at(registry_path),
         "doctor" => doctor_at(registry_path),
         "ensure" => {

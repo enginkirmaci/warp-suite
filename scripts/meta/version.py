@@ -1,16 +1,33 @@
 #!/usr/bin/env python3
 """The suite's one version writer.
 
-`version.toml` is the source of truth: `version` (MAJOR.MINOR.PATCH). Every
-commit bumps PATCH through the pre-commit hook. Cargo.toml and Cargo.lock are
-derived from this file, never edited by hand for a version.
+`version.toml` is the source of truth for three independent lines:
+
+  version              the suite line; the combined release tag is v<version>
+  [kit] version        the kit line; the tag is kits-v<version>
+  [kit.crates]         one version per warpui-kit-* crate
+  [engine] version     the warp-installer engine's own line
+
+Every commit bumps the suite PATCH through the pre-commit hook. The kit crates,
+the kit line and the engine move only when the thing they describe moves:
+`bump-kit` bumps the crates changed since the last kits-v tag plus the kit line,
+`bump-engine` moves the engine line by hand, and the derived `Cargo.toml`
+version lines are written only by `sync`/`bump-kit`/`bump-engine`. The root
+`Cargo.toml` carries no version at all, so an ordinary commit rewrites this
+file alone and no app's build fingerprint changes.
 
 Usage:
   version.py show [--json] [--next]     print the version facts
-  version.py bump {patch|minor|major}   change version and sync Cargo (stages)
-  version.py sync                       rewrite Cargo.toml/Cargo.lock from version.toml
+  version.py bump {patch|minor|major}   change the suite line (stages)
+  version.py bump-kit [patch|minor|major] [--crate NAME]... [--dry-run] [--no-stage]
+                                        release the kit line: bump the changed
+                                        crates plus the line, refresh Cargo.lock
+  version.py bump-engine {patch|minor|major}
+                                        change the engine line (stages)
+  version.py sync                       rewrite kit/engine manifest versions and
+                                        Cargo.lock from version.toml
   version.py check [--history]          fail when a derived copy drifts
-  version.py pre-commit [--dry-run]     the hook: bump PATCH and stage
+  version.py pre-commit [--dry-run]     the hook: bump the suite PATCH and stage
   version.py install-hooks              point core.hooksPath at .githooks
 """
 
@@ -30,7 +47,13 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 VERSION_FILE = ROOT / "version.toml"
 CARGO_FILE = ROOT / "Cargo.toml"
 LOCK_FILE = ROOT / "Cargo.lock"
+SUITE_FILE = ROOT / "suite.toml"
+KITS_DIR = ROOT / "kits"
+ENGINE_MANIFEST = ROOT / "tools" / "warp-installer" / "Cargo.toml"
 HOOKS_DIR = ".githooks"
+
+KIT_PREFIX = "warpui-kit-"
+ENGINE_PACKAGE = "warp-installer"
 
 SEMVER = re.compile(
     r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
@@ -60,14 +83,51 @@ def in_git() -> bool:
     return git("rev-parse", "--git-dir", check=False).returncode == 0
 
 
+def semver(value: str) -> tuple[int, int, int]:
+    match = SEMVER.match(value)
+    if match is None:
+        fail(f"{value!r} is not MAJOR.MINOR.PATCH")
+    return tuple(int(match.group(k)) for k in ("major", "minor", "patch"))
+
+
 def read_facts() -> dict:
+    """The suite, kit and engine lines, validated."""
+
     if not VERSION_FILE.is_file():
         fail(f"{VERSION_FILE} is missing")
     data = tomllib.loads(VERSION_FILE.read_text(encoding="utf-8"))
     version = str(data.get("version", "")).strip()
     if not SEMVER.match(version):
         fail(f"version.toml version {version!r} is not MAJOR.MINOR.PATCH")
-    return {"version": version}
+
+    kit = data.get("kit", {})
+    kit_version = str(kit.get("version", "")).strip()
+    if not SEMVER.match(kit_version):
+        fail(f"version.toml [kit].version {kit_version!r} is not MAJOR.MINOR.PATCH")
+    crates = kit.get("crates", {})
+    if not isinstance(crates, dict) or not crates:
+        fail("version.toml [kit.crates] must name at least one warpui-kit-* crate")
+    crate_versions: dict[str, str] = {}
+    for name, value in crates.items():
+        if not name.startswith(KIT_PREFIX):
+            fail(f"version.toml [kit.crates] {name} is not a {KIT_PREFIX}* crate")
+        text = str(value).strip()
+        if not SEMVER.match(text):
+            fail(f"version.toml [kit.crates].{name} {text!r} is not MAJOR.MINOR.PATCH")
+        crate_versions[name] = text
+
+    engine = data.get("engine", {})
+    engine_version = str(engine.get("version", "")).strip()
+    if not SEMVER.match(engine_version):
+        fail(
+            f"version.toml [engine].version {engine_version!r} is not MAJOR.MINOR.PATCH"
+        )
+
+    return {
+        "version": version,
+        "kit": {"version": kit_version, "crates": crate_versions},
+        "engine": {"version": engine_version},
+    }
 
 
 @contextmanager
@@ -100,31 +160,63 @@ def version_lock():
 
 
 def write_version_text(text: str, version: str) -> str:
-    text, n = re.subn(
-        r'(?m)^(\s*version\s*=\s*")[^"]*(")',
-        rf"\g<1>{version}\2",
-        text,
-        count=1,
-    )
-    if n != 1:
-        fail("version.toml has no `version = ` line")
-    return text
+    """Replace the top-level `version` line, before any table header."""
+
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            break
+        if not re.match(r"^\s*version\s*=", line):
+            continue
+        lines[index] = re.sub(
+            r'(?m)^(\s*version\s*=\s*")[^"]*(")',
+            rf"\g<1>{version}\2",
+            line,
+            count=1,
+        )
+        return "".join(lines)
+    fail("version.toml has no top-level `version = ` line")
+
+
+def write_table_values(raw: str, table: str, values: dict[str, str]) -> str:
+    """Replace named string values inside one exact `[table]` section."""
+
+    lines = raw.splitlines(keepends=True)
+    section: str | None = None
+    found: set[str] = set()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if section != table:
+            continue
+        match = re.match(r'^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)"[^"]*"(.*)$', line)
+        if match is None or match.group(2) not in values:
+            continue
+        key = match.group(2)
+        lines[index] = (
+            f'{match.group(1)}{key}{match.group(3)}"{values[key]}"{match.group(4)}'
+        )
+        found.add(key)
+    missing = sorted(set(values) - found)
+    if missing:
+        fail(f"version.toml [{table}] has no {', '.join(missing)}")
+    return "".join(lines)
 
 
 def mutate_version(change):
-    """Read the version under the lock, let `change` return the new one."""
+    """Read the version under the lock, let `change` return the new raw text."""
 
     with version_lock() as fh:
         raw = fh.read()
-        data = tomllib.loads(raw)
-        version = str(data["version"]).strip()
-        new_version = change(version)
+        new_raw = change(raw)
         fh.seek(0)
         fh.truncate()
-        fh.write(write_version_text(raw, new_version))
+        fh.write(new_raw)
         fh.flush()
         os.fsync(fh.fileno())
-    return new_version
 
 
 def bump_semver(version: str, kind: str) -> str:
@@ -138,8 +230,11 @@ def bump_semver(version: str, kind: str) -> str:
         patch += 1
     elif kind == "minor":
         minor += 1
+        patch = 0
     elif kind == "major":
         major += 1
+        minor = 0
+        patch = 0
     else:
         fail(f"unknown bump kind {kind!r}")
     return f"{major}.{minor}.{patch}"
@@ -199,24 +294,56 @@ def find_cargo() -> str:
     fail("cargo is not on PATH; a version bump must refresh Cargo.lock")
 
 
-def sync_cargo(version: str) -> None:
-    text = CARGO_FILE.read_text(encoding="utf-8")
+def write_manifest_version(path: Path, version: str) -> None:
+    """Write one literal `[package] version` line. Nothing else in the file."""
+
+    text = path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
-    in_section = False
-    replaced = False
+    section: str | None = None
     for index, line in enumerate(lines):
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
-            in_section = stripped == "[workspace.package]"
+            section = stripped[1:-1].strip()
             continue
-        if in_section and re.match(r"^version\s*=", stripped):
-            lines[index] = re.sub(r'"[^"]*"', f'"{version}"', line, count=1)
-            replaced = True
-            break
-    if not replaced:
-        fail("Cargo.toml has no version under [workspace.package]")
-    CARGO_FILE.write_text("".join(lines), encoding="utf-8")
+        if section != "package":
+            continue
+        if re.match(r"^version(?:\.workspace)?\s*=", stripped):
+            indent = line[: len(line) - len(line.lstrip())]
+            lines[index] = f'{indent}version = "{version}"\n'
+            path.write_text("".join(lines), encoding="utf-8")
+            return
+    fail(f"{path.relative_to(ROOT)}: [package] has no version line")
 
+
+def kit_manifests(data: dict) -> dict[str, Path]:
+    """The manifest for every crate named in [kit.crates], checked to exist."""
+
+    manifests: dict[str, Path] = {}
+    for name in data["kit"]["crates"]:
+        directory = KITS_DIR / name
+        manifest = directory / "Cargo.toml"
+        if not manifest.is_file():
+            fail(f"{manifest.relative_to(ROOT)} is missing for [kit.crates].{name}")
+        manifests[name] = manifest
+    return manifests
+
+
+def write_derived_manifests(data: dict) -> list[Path]:
+    """Write every literal manifest version from version.toml, and refresh the lock."""
+
+    touched: list[Path] = []
+    for name, manifest in kit_manifests(data).items():
+        write_manifest_version(manifest, data["kit"]["crates"][name])
+        touched.append(manifest)
+    if not ENGINE_MANIFEST.is_file():
+        fail(f"{ENGINE_MANIFEST.relative_to(ROOT)} is missing")
+    write_manifest_version(ENGINE_MANIFEST, data["engine"]["version"])
+    touched.append(ENGINE_MANIFEST)
+    refresh_lock()
+    return touched
+
+
+def refresh_lock() -> None:
     cargo = find_cargo()
     for extra in (["--offline"], []):
         run = subprocess.run(
@@ -256,26 +383,66 @@ def stage(paths: list[Path]) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# kit helpers
+
+
+def kits_tag() -> str | None:
+    """The newest kits-v tag reachable from HEAD, if the checkout has one."""
+
+    if not in_git():
+        return None
+    run = git(
+        "describe", "--tags", "--match", "kits-v*", "--abbrev=0", check=False
+    )
+    tag = run.stdout.strip()
+    return tag or None
+
+
+def crates_changed_since(tag: str | None) -> list[str]:
+    """The kit crates whose directory differs from `tag` (all of them without one)."""
+
+    names = sorted(read_facts()["kit"]["crates"])
+    if tag is None:
+        return names
+    changed = []
+    for name in names:
+        run = git("diff", "--quiet", tag, "--", f"kits/{name}", check=False)
+        if run.returncode != 0:
+            changed.append(name)
+    return changed
+
+
+def tag_line_version(tag: str) -> str | None:
+    match = re.match(r"^kits-v(.+)$", tag.strip())
+    if match is None:
+        return None
+    candidate = match.group(1)
+    return candidate if SEMVER.match(candidate) else None
+
+
+# --------------------------------------------------------------------------- #
 # commands
 
 
 def cmd_show(argv: list[str]) -> int:
     as_json = "--json" in argv
     next_only = "--next" in argv
-    current = read_facts()
-    version = current["version"]
+    data = read_facts()
+    version = data["version"]
     if next_only:
         version = bump_semver(version, "patch")
-    data = facts(version)
+    facts_out = facts(version)
     if next_only:
-        print(data["version"])
+        print(facts_out["version"])
         return 0
     if as_json:
-        print(json.dumps(data, sort_keys=True))
+        facts_out["kit"] = data["kit"]
+        facts_out["engine"] = data["engine"]
+        print(json.dumps(facts_out, sort_keys=True))
     else:
-        changed = data["commit"]
-        released = f" · released {data['released']}" if data["released"] else ""
-        print(f"{data['version']} · {data['channel']} · {changed}{released}")
+        changed = facts_out["commit"]
+        released = f" · released {facts_out['released']}" if facts_out["released"] else ""
+        print(f"{facts_out['version']} · {facts_out['channel']} · {changed}{released}")
     return 0
 
 
@@ -285,20 +452,127 @@ def cmd_bump(argv: list[str]) -> int:
     kind = argv[0]
     no_stage = "--no-stage" in argv
     old = read_facts()["version"]
-    new = mutate_version(lambda version: bump_semver(version, kind))
-    sync_cargo(new)
+    new = bump_semver(old, kind)
+    mutate_version(lambda raw: write_version_text(raw, new))
     if not no_stage:
-        stage([VERSION_FILE, CARGO_FILE, LOCK_FILE])
+        stage([VERSION_FILE])
     print(f"version: {old} -> {new}")
+    return 0
+
+
+def cmd_bump_kit(argv: list[str]) -> int:
+    kind = "patch"
+    crates: list[str] = []
+    dry_run = False
+    no_stage = False
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in {"patch", "minor", "major"}:
+            kind = arg
+        elif arg == "--crate":
+            index += 1
+            if index >= len(argv):
+                fail("--crate needs a crate name")
+            crates.append(argv[index])
+        elif arg == "--dry-run":
+            dry_run = True
+        elif arg == "--no-stage":
+            no_stage = True
+        else:
+            fail(f"unknown option {arg!r} for bump-kit")
+        index += 1
+
+    data = read_facts()
+    known = set(data["kit"]["crates"])
+    explicit = bool(crates)
+    if explicit:
+        unknown = sorted(set(crates) - known)
+        if unknown:
+            fail(f"unknown kit crate(s) {', '.join(unknown)}; known: {', '.join(sorted(known))}")
+        targets = sorted(set(crates))
+        reason = "named on the command line"
+    else:
+        last_tag = kits_tag()
+        targets = crates_changed_since(last_tag)
+        reason = f"changed since {last_tag}" if last_tag else "no kits-v tag yet"
+        if not targets:
+            fail(
+                f"no kit crate changed since {last_tag}; edit a kit or name one with --crate"
+            )
+
+    kit_version = bump_semver(data["kit"]["version"], kind)
+    crate_versions = dict(data["kit"]["crates"])
+    changes = []
+    for name in targets:
+        current = crate_versions[name]
+        crate_versions[name] = bump_semver(current, kind)
+        changes.append(f"{name} {current} -> {crate_versions[name]}")
+
+    if dry_run:
+        print(
+            f"version: would release kit {data['kit']['version']} -> {kit_version} "
+            f"({kind}, {reason})"
+        )
+        for change in changes:
+            print(f"version:   {change}")
+        return 0
+
+    def rewrite(raw: str) -> str:
+        raw = write_table_values(raw, "kit", {"version": kit_version})
+        return write_table_values(raw, "kit.crates", crate_versions)
+
+    mutate_version(rewrite)
+    touched = [VERSION_FILE]
+    manifests = kit_manifests(data)
+    for name in targets:
+        write_manifest_version(manifests[name], crate_versions[name])
+        touched.append(manifests[name])
+    refresh_lock()
+    touched.append(LOCK_FILE)
+    if not no_stage:
+        stage(touched)
+    print(
+        f"version: kit {data['kit']['version']} -> {kit_version} "
+        f"({reason})"
+    )
+    for change in changes:
+        print(f"version:   {change}")
+    print(
+        "version: next: commit, then "
+        f'`git tag -a kits-v{kit_version} -m "warpui-kits {kit_version}"` '
+        f"and `git push origin main kits-v{kit_version}`"
+    )
+    return 0
+
+
+def cmd_bump_engine(argv: list[str]) -> int:
+    positional = [arg for arg in argv if arg in {"patch", "minor", "major"}]
+    unknown = [arg for arg in argv if arg not in {"patch", "minor", "major"}]
+    if unknown:
+        fail(f"unknown option {unknown[0]!r} for bump-engine")
+    kind = positional[0] if positional else "patch"
+    data = read_facts()
+    old = data["engine"]["version"]
+    new = bump_semver(old, kind)
+    mutate_version(lambda raw: write_table_values(raw, "engine", {"version": new}))
+    write_manifest_version(ENGINE_MANIFEST, new)
+    refresh_lock()
+    stage([VERSION_FILE, ENGINE_MANIFEST, LOCK_FILE])
+    print(f"version: engine {old} -> {new}")
     return 0
 
 
 def cmd_sync(argv: list[str]) -> int:
     if argv:
         fail("usage: version.py sync")
-    current = read_facts()
-    sync_cargo(current["version"])
-    print(f"version: {current['version']}")
+    data = read_facts()
+    touched = write_derived_manifests(data)
+    stage([VERSION_FILE, *touched, LOCK_FILE])
+    print(
+        f"version: suite {data['version']}, kit {data['kit']['version']}, "
+        f"engine {data['engine']['version']} synced"
+    )
     return 0
 
 
@@ -307,42 +581,122 @@ def cmd_pre_commit(argv: list[str]) -> int:
     if os.environ.get("WARP_VERSION_SKIP") == "1":
         print("version: skipped (WARP_VERSION_SKIP=1)")
         return 0
-    current = read_facts()
-    new = bump_semver(current["version"], "patch")
+    current = read_facts()["version"]
+    new = bump_semver(current, "patch")
     if dry_run:
-        print(f"version: {current['version']} -> {new}; would stage version.toml Cargo.toml Cargo.lock")
+        print(f"version: {current} -> {new}; would stage version.toml")
         return 0
-    mutate_version(lambda version: new)
-    sync_cargo(new)
-    stage([VERSION_FILE, CARGO_FILE, LOCK_FILE])
-    print(f"version: {current['version']} -> {new}")
+    mutate_version(lambda raw: write_version_text(raw, new))
+    stage([VERSION_FILE])
+    print(f"version: {current} -> {new}")
     return 0
 
 
+def workspace_manifest_version() -> str | None:
+    """The version under `[workspace.package]`, which must stay absent."""
+
+    text = CARGO_FILE.read_text(encoding="utf-8")
+    section: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        if section == "workspace.package" and re.match(r"^version\s*=", stripped):
+            return stripped.split("=", 1)[1].strip().strip('"')
+    return None
+
+
+def package_version_is_literal(manifest: Path) -> bool:
+    text = manifest.read_text(encoding="utf-8")
+    section: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section == "package":
+                return False
+            section = stripped[1:-1].strip()
+            continue
+        if section != "package":
+            continue
+        if re.match(r'^version\s*=\s*"', stripped):
+            return True
+        if re.match(r"^version(?:\.workspace)?\s*=", stripped):
+            return False
+    return False
+
+
 def workspace_version_errors(data: dict) -> list[str]:
-    version = data["version"]
     errors: list[str] = []
     metadata = check_locked()
     members = set(metadata.get("workspace_members", []))
-    packages = [p for p in metadata.get("packages", []) if p.get("id") in members]
-    if not packages:
-        errors.append("cargo metadata returned no workspace member")
-    # Only the kit crates carry the suite (kit line) version. An app checkout
-    # symlinked into apps/ has its own version.toml and its own line; the app
-    # repo checks that one.
-    kits = [p for p in packages if str(p.get("name", "")).startswith("warpui-kit-")]
-    for package in kits:
-        if package.get("version") != version:
+    packages = {
+        package["name"]: package
+        for package in metadata.get("packages", [])
+        if package.get("id") in members
+    }
+
+    for name, expected in sorted(data["kit"]["crates"].items()):
+        package = packages.get(name)
+        if package is None:
             errors.append(
-                f"{package.get('manifest_path')}: {package.get('name')} "
-                f"is {package.get('version')}, version.toml is {version}"
+                f"version.toml [kit.crates] names {name}, which is not a workspace member"
             )
-    for package in kits:
+            continue
+        if package.get("version") != expected:
+            errors.append(
+                f"{package['manifest_path']}: {name} is {package['version']}, "
+                f"version.toml [kit.crates] is {expected}"
+            )
         manifest = Path(package["manifest_path"])
-        text = manifest.read_text(encoding="utf-8")
-        if re.search(r"(?m)^version\s*=\s*\"", text):
-            errors.append(f"{manifest.relative_to(ROOT)}: literal version; use `version.workspace = true`")
+        if not package_version_is_literal(manifest):
+            errors.append(
+                f"{manifest.relative_to(ROOT)}: literal version required; "
+                "version.workspace = true would drag the suite line into the kit"
+            )
+
+    engine = packages.get(ENGINE_PACKAGE)
+    if engine is None:
+        errors.append(f"{ENGINE_PACKAGE} is not a workspace member")
+    else:
+        expected = data["engine"]["version"]
+        if engine.get("version") != expected:
+            errors.append(
+                f"{engine['manifest_path']}: {ENGINE_PACKAGE} is {engine['version']}, "
+                f"version.toml [engine] is {expected}"
+            )
+        if not package_version_is_literal(ENGINE_MANIFEST):
+            errors.append(f"{ENGINE_MANIFEST.relative_to(ROOT)}: literal version required")
+
+    for package in packages.values():
+        name = str(package.get("name", ""))
+        if not name.startswith(KIT_PREFIX) or name in data["kit"]["crates"]:
+            continue
+        errors.append(
+            f"version.toml [kit.crates] is missing {name} "
+            f"({Path(package['manifest_path']).relative_to(ROOT)})"
+        )
     return errors
+
+
+def kit_pin_error(data: dict) -> str | None:
+    """The published kit tag must never run ahead of the working kit line."""
+
+    if not SUITE_FILE.is_file():
+        return None
+    suite = tomllib.loads(SUITE_FILE.read_text(encoding="utf-8"))
+    tag = str(suite.get("kits", {}).get("tag", "")).strip()
+    if not tag:
+        return None
+    tag_version = tag_line_version(tag)
+    if tag_version is None:
+        return f"suite.toml [kits].tag {tag!r} is not kits-v<MAJOR.MINOR.PATCH>"
+    if semver(tag_version) > semver(data["kit"]["version"]):
+        return (
+            f"suite.toml [kits].tag is {tag}, but version.toml [kit].version is "
+            f"{data['kit']['version']}; the published pin runs ahead of the working line"
+        )
+    return None
 
 
 def layout_errors() -> list[str]:
@@ -403,25 +757,18 @@ def read_version_at(commit: str) -> dict:
 
 def cmd_check(argv: list[str]) -> int:
     data = read_facts()
-    version = data["version"]
     errors: list[str] = []
 
-    match = SEMVER.match(version)
-    if match is None:
-        errors.append("version.toml version is not MAJOR.MINOR.PATCH")
+    workspace_version = workspace_manifest_version()
+    if workspace_version is not None:
+        errors.append(
+            f"Cargo.toml [workspace.package] carries version {workspace_version}; "
+            "remove it so a version bump never rewrites the workspace manifest"
+        )
 
-    cargo_version = None
-    text = CARGO_FILE.read_text(encoding="utf-8")
-    in_section = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            in_section = stripped == "[workspace.package]"
-        elif in_section and stripped.startswith("version"):
-            cargo_version = stripped.split("=", 1)[1].strip().strip('"')
-            break
-    if cargo_version != version:
-        errors.append(f"Cargo.toml [workspace.package] version is {cargo_version}, version.toml is {version}")
+    pin_error = kit_pin_error(data)
+    if pin_error:
+        errors.append(pin_error)
 
     errors.extend(workspace_version_errors(data))
     errors.extend(layout_errors())
@@ -433,7 +780,11 @@ def cmd_check(argv: list[str]) -> int:
         for error in errors:
             print(f"version: {error}", file=sys.stderr)
         return 1
-    print(f"version: {version} is consistent")
+    print(
+        f"version: suite {data['version']}, kit {data['kit']['version']} "
+        f"({len(data['kit']['crates'])} crates), engine {data['engine']['version']} "
+        "is consistent"
+    )
     return 0
 
 
@@ -454,6 +805,8 @@ def cmd_install_hooks(argv: list[str]) -> int:
 COMMANDS = {
     "show": cmd_show,
     "bump": cmd_bump,
+    "bump-kit": cmd_bump_kit,
+    "bump-engine": cmd_bump_engine,
     "sync": cmd_sync,
     "check": cmd_check,
     "pre-commit": cmd_pre_commit,

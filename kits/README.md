@@ -55,19 +55,31 @@ crates are independent of each other except that `-markdown` uses `-diff` for
 code blocks. `-platform` is the odd one out — no gpui by default, and
 `warp-station-core` takes it with `default-features = false`.
 
+## Versioning
+
+Each kit crate carries its own version. `version.toml [kit.crates]` is the
+source and `scripts/meta/version.py` writes the literal `version` line into
+each crate's manifest; `[kit].version` names the `kits-v<version>` line tag.
+Both move only in a kit release (`version.py bump-kit`): it bumps the crates
+that changed since the newest `kits-v*` tag plus the line version, refreshes
+`Cargo.lock`, and never touches the suite PATCH. `warpui-kit-core` embeds its
+own version (`KIT_VERSION`, the About kit row), which is why a kit manifest
+version is an input to every dependent app's build fingerprint.
+
 ## How the apps consume it
 
 Every app repository pins the kit line by tag:
 
 ```toml
-warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.1.11", package = "warpui-kit-core" }
-warpui-kit-markdown = { git = "...", tag = "kits-v0.1.11", package = "warpui-kit-markdown", features = ["all-languages"] }
+warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.224", package = "warpui-kit-core" }
+warpui-kit-markdown = { git = "...", tag = "kits-v0.2.224", package = "warpui-kit-markdown", features = ["all-languages"] }
 ```
 
 The `kits-v<version>` tag is the provenance: `kits.toml` on that release
-records the version, build and commit. When an app is built through
-`warp-suite/apps/<name>`, the root `[patch]` table swaps the git source for the
-local `kits/` paths, so a kit change is visible without cutting a tag.
+records the kit line, its commit, the tag and `[kit.crates]`. When an app is
+built through `warp-suite/apps/<name>`, the root `[patch]` table swaps the git
+source for the local `kits/` paths, so a kit change is visible without cutting
+a tag.
 
 Adding a crate: give it a directory with a `Cargo.toml` and `src/`, add it to
 the workspace `members` in the root `Cargo.toml`, and add it to

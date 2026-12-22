@@ -1,7 +1,9 @@
 #!/bin/sh
-# Bump PATCH on every commit and stage the derived Cargo files, so a commit
-# carries the version it ships. scripts/meta/version.py owns the edit; this hook is
-# only the trigger. WARP_VERSION_SKIP=1 skips it (amend, rebase, emergencies).
+# Bump the suite PATCH on every commit and stage version.toml, so a commit
+# carries the version it ships. scripts/meta/version.py owns the edit; this hook
+# is only the trigger. Cargo files move only on a kit or engine release
+# (`version.py bump-kit` / `bump-engine` / `sync`), never on an ordinary commit.
+# WARP_VERSION_SKIP=1 skips it (amend, rebase, emergencies).
 
 set -eu
 

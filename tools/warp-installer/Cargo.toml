@@ -1,6 +1,6 @@
 [package]
 name = "warp-installer"
-version.workspace = true
+version = "0.2.0"
 edition.workspace = true
 description = "The warp-installer engine: build, release and ~/.warp/apps.json helper"
 license = "GPL-3.0"

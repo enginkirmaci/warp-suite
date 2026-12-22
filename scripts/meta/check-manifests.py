@@ -3,9 +3,12 @@
 
 Run from anywhere: python3 scripts/meta/check-manifests.py
 
-The rules are the ones in docs/agents/gpui-app-recipe.md: package fields are
-inherited from [workspace.package], shared dependencies and their paths come
-from [workspace.dependencies], and the tables appear in one order.
+The rules are the ones in docs/agents/gpui-app-recipe.md: `edition` and
+`repository` are inherited from [workspace.package], shared dependencies and
+their paths come from [workspace.dependencies], and the tables appear in one
+order. Versions are literal in each manifest: the suite line lives in
+version.toml, and scripts/meta/version.py writes the kit and engine versions,
+so a workspace version would make every commit rewrite the manifest.
 """
 
 from __future__ import annotations
@@ -52,9 +55,14 @@ def main() -> int:
     package_fields = workspace.get("package", {})
     workspace_deps = workspace.get("dependencies", {})
 
-    for key in ("license", "repository"):
-        if key not in package_fields:
-            errors.append(f"{rel(ROOT_MANIFEST)}: [workspace.package] has no {key}")
+    if "repository" not in package_fields:
+        errors.append(f"{rel(ROOT_MANIFEST)}: [workspace.package] has no repository")
+    for key in ("version", "license"):
+        if key in package_fields:
+            errors.append(
+                f"{rel(ROOT_MANIFEST)}: [workspace.package] must not carry {key}; "
+                "each manifest writes its own version and licence"
+            )
 
     # Only the kits are checked here. App repositories carry their own
     # manifests, versions and gates; the symlinked apps/ entries are workspace
@@ -108,10 +116,15 @@ def main() -> int:
                 errors.append(f"{where}: unexpected top-level table [{key}]")
 
         package = doc.get("package", {})
-        for key in ("version", "edition"):
-            field = package.get(key)
-            if not (isinstance(field, dict) and field.get("workspace") is True):
-                errors.append(f"{where}: package.{key} must be `{key}.workspace = true`")
+        edition = package.get("edition")
+        if not (isinstance(edition, dict) and edition.get("workspace") is True):
+            errors.append(f"{where}: package.edition must be `edition.workspace = true`")
+        version = package.get("version")
+        if not isinstance(version, str):
+            errors.append(
+                f"{where}: package.version must be a literal version "
+                "(version.py writes it from version.toml [kit.crates])"
+            )
         description = package.get("description")
         if not isinstance(description, str) or not description.strip():
             errors.append(f"{where}: package.description is missing")

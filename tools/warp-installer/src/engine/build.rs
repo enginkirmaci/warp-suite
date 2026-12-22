@@ -21,7 +21,12 @@ use super::support::{
 
 /// Bump when the payload or package layout changes; it is part of every app
 /// fingerprint and forces a rebuild after a packaging change.
-pub const FINGERPRINT_VERSION: &str = "warp-suite-packages-v1";
+///
+/// v2 also normalizes the workspace manifest: the suite PATCH used to live in
+/// `[workspace.package] version` and made every app look changed after every
+/// commit. The version is no longer a Cargo fact and is filtered out of the
+/// hash, so a release-time manifest edit cannot do that either.
+pub const FINGERPRINT_VERSION: &str = "warp-suite-packages-v2";
 
 #[derive(Clone, Debug)]
 pub struct SourceFingerprint {
@@ -225,7 +230,11 @@ fn hash_workspace(hasher: &mut Sha256, root: &Path, app_manifest: &Path) -> anyh
     for relative in ["Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml"] {
         let path = root.join(relative);
         if path.is_file() {
-            hash_file(hasher, relative, &path)?;
+            if relative == "Cargo.toml" {
+                hash_workspace_manifest(hasher, relative, &path)?;
+            } else {
+                hash_file(hasher, relative, &path)?;
+            }
         }
     }
     let kits = kit_directories(root)?;
@@ -243,6 +252,35 @@ fn hash_workspace(hasher: &mut Sha256, root: &Path, app_manifest: &Path) -> anyh
             )?;
         }
     }
+    Ok(())
+}
+
+/// Hash the workspace manifest with `[workspace.package] version` removed.
+///
+/// The suite line is not a build input: kit versions live in the kit
+/// manifests and the engine's line covers the helper, so the workspace version
+/// only ever changed the hash. Comment and key order are preserved so a real
+/// dependency, patch or profile edit still changes the fingerprint.
+fn hash_workspace_manifest(hasher: &mut Sha256, label: &str, path: &Path) -> anyhow::Result<()> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut in_workspace_package = false;
+    let mut normalized = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_workspace_package = trimmed == "[workspace.package]";
+        } else if in_workspace_package {
+            let version_key = trimmed.strip_prefix("version").is_some_and(|rest| {
+                rest.starts_with('=') || rest.starts_with(' ') || rest.starts_with('\t')
+            });
+            if version_key {
+                continue;
+            }
+        }
+        normalized.push_str(line);
+        normalized.push('\n');
+    }
+    hash_text(hasher, label, &normalized);
     Ok(())
 }
 
@@ -974,6 +1012,53 @@ mod tests {
         let committed = fingerprint_suite(&suite, &app).expect("fingerprint");
         assert!(!committed.dirty);
         assert_ne!(before, committed.value);
+    }
+
+    #[test]
+    fn fingerprint_ignores_suite_and_workspace_version_churn() {
+        let (_tmp, suite, app) = fixture();
+        fs::write(
+            suite.root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\n\n[workspace.package]\n\
+             version = \"0.2.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write");
+        let first = fingerprint_suite(&suite, &app).expect("fingerprint");
+
+        // The old hook rewrote both of these on every commit. Neither is a
+        // build input, so neither may invalidate the app.
+        fs::write(suite.root.join("version.toml"), "version = \"9.9.9\"\n").expect("write");
+        fs::write(
+            suite.root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\n\n[workspace.package]\n\
+             version = \"9.9.9\"\nedition = \"2024\"\n",
+        )
+        .expect("write");
+        assert_eq!(
+            fingerprint_suite(&suite, &app).expect("fingerprint").value,
+            first.value
+        );
+
+        // A real workspace edit still counts.
+        fs::write(
+            suite.root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\n\
+             version = \"9.9.9\"\nedition = \"2024\"\n",
+        )
+        .expect("write");
+        let workspace_changed = fingerprint_suite(&suite, &app).expect("fingerprint").value;
+        assert_ne!(workspace_changed, first.value);
+
+        // A kit manifest version does count: warpui-kit-core embeds it.
+        fs::write(
+            suite.root.join("kits/k1/Cargo.toml"),
+            "[package]\nname = \"k1\"\nversion = \"0.2.225\"\nedition = \"2024\"\n",
+        )
+        .expect("write");
+        assert_ne!(
+            fingerprint_suite(&suite, &app).expect("fingerprint").value,
+            workspace_changed
+        );
     }
 
     #[test]
