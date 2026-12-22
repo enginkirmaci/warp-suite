@@ -192,12 +192,14 @@ def write_table_values(raw: str, table: str, values: dict[str, str]) -> str:
             continue
         if section != table:
             continue
-        match = re.match(r'^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)"[^"]*"(.*)$', line)
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        match = re.match(r'^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)"[^"]*"(.*)$', body)
         if match is None or match.group(2) not in values:
             continue
         key = match.group(2)
         lines[index] = (
-            f'{match.group(1)}{key}{match.group(3)}"{values[key]}"{match.group(4)}'
+            f'{match.group(1)}{key}{match.group(3)}"{values[key]}"{match.group(4)}{ending}'
         )
         found.add(key)
     missing = sorted(set(values) - found)
