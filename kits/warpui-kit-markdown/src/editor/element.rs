@@ -37,6 +37,7 @@ use std::panic::Location;
 use std::rc::Rc;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::controls::popup_menu_item;
+use warpui_kit_core::palette;
 
 /// Quote bars and rules, in logical px.
 const BAR_WIDTH: f32 = 2.;
@@ -676,8 +677,9 @@ fn find_bar(state: &Entity<LiveEditorState>, cx: &App) -> impl IntoElement {
         .p_1p5()
         .rounded_lg()
         .border_1()
-        .border_color(theme.border)
+        .border_color(palette::line_strong())
         .bg(theme.popover)
+        .shadow_lg()
         .text_color(theme.popover_foreground)
         .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
             match event.keystroke.key.as_str() {

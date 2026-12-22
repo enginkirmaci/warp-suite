@@ -14,7 +14,7 @@ use gpui_kit::base::{ElementExt, TooltipOverlay, TooltipRequest};
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::palette;
+use crate::{fonts, palette};
 
 /// The window's tooltip overlay plus the presentation bits read from hover
 /// handlers (the store is not a gpui global, so its snapshot rides here).
@@ -59,7 +59,7 @@ impl Render for Tip {
         let size = cx
             .try_global::<TooltipHost>()
             .map(|h| h.font_meta)
-            .unwrap_or(11.0);
+            .unwrap_or_else(fonts::font_meta);
         div()
             .px_2()
             .py_1()
@@ -70,6 +70,7 @@ impl Render for Tip {
             .shadow_md()
             .text_size(px(size))
             .text_color(palette::text_dim())
+            .whitespace_nowrap()
             .child(self.text.clone())
     }
 }

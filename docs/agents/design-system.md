@@ -121,6 +121,11 @@ into that list. It is why `text_faint()` returns the same step as
 `text_muted()` — the design settled on three text steps, and a fourth grey was
 what made quiet text unreadable.
 
+warp-agent's Concept 1 grid intentionally draws its stage on `panel()` and each
+tile on `surface()`, the inverse of the table's detail/tile order: the tile is
+the base card and its inner cards use `panel()`/`raised()`. Changing that pair
+would collapse those cards into the tile.
+
 ## Type
 
 The family is set in Inter, with JetBrains Mono for code, paths and hashes. The
@@ -150,6 +155,10 @@ There is one scale with a floor of 12, and these are the only sizes:
 Running text in a panel — the README card and the daily summary — is the 15
 step (`font_name`) at a 25 px line, not `font_body`; the note editor keeps
 `font_note` 16.
+
+Flow's dense surfaces use three documented line-height ratios: 1.3 for titles,
+1.45 for compact prose and rows, and 1.6 for long-form prose. The suite default
+is 1.6; a new Flow surface picks one of those three rather than a new ratio.
 
 Icons: `icon_nano` 12, `icon_tiny` 14, `icon_small` 16, `icon_medium` 18,
 `icon_large` 20, `icon_xl` 22. `icon_nano` and `icon_xl` exist only on the
@@ -515,6 +524,9 @@ mockup, and use the shared helper where one exists.
   `line_strong()` edge, `raised()` hover, glyph as the child. Warp Station's
   detail head (`head_icon`) and warp-notes' note head (`…`) are this one.
   The list heads' smaller quiet verbs are theirs, not this shape.
+- **Compact icon verb:** 26 square, 6 radius, `icon_small` 16, quiet hover.
+  Pomodoro's stepper/mini controls, Notes' list-head verbs and Station's diff
+  header use this tier. Dense row and tab verbs are 22–24 with `icon_tiny` 14.
 - **Segmented control:** a trough 34 to 36 high, padding 3, radius 8, on
   `well()` (the shared pickers add a `hairline()` or `line()` edge); segments 28
   to 30 high, radius 6, `font_row_meta`, active on `raised()` with `text()`, the

@@ -16,7 +16,6 @@ use gpui::{
     Window, div, px, relative,
 };
 
-use crate::controls::{BtnKind, button};
 use crate::field::kbd;
 use crate::fonts;
 use crate::palette;
@@ -139,7 +138,7 @@ pub fn dialog(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .h(px(shell::scaled(52.)))
+                        .h(px(shell::scaled(44.)))
                         .px_4()
                         .flex()
                         .flex_row()
@@ -160,15 +159,15 @@ pub fn dialog(
                             div()
                                 .debug_selector(|| "shortcut-sheet-close".to_string())
                                 .flex_shrink_0()
-                                .child(button(
-                                    ElementId::Name("shortcut-sheet-close-btn".into()),
-                                    "Close",
-                                    BtnKind::Chip,
-                                    palette::accent(),
-                                    fonts::font_control(),
-                                    true,
-                                    move |event, window, cx| close_button(event, window, cx),
-                                )),
+                                .child(
+                                    crate::controls::quiet_close(
+                                        ElementId::Name("shortcut-sheet-close-btn".into()),
+                                        "Close",
+                                    )
+                                    .on_click(
+                                        move |event, window, cx| close_button(event, window, cx),
+                                    ),
+                                ),
                         ),
                 )
                 .child(body.flex_1().min_h(px(0.)))

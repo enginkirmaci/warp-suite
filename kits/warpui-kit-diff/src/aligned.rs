@@ -10,18 +10,17 @@ use crate::document::{RowKind, paired_word_emphasis};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Div, FontWeight, HighlightStyle, Hsla, SharedString, StyledText, TextStyle,
-    Window, div, px,
+    Window, div, px, relative,
 };
 use std::ops::Range;
 use std::sync::Arc;
 use warpui_kit_core::{fonts, palette};
 
-/// How many pixels one gutter digit takes at the renderer's mono face.
-const DIGIT_W: f32 = 7.6;
+/// The mono face's advance width in em, used to size a gutter at any text
+/// size instead of pinning it to one.
+const MONO_ADVANCE: f32 = 0.6;
 /// The leading cell's width when the host draws one.
 const LEAD_W: f32 = 22.0;
-/// The row height relative to the detail font: one mono line plus its gap.
-const ROW_SCALE: f32 = 1.6;
 /// The pick box's square, inside the leading cell.
 const PICK_BOX: f32 = 14.0;
 /// The strip above the columns: one label row per column.
@@ -100,7 +99,12 @@ impl<'a> AlignedOptions<'a> {
 /// The height one row takes at `font_detail`; hosts that scroll the body
 /// themselves use it to line the viewport up with a row.
 pub fn row_height(font_detail: f32) -> gpui::Pixels {
-    px((font_detail * ROW_SCALE).max(16.))
+    px((font_detail * crate::DIFF_LINE_HEIGHT).max(16.))
+}
+
+/// One gutter digit's advance at the body's font size.
+fn digit_width(font_detail: f32) -> f32 {
+    font_detail * MONO_ADVANCE
 }
 
 /// The row slice a scrolled viewport shows, with overscan either side so a
@@ -137,6 +141,16 @@ pub fn visible_window(total: usize, offset: f32, viewport: f32, row_h: f32) -> (
 /// git prints — so a head and its code cannot drift apart while the body
 /// scrolls.
 pub fn aligned_pane_head(entries: &[(&str, usize)], lead: bool) -> AnyElement {
+    aligned_pane_head_for(entries, lead, fonts::font_mono_meta())
+}
+
+/// [`aligned_pane_head`] at the caller's diff font size, so the reserved
+/// gutter matches the body it labels.
+pub fn aligned_pane_head_for(
+    entries: &[(&str, usize)],
+    lead: bool,
+    font_detail: f32,
+) -> AnyElement {
     let gutter_digits = entries
         .iter()
         .map(|(_, lines)| lines.to_string().len())
@@ -163,7 +177,7 @@ pub fn aligned_pane_head(entries: &[(&str, usize)], lead: bool) -> AnyElement {
         // the code exactly where the code does
         head = head.child(
             div()
-                .w(px(gutter_digits as f32 * DIGIT_W + 14.))
+                .w(px(gutter_digits as f32 * digit_width(font_detail) + 14.))
                 .flex_none(),
         );
         head = head.child(
@@ -190,7 +204,7 @@ pub fn aligned_pick_box(checked: bool) -> AnyElement {
         .debug_selector(|| "aligned-pick-box".into())
         .w(px(PICK_BOX))
         .h(px(PICK_BOX))
-        .rounded(px(3.))
+        .rounded(px(4.))
         .border_1()
         .border_color(if checked {
             palette::accent()
@@ -201,7 +215,8 @@ pub fn aligned_pick_box(checked: bool) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.));
+        .text_size(px(fonts::font_micro()))
+        .line_height(relative(1.));
     if checked {
         frame
             .text_color(palette::on_accent())
@@ -230,7 +245,7 @@ pub fn render_aligned(
     } = options;
     let mut lead = lead;
     let row_h = row_height(font_detail);
-    let gutter_w = px(gutter_width(rows, padding, base) as f32 * DIGIT_W + 14.);
+    let gutter_w = px(gutter_width(rows, padding, base) as f32 * digit_width(font_detail) + 14.);
     let code_style = crate::code_style(window, font_detail, palette::CODE_FG);
     // One highlighting pass per column, over the window the caller passed:
     // multi-line constructs resolve inside it and the cache skips repeats.

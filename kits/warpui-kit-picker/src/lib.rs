@@ -33,9 +33,9 @@ use gpui_kit::component::input::InputState;
 use std::cell::Cell;
 use std::rc::Rc;
 use warpui_kit_core::palette;
-use warpui_kit_core::{A11y as _, FontTokens};
+use warpui_kit_core::{A11y as _, FontTokens, shell};
 
-const ROW_HEIGHT: f32 = 28.;
+const ROW_HEIGHT: f32 = 32.;
 /// Composer-overlay card width.
 const OVERLAY_WIDTH: f32 = 280.;
 /// The floating field panel's narrowest width: enough for a long model name
@@ -550,8 +550,8 @@ impl FilteredPicker {
         let mut row = div()
             .id(SharedString::from(id.to_string()))
             .w_full()
-            .h(px(ROW_HEIGHT))
-            .px_2()
+            .h(px(shell::scaled(ROW_HEIGHT)))
+            .px_3()
             .flex()
             .items_center()
             .text_size(px(font_meta))
@@ -564,17 +564,17 @@ impl FilteredPicker {
         row.child(label.to_string()).into_any_element()
     }
 
-    fn message_row(id: &str, label: &str, font_body: f32) -> gpui::AnyElement {
+    fn message_row(id: &str, label: &str, font_meta: f32) -> gpui::AnyElement {
         div()
             .id(SharedString::from(id.to_string()))
             .w_full()
-            .h(px(ROW_HEIGHT))
-            .px_2()
+            .h(px(shell::scaled(ROW_HEIGHT)))
+            .px_3()
             .flex()
             .items_center()
-            .text_size(px(font_body))
+            .text_size(px(font_meta))
             .text_color(palette::text_muted())
-            .child(label.to_string())
+            .child(div().min_w_0().truncate().child(label.to_string()))
             .into_any_element()
     }
 
@@ -582,7 +582,6 @@ impl FilteredPicker {
         item: &PickerItem,
         spec: &PickerSpec,
         fonts: FontTokens,
-        accent: gpui::Rgba,
         show_tooltips: bool,
         on_secondary: Option<SecondaryFn>,
         cx: &mut Context<Self>,
@@ -590,7 +589,7 @@ impl FilteredPicker {
         let font_body = fonts.font_body;
         let icon_small = fonts.icon_small;
         let color = if item.selected && spec.selected_accent {
-            accent
+            palette::accent_ink()
         } else if item.muted {
             palette::text_muted()
         } else if spec.selected_accent {
@@ -611,10 +610,10 @@ impl FilteredPicker {
             .debug_selector(move || selector.clone())
             .a11y_option(item.label.clone(), item.selected)
             .w_full()
-            .h(px(ROW_HEIGHT))
+            .h(px(shell::scaled(ROW_HEIGHT)))
             .cursor_pointer()
             .rounded_md()
-            .px_2()
+            .px_3()
             .flex()
             .items_center()
             .when(spec.selected_accent, |r| r.gap_1().group("picker-row"))
@@ -648,7 +647,7 @@ impl FilteredPicker {
                         marker.child(warpui_kit_core::icon(
                             spec.icons.check,
                             px(icon_small),
-                            accent,
+                            palette::accent_ink(),
                         ))
                     }),
             )
@@ -686,7 +685,7 @@ impl FilteredPicker {
                     })
                     .cursor_pointer()
                     .rounded_md()
-                    .size(px(18.))
+                    .size(px(shell::scaled(24.)))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -710,7 +709,7 @@ impl FilteredPicker {
                     }))
                     .child(warpui_kit_core::icon(
                         spec.icons.trash,
-                        px(icon_small - 2.),
+                        px(fonts.icon_tiny),
                         if armed {
                             palette::DANGER
                         } else {
@@ -728,16 +727,15 @@ impl FilteredPicker {
         &mut self,
         rows: &[PickerRow],
         fonts: FontTokens,
-        accent: gpui::Rgba,
         show_tooltips: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let spec = self.spec;
         let list_id = self.list_id();
-        let (font_meta, font_body) = (fonts.font_meta, fonts.font_body);
+        let font_meta = fonts.font_meta;
         let rows = rows.to_vec();
         let on_secondary = self.on_secondary.clone();
-        let list_height = rows.len().min(spec.visible_rows) as f32 * ROW_HEIGHT;
+        let list_height = rows.len().min(spec.visible_rows) as f32 * shell::scaled(ROW_HEIGHT);
         uniform_list(
             SharedString::from(list_id),
             rows.len(),
@@ -753,12 +751,11 @@ impl FilteredPicker {
                             item,
                             &spec,
                             fonts,
-                            accent,
                             show_tooltips,
                             on_secondary.clone(),
                             cx,
                         ),
-                        PickerRow::Message { id, label } => Self::message_row(id, label, font_body),
+                        PickerRow::Message { id, label } => Self::message_row(id, label, font_meta),
                     })
                     .collect()
             }),
@@ -780,7 +777,7 @@ impl FilteredPicker {
         let fonts = &data.fonts;
         let (label_size, badge_size) = match self.spec.trigger_scale {
             TriggerScale::Compact => (fonts.font_body, fonts.font_sub),
-            TriggerScale::Regular => (fonts.font_heading, fonts.font_control),
+            TriggerScale::Regular => (fonts.font_body, fonts.font_micro),
         };
         let mut trigger = div()
             .id(SharedString::from(trigger_id))
@@ -793,17 +790,20 @@ impl FilteredPicker {
             .min_w_0()
             .cursor_pointer()
             .when(self.disabled, |trigger| trigger.cursor_default())
-            .when_some(self.spec.trigger_min_h, |t, min_h| t.min_h(px(min_h)))
+            .min_h(px(shell::scaled(34.)))
+            .when_some(self.spec.trigger_min_h, |t, min_h| {
+                t.min_h(px(shell::scaled(min_h)))
+            })
             .when(self.spec.trigger_rounded_lg, |t| t.rounded_lg())
             .when(!self.spec.trigger_rounded_lg, |t| t.rounded_md())
             .border_1()
             .border_color(if self.open {
-                data.accent
+                palette::accent_ink()
             } else {
                 palette::hairline()
             })
             .bg(palette::well())
-            .px_2()
+            .px(px(shell::scaled(10.)))
             .py_1()
             .flex()
             .items_center()
@@ -836,7 +836,7 @@ impl FilteredPicker {
                             div()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded(px(4.))
                                 .bg(palette::raised())
                                 .text_size(px(badge_size))
                                 .text_color(palette::text_muted())
@@ -884,15 +884,21 @@ impl FilteredPicker {
             .a11y_button(label)
             .when(!refreshing, |button| button.cursor_pointer())
             .rounded_md()
-            .px_2()
+            .h(shell::control_height())
+            .px_3()
             .py_1()
             .flex()
             .items_center()
+            .gap_1p5()
             .text_size(px(fonts.font_body))
-            .text_color(palette::text_muted())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text())
             .border_1()
-            .border_color(palette::hairline())
-            .when(!refreshing, |button| button.hover(|s| s.bg(palette::HOVER)))
+            .border_color(palette::line_strong())
+            .bg(palette::panel())
+            .when(!refreshing, |button| {
+                button.hover(|s| s.bg(palette::raised()))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 // a second click while the first is in flight would queue a
                 // duplicate backend read
@@ -908,7 +914,7 @@ impl FilteredPicker {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .child(warpui_kit_core::motion::spinner(
                         SharedString::from(format!("picker-refresh-spin-{}", self.spec.key)),
                         self.spec.icons.refresh,
@@ -953,15 +959,15 @@ impl FilteredPicker {
             .id(SharedString::from(panel_id))
             .debug_selector(move || panel_selector.clone())
             .when(self.spec.panel_chrome == PanelChrome::Cards, |p| {
-                p.rounded_lg().shadow_lg()
+                p.rounded(px(8.)).shadow_lg()
             })
             .when(self.spec.panel_chrome == PanelChrome::Menus, |p| {
-                p.rounded_md().shadow_md()
+                p.rounded(px(8.)).shadow_lg()
             })
             .p_1()
             .gap_1()
             .border_1()
-            .border_color(palette::hairline())
+            .border_color(palette::line_strong())
             .bg(palette::popup())
             .flex()
             .flex_col();
@@ -989,7 +995,7 @@ impl FilteredPicker {
             PickerBody::Rows(rows) => {
                 let filter_selector = self.filter_selector();
                 let placeholder = SharedString::from(self.spec.filter_placeholder.to_string());
-                let list = self.build_list(&rows, data.fonts, data.accent, data.show_tooltips, cx);
+                let list = self.build_list(&rows, data.fonts, data.show_tooltips, cx);
                 // the prototype draws the picker's filter as the one
                 // `.field` with its search icon, not a bare kit input
                 let handle = self.filter.read(cx).focus_handle(cx);

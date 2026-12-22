@@ -77,8 +77,8 @@ mod highlight;
 mod selectable;
 
 pub use aligned::{
-    AlignedOptions, AlignedRow, AlignedSide, aligned_pane_head, aligned_pick_box, render_aligned,
-    row_height, visible_window,
+    AlignedOptions, AlignedRow, AlignedSide, aligned_pane_head, aligned_pane_head_for,
+    aligned_pick_box, render_aligned, row_height, visible_window,
 };
 pub use document::{
     DiffDocument, DiffFile, DiffHunk, DiffRow, HunkText, RowKind, SplitRow, lang_from_path,

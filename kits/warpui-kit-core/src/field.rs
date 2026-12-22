@@ -3,7 +3,7 @@
 //! `DESIGN.md` puts a field at 36 high on 6 px corners with the recessed `well`
 //! fill and the default `line` for an edge, turning `accent-ink` while it holds
 //! focus; a multi-line `.area` takes the same skin with 9/10 padding, and the
-//! shortcut chip (`Ctrl K`) is the `.kbd` row — mono 12 on `text-2`, one
+//! shortcut chip (`Ctrl K`) is the `.kbd` row — mono 13 on `text-2`, one
 //! `line-strong` border.
 //!
 //! The kit's own `Input` cannot draw that box: it paints its border with
@@ -21,7 +21,7 @@ use crate::{fonts, palette, shell};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Div, ElementId, Entity, FocusHandle, Focusable as _, FontWeight, IntoElement,
-    MouseButton, Pixels, SharedString, Stateful, Window, div, px,
+    MouseButton, Pixels, SharedString, Stateful, Window, div, px, relative,
 };
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -263,7 +263,8 @@ pub fn kbd(label: impl Into<SharedString>) -> AnyElement {
         .border_color(palette::line_strong())
         .font_family(SharedString::from(fonts::code_font()))
         .font_weight(FontWeight::MEDIUM)
-        .text_size(px(fonts::font_micro()))
+        .text_size(px(fonts::font_mono_meta()))
+        .line_height(relative(1.2))
         .text_color(palette::text_dim())
         .child(label)
         .into_any_element()

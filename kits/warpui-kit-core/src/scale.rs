@@ -15,7 +15,7 @@ use gpui::prelude::*;
 use gpui::{App, FontWeight, Global, SharedString, div, px};
 
 use crate::a11y::A11y as _;
-use crate::{fonts, palette};
+use crate::{fonts, palette, shell};
 use warpui_kit_platform::config::SharedDoc;
 
 /// How often the main thread looks for a change the monitor heard: this gpui
@@ -182,7 +182,7 @@ pub fn text_size_control() -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap_0p5()
-        .h(px(34.))
+        .h(px(shell::scaled(34.)))
         .p(px(3.))
         .rounded(px(8.))
         .border_1()
@@ -198,7 +198,7 @@ pub fn text_size_control() -> impl IntoElement {
                 .debug_selector(move || selector.clone())
                 .a11y_toggle(format!("Text size {label}"), active)
                 .cursor_pointer()
-                .h(px(28.))
+                .h(px(shell::scaled(28.)))
                 .px(px(12.))
                 .flex()
                 .items_center()
@@ -699,7 +699,7 @@ pub fn palette_control() -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap_0p5()
-        .h(px(34.))
+        .h(px(shell::scaled(34.)))
         .p(px(3.))
         .rounded(px(8.))
         .border_1()
@@ -716,7 +716,7 @@ pub fn palette_control() -> impl IntoElement {
                 .debug_selector(move || selector.clone())
                 .a11y_toggle(format!("Palette {}", ramp.label), active)
                 .cursor_pointer()
-                .h(px(28.))
+                .h(px(shell::scaled(28.)))
                 .px(px(12.))
                 .flex()
                 .items_center()

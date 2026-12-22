@@ -6,6 +6,7 @@
 //! Everything here draws through [`crate::palette`]'s live accessors, so a
 //! palette switch moves these with the rest of the family.
 
+use crate::fonts;
 use crate::palette;
 use crate::scroll;
 use crate::shell;
@@ -228,9 +229,10 @@ pub(crate) fn menu_row_inner(
         .role(Role::MenuItem)
         .aria_label(label.clone())
         .px_3()
-        .py_1p5()
+        .h(px(shell::scaled(32.)))
         .rounded_md()
         .text_size(px(text_size))
+        .font_weight(FontWeight::MEDIUM)
         .flex()
         .items_center()
         .justify_between()
@@ -282,6 +284,10 @@ pub fn popup_menu_item(
             .items_center()
             .justify_between()
             .gap_3()
+            .h(px(shell::scaled(32.)))
+            .px_3()
+            .text_size(px(fonts::font_control()))
+            .font_weight(FontWeight::MEDIUM)
             // An `ElementItem` carries no accessible name of its own, so the
             // row names itself: the screen reader still reads one menuitem.
             .role(Role::MenuItem)
@@ -333,6 +339,35 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .hover(|d| d.bg(palette::raised()))
+}
+
+/// The quiet close glyph used by the family's dialog headers: 24 square, no
+/// chrome, a `raised()` wash on hover. The X is inline because this crate
+/// ships no assets, and a dialog header must not depend on an app embedding
+/// one.
+pub fn quiet_close(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    const CLOSE_GLYPH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##;
+    div()
+        .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.into())
+        .cursor_pointer()
+        .flex_shrink_0()
+        .size(px(shell::scaled(24.)))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|d| d.bg(palette::raised()))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(crate::icon::icon_data(
+            CLOSE_GLYPH,
+            px(crate::fonts::icon_small()),
+            palette::text_muted(),
+        ))
 }
 
 /// The shared popover card chrome: the design's menu edge, overlay bg, soft

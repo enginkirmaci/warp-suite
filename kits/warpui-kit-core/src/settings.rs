@@ -286,10 +286,9 @@ pub fn segmented_sized(
                 .items_center()
                 .rounded(px(6.))
                 .text_size(px(text_size))
+                .font_weight(FontWeight::MEDIUM)
                 .when(selected, |d| {
-                    d.bg(palette::raised())
-                        .text_color(palette::text())
-                        .font_weight(FontWeight::SEMIBOLD)
+                    d.bg(palette::raised()).text_color(palette::text())
                 })
                 .when(!selected, |d| {
                     d.text_color(palette::text_dim())

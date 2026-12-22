@@ -506,10 +506,10 @@ fn mark_second_bytes(id: AppId) -> Option<&'static [u8]> {
 /// A link row's monochrome glyph, inline so the kit keeps shipping no assets.
 fn link_glyph(link: Link) -> &'static [u8] {
     match link {
-        Link::Repository => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"##,
-        Link::Changelog => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>"##,
-        Link::Issues => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/></svg>"##,
-        Link::License => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>"##,
+        Link::Repository => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"##,
+        Link::Changelog => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>"##,
+        Link::Issues => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>"##,
+        Link::License => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>"##,
     }
 }
 
@@ -703,7 +703,7 @@ pub fn license_dialog(
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .h(px(shell::scaled(52.)))
+                        .h(px(shell::scaled(44.)))
                         .px_4()
                         .border_b_1()
                         .border_color(palette::hairline())
@@ -720,15 +720,15 @@ pub fn license_dialog(
                             div()
                                 .debug_selector(|| "about-license-close".to_string())
                                 .flex_shrink_0()
-                                .child(button(
-                                    ElementId::Name("about-license-close-btn".into()),
-                                    "Close",
-                                    BtnKind::Chip,
-                                    palette::accent(),
-                                    fonts::font_control(),
-                                    true,
-                                    move |event, window, cx| close_on_button(event, window, cx),
-                                )),
+                                .child(
+                                    crate::controls::quiet_close(
+                                        ElementId::Name("about-license-close-btn".into()),
+                                        "Close",
+                                    )
+                                    .on_click(
+                                        move |event, window, cx| close_on_button(event, window, cx),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -1108,7 +1108,11 @@ fn link_row(link: Link, on_link: LinkFn) -> gpui::Stateful<Div> {
         .text_color(palette::accent_ink())
         .hover(move |style| style.text_color(palette::text()))
         .on_click(move |event, window, cx| on_link(link, event, window, cx))
-        .child(icon_data(link_glyph(link), px(14.), palette::accent_ink()))
+        .child(icon_data(
+            link_glyph(link),
+            px(fonts::icon_tiny()),
+            palette::accent_ink(),
+        ))
         .child(link.label())
 }
 

@@ -15,7 +15,9 @@
 //! ```
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, ElementId, FontWeight, SharedString, Stateful, canvas, div, px};
+use gpui::{
+    AnyElement, Div, ElementId, FontWeight, IntoElement, SharedString, Stateful, canvas, div, px,
+};
 
 use crate::a11y::A11y as _;
 use crate::icon::icon;
@@ -955,6 +957,110 @@ pub fn card_head(title: impl Into<SharedString>) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette::text())
                 .child(title.into()),
+        )
+}
+
+/// The family's blocking dialog: the scrim the caller gives an id and a close
+/// handler, the 10px popup card, its 44px header and its 50px action footer.
+/// Callers keep their own width, height, body and actions.
+pub fn dialog_scrim() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(palette::SCRIM)
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+}
+
+/// The card inside [`dialog_scrim`]: `popup()`, `line_strong()`, 10px corners,
+/// one shadow, and a clipped column so a body cannot paint past the corners.
+pub fn dialog_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(palette::line_strong())
+        .bg(palette::popup())
+        .shadow_lg()
+}
+
+/// A dialog's 44px ruled header: the title at `font_brand` 15/600 and the
+/// caller's trailing controls (usually the quiet close).
+pub fn dialog_header(title: impl Into<SharedString>, trailing: impl IntoElement) -> Div {
+    dialog_header_element(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(fonts::font_brand()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette::text())
+            .child(title.into()),
+        trailing,
+    )
+}
+
+/// [`dialog_header`] with a caller-built title element, for a header that
+/// carries an id, a status line or a count beside the title.
+pub fn dialog_header_element(title: impl IntoElement, trailing: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .h(px(scaled(44.)))
+        .px(px(scaled(16.)))
+        .border_b_1()
+        .border_color(palette::hairline())
+        .child(title)
+        .child(trailing)
+}
+
+/// A dialog's 50px ruled footer with its actions right-aligned.
+pub fn dialog_footer(actions: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .h(px(scaled(50.)))
+        .px(px(scaled(16.)))
+        .border_t_1()
+        .border_color(palette::hairline())
+        .child(actions)
+}
+
+/// A full-pane empty state: the family's 16/600 title over a 13px quiet line,
+/// centered with the detail pane's 24px padding. In-list placeholders stay
+/// quieter and do not use this.
+pub fn empty_state(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .p_6()
+        .text_align(gpui::TextAlign::Center)
+        .child(
+            div()
+                .text_size(px(fonts::font_heading()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text())
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_size(px(fonts::font_meta()))
+                .text_color(palette::text_dim())
+                .child(detail.into()),
         )
 }
 
