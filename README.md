@@ -443,8 +443,11 @@ together. When one changes, update the other side in the **same** commit.
   `models`, `run-prompt`, `run`, `runs`, `cancel`, `subscribe`/`unsubscribe`,
   `harness`, `asks`, `settings`/`settings-set`, `shutdown`, `gui-attach`,
   `gui-reply` and the GUI-only `open-workspace`/`new-chat`. `run-prompt`
-  answers immediately with a durable `{run, state}`; a client idempotency key
-  dedupes, and `run`/`runs`/`cancel` and run subscriptions use stable durable
+  answers immediately with a durable `{run, state}`; it also accepts optional
+  `attachments` (`[{filename, mime, data}]`, base64 `data`, bounded by the
+  door's 8 MB frame; `prompt` may be empty only with attachments) for files
+  sent with a chat prompt. A client idempotency key dedupes, and
+  `run`/`runs`/`cancel` and run subscriptions use stable durable
   ids. Run snapshots/summaries never carry prompts or transcripts, and a
   result survives reconnect and host restart. `status` carries
   workspaces/sessions (with `parent`, `origin`, `created_ms`, `updated_ms` and
