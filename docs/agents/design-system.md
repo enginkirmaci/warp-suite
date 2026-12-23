@@ -765,8 +765,10 @@ change, never a repository explorer, and an untouched file has no row.
 - **Folds are session state**, cleared when the repository or the commit
   changes. Nothing about a fold is written to disk.
 - **One switch.** `files.tree_view` (default on) chooses the tree, or the flat
-  list with the directory beside the name, for every file list at once. The
-  Changes head carries the toggle; no other list adds one.
+  list with the directory beside the name, for every file list at once. Each
+  Files head whose list follows the switch — Changes, the History commit rail,
+  the stash sheet and the PR/Azure Files rails — carries the toggle; diff
+  headers carry none.
 - **The rails are read-only.** The History commit rail and the PR/Azure Files
   rails draw the same rows without verbs.
 

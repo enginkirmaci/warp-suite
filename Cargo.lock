@@ -750,7 +750,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.11.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -8404,7 +8404,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.148"
+version = "0.1.150"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8439,7 +8439,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent-core"
-version = "0.1.148"
+version = "0.1.150"
 dependencies = [
  "anyhow",
  "async-channel",

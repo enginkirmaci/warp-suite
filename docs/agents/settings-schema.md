@@ -173,7 +173,8 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   (false). The last layout and word-wrap choices from the diff header; global,
   not per repository. An unknown layout string reads unified.
 - `files`: `tree_view` (true). The one switch every file list reads — the
-  Changes list, the History commit rail, and the PR and Azure Files rails.
+  Changes list, the History commit rail, the stash sheet and the PR and Azure
+  Files rails.
   `true` groups changed files under the folders their paths share; `false` is
   the flat list with the directory beside the name, as it was before the tree.
   There is no per-surface override.
