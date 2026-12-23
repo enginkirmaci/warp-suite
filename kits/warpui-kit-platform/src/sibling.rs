@@ -9,6 +9,7 @@
 //!
 //! Std only, so the headless crates can carry it too.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -312,12 +313,21 @@ fn command(binary: &Path) -> Command {
 /// Windows gets `CREATE_NO_WINDOW` so a GUI that is really a console binary
 /// leaves no console behind.
 pub fn open(app: &str) -> Result<(), String> {
+    open_with_args(app, &[])
+}
+
+/// Spawns a sibling detached with arguments (for example a deep-link path).
+///
+/// The arguments are passed to the app's own command line; a running
+/// single-instance app receives them through its door.
+pub fn open_with_args(app: &str, args: &[&OsStr]) -> Result<(), String> {
     let Some(binary) = launch_path(app) else {
         return Err(format!(
             "{app} is not registered; run the suite installer or `warp-installer register`"
         ));
     };
     command(&binary)
+        .args(args)
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("could not start {app}: {err}"))

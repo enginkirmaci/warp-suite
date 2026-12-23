@@ -138,9 +138,16 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   `max_scan_depth` (3; levels below each scan root, clamped to 1-8, used by
   both the list scan and the Add-Repositories dialog), `branch_name_prefix`,
   `issue_sort` (null),
-  `repo_tabs` (null), `list_width` (null), `show_archived` (null),
+  `repo_tabs` (null), `list_width` (null), `home_list` (`auto`),
+  `list_in_tab` (false), `show_archived` (null),
   `selected_repo` (null), `open_tab` (null), `tab_views` (null),
   `home_view` (null).
+- `home_list` is the Repositories tab's list toggle, saved across restarts:
+  `auto` keeps the default (open, except a wide detail tab on a compact
+  window closes it), `shown` and `hidden` are the user's own toggle and
+  override that default. An unknown string reads `auto`. `list_in_tab` is
+  the repo tab's separate list toggle: true when a repo tab was left with the
+  list open, absent/false when closed.
 - `repo_tags` is the one home of the tags, keyed by folder path: `favorites`,
   `archived`, manual tags, AI README tags and the folder, root, language and
   platform tags assigned when a repository is first added. Later scans keep
