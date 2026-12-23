@@ -7,7 +7,7 @@
 # `v<version>`), the kit line (`kits-v<version>`) with one version per crate,
 # and the delivery engine's own line. An ordinary commit touches only the suite
 # PATCH; the other two move only with the thing they describe.
-version = "0.2.235"
+version = "0.2.236"
 
 [kit]
 # The kit line's release version: the `kits-v<version>` tag. It moves when a
