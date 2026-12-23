@@ -582,8 +582,9 @@ together. When one changes, update the other side in the **same** commit.
   folder — `station/`, `agent/`, `notes/`, `pomodoro/`, `scribe/` — beside the
   SnapIt settings in `snapit/`, the shared `ui.json`, the app registry
   (`apps.json`, written only by the `warp-installer` engine) at the root and one
-  `logs/` for every app's rolling file. Warp Scribe keeps its versioned
-  `settings.json`, private `api-key` (`0600`), `history.json` and transient
+  `logs/` for every app's rolling daily files, kept for the last 30 days. Warp
+  Scribe keeps its versioned `settings.json`, private `api-key` (`0600`),
+  `history.json` and transient
   `recordings/` under `scribe/`; on Windows the same tree is
   `%USERPROFILE%\.warp` (Warp Scribe resolves `USERPROFILE` before `HOME`) and
   private files get an owner-only DACL, with the API key protected per user

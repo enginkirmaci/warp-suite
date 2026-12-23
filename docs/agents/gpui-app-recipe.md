@@ -188,7 +188,9 @@ The startup order lives in `bootstrap::init`
 
 `logging.rs` is `apps/warp-notes/src/logging.rs` — one call to
 `warpui_kit_platform::logging::init(&AppPaths::logs_dir(), "myapp-")`, returning
-the guard. `services::install_panic_hook` is in `apps/warp-agent/src/services.rs`.
+the guard. The shared logger keeps the app's daily `<prefix>.log.<date>` files
+for the last 30 days and prunes older files on startup.
+`services::install_panic_hook` is in `apps/warp-agent/src/services.rs`.
 
 `ui/mod.rs` is `pub mod window;`, and each view renders from the kit theme:
 

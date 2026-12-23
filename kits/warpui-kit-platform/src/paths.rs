@@ -6,7 +6,7 @@
 //! ```text
 //! ~/.warp/
 //! ├── ui.json      the shared text size and palette (warpui-kit-core owns it)
-//! ├── logs/        every app's daily rolling log
+//! ├── logs/        every app's daily rolling log, kept for 30 days
 //! ├── station/     warp-station: settings, repo and model caches, prompts
 //! ├── agent/       warp-agent: settings, chat state, the door endpoint
 //! ├── notes/       warp-notes: its own settings
@@ -45,7 +45,7 @@ pub fn app_dir(app: &str) -> PathBuf {
 }
 
 /// The one logs folder, `~/.warp/logs`; the apps' file prefixes keep their
-/// daily files apart.
+/// daily files apart, each retained for 30 days.
 pub fn logs_dir() -> PathBuf {
     suite_root().join("logs")
 }
