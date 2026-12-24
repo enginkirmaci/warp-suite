@@ -8511,7 +8511,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.72"
+version = "0.1.76"
 dependencies = [
  "anyhow",
  "chrono",
