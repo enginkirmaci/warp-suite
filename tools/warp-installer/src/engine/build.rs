@@ -28,6 +28,11 @@ use super::support::{
 /// hash, so a release-time manifest edit cannot do that either.
 pub const FINGERPRINT_VERSION: &str = "warp-suite-packages-v2";
 
+/// Prepended to a local-publish fingerprint. A local publish is defined by the
+/// payload that was built, not by the source tree that happens to be checked
+/// out now, so this identity cannot collide with a source-build fingerprint.
+pub const LOCAL_PUBLISH_FINGERPRINT: &str = "warp-suite-local-publish-v1";
+
 #[derive(Clone, Debug)]
 pub struct SourceFingerprint {
     pub value: String,
@@ -192,6 +197,34 @@ pub fn fingerprint_suite(suite: &Suite, app: &App) -> anyhow::Result<SourceFinge
     hash_text(&mut hasher, "app-config", &toml::to_string(&app.manifest)?);
     hash_text(&mut hasher, "rustc", &rustc_version()?);
     hash_workspace(&mut hasher, &suite.root, &app.dir.join("Cargo.toml"))?;
+    Ok(SourceFingerprint {
+        value: hex(hasher.finalize()),
+        commit,
+        dirty,
+    })
+}
+
+/// Fingerprint a payload that a previous local build already produced. Unlike
+/// [`fingerprint_suite`], this does not hash the workspace, kits or toolchain:
+/// those matter only when building. It records what was built (payload bytes,
+/// app facts) so a publish reuses an unchanged local payload and republishes a
+/// rebuilt one even when the checkout is dirty or not on `main`.
+pub fn fingerprint_local_payload(
+    app: &App,
+    version: &str,
+    payload_digest: &str,
+) -> anyhow::Result<SourceFingerprint> {
+    let dir = support::canonicalize(&app.dir).unwrap_or_else(|_| app.dir.clone());
+    let commit = git::head(&dir)
+        .ok_or_else(|| anyhow::anyhow!("{} is not a git checkout", dir.display()))?;
+    let dirty = !git::is_clean(&dir, true)?;
+    let mut hasher = Sha256::new();
+    hash_text(&mut hasher, "version", LOCAL_PUBLISH_FINGERPRINT);
+    hash_text(&mut hasher, "platform", host_platform());
+    hash_text(&mut hasher, "app", app.app_id());
+    hash_text(&mut hasher, "app-version", version);
+    hash_text(&mut hasher, "app-commit", &commit);
+    hash_text(&mut hasher, "payload", payload_digest);
     Ok(SourceFingerprint {
         value: hex(hasher.finalize()),
         commit,

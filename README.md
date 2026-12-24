@@ -156,6 +156,7 @@ For every publish:
 warp-installer channel publish team          # sync main, build only changed apps, push
 warp-installer channel publish team --dry-run
 warp-installer channel publish team --app warp-notes
+warp-installer channel publish team --local  # publish local dist payloads, no sync or build
 ```
 
 `channel publish` fast-forwards each linked app's `main` first (a dirty,
@@ -170,6 +171,16 @@ included), the toolchain, the app manifest and config, the platform and the
 packaging schema. The suite's own version line is not an input, so a docs-only
 commit in warp-suite rebuilds nothing, and a kit change rebuilds only the apps
 whose kit closure includes it.
+
+`channel publish --local` publishes the payloads that local builds already
+produced under `dist/<platform>/<app>/` (the same payloads `install --local`
+installs). It never syncs or fetches the app checkouts and never starts cargo:
+the checkout may be dirty or on any branch, and the manifest fingerprint
+records the payload bytes and app facts so an unchanged local payload is
+reused while a rebuilt one is published. Only the channel repository itself is
+contacted. Use it when the local machine cannot reach the app origins (for
+example GitHub is unreachable on the work computer) or when the whole point is
+to ship exactly what was built and installed locally.
 
 The channel repository has no LFS. `main` holds only `manifest.json`; each
 payload is one orphan commit behind its own tag

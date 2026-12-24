@@ -85,6 +85,7 @@ warp-installer channel list  # Show configured channels, branches and allowed pl
 warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
 warp-installer channel default team  # Set team as the default channel.
 warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
+warp-installer channel publish team --local  # Publish local dist payloads without syncing or building.
 warp-installer channel publish team --dry-run  # Show what would be published to team without pushing.
 warp-installer update --channel team  # Install team artifacts that differ from the installed state.
 warp-installer update --channel team --dry-run  # Show what would be fetched and installed without changing anything.
@@ -96,6 +97,13 @@ to that channel. `channel publish` syncs and publishes only changed apps,
 reusing an artifact whose fingerprint still matches the manifest, and refuses to
 run on a platform the channel does not allow. `update` fetches and installs
 artifacts whose digest differs from the installed state on a team machine.
+
+`channel publish --local` packages the payloads that local builds already
+produced under `dist/<platform>/<app>/` and publishes them without syncing or
+building. It accepts dirty and non-`main` checkouts, reads the checkout only
+for the facts a manifest entry needs, and reuses a payload whose bytes are
+unchanged. Only the channel repository is contacted, so it works when the app
+origins are unreachable.
 
 ## Inspect
 

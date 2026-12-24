@@ -169,7 +169,10 @@ resets or stashes: an uncommitted tree, a feature branch or diverged history is
 reported and left alone. `--check` only fetches and reports; `--dry-run` prints
 the git operations. `warp-installer channel publish` runs the same app sync
 before it decides what to build, then publishes changed apps to the configured
-team channel; `warp-installer update` is the consumer side. Those commands are
+team channel; `warp-installer channel publish --local` instead publishes the
+payloads already produced under `dist/<platform>/<app>/` without syncing or
+building, which is how a machine without access to the app origins ships its
+local builds. `warp-installer update` is the consumer side. Those commands are
 documented in [`README.md`](../../README.md#team-channel).
 
 Apps resolve each other through `~/.warp/apps.json`; they do not search `PATH`

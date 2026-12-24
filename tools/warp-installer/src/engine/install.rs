@@ -281,7 +281,7 @@ pub struct LocalInstallSummary {
     pub skipped: Vec<String>,
 }
 
-fn payload_bins(payload: &Path, platform: &str) -> anyhow::Result<Vec<String>> {
+pub(super) fn payload_bins(payload: &Path, platform: &str) -> anyhow::Result<Vec<String>> {
     let directory = if platform == "windows-x64" {
         payload.to_path_buf()
     } else {
@@ -308,7 +308,7 @@ fn payload_bins(payload: &Path, platform: &str) -> anyhow::Result<Vec<String>> {
     Ok(bins)
 }
 
-fn digest_of_payload(root: &Path) -> anyhow::Result<String> {
+pub(super) fn digest_of_payload(root: &Path) -> anyhow::Result<String> {
     let mut hasher = Sha256::new();
     for relative in walk_files(root, &[])? {
         let relative_text = relative.to_string_lossy().replace('\\', "/");
@@ -325,7 +325,11 @@ fn digest_of_payload(root: &Path) -> anyhow::Result<String> {
     ))
 }
 
-fn payload_gui_bin(app: &App, bins: &[String], platform: &str) -> anyhow::Result<String> {
+pub(super) fn payload_gui_bin(
+    app: &App,
+    bins: &[String],
+    platform: &str,
+) -> anyhow::Result<String> {
     let suffix = if platform == "windows-x64" {
         ".exe"
     } else {

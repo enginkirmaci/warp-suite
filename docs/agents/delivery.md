@@ -40,6 +40,7 @@ or non-`main` trees alone and reported.
 | One app's release asset (app repo) | `warp-installer build --standalone` | `<app>/dist/` (flat) |
 | Kit source snapshot | `warp-installer kit build` | `dist/kits/` |
 | Publish changed apps to the team | `warp-installer channel publish [name]` | the channel repository |
+| Publish local builds without sync | `warp-installer channel publish [name] --local` | the channel repository |
 | Install locally built payloads | `warp-installer install --local [--build]` | `~/.local`, `~/.warp/*.json` |
 | Install a combined bundle | `warp-installer install --bundle <dir>` | prefix, registry, bundle state |
 | Update a team machine | `warp-installer update --channel <name>` | prefix, registry, channel state |
@@ -66,8 +67,19 @@ warp-installer build --standalone --allow-dirty   # local check only; the releas
 warp-installer kit build
 warp-installer channel publish team --dry-run
 warp-installer channel publish team
+warp-installer channel publish team --local        # local dist payloads only, no sync or build
 warp-installer suite assemble --version <suite version>
 ```
+
+`channel publish --local` is the producer-side offline path. It packages what
+`install --local --build` (or `build`) already left under
+`dist/<platform>/<app>/` and publishes it without syncing the suite or app
+checkouts and without running cargo. A dirty or non-`main` checkout is allowed;
+the manifest fingerprint covers the payload bytes and app facts, so an
+unchanged payload is reused and a rebuilt one is republished. Use it when the
+app origins are unreachable or when the intent is to ship exactly the builds
+installed locally. The normal `channel publish` still syncs and builds from
+source for release-shaped publishing.
 
 ## The change-detection contract
 
@@ -134,6 +146,9 @@ version that crept back into the root `Cargo.toml`.
   app checkout (the engine refuses; do not work around it).
 - **Never edit build output.** `dist/`, `.build/` and `target/` are generated;
   change the source, `app.toml` or the engine instead.
+- **`--local` is for the local producer, not a release.** It intentionally
+  publishes payloads built from a possibly dirty checkout; never use it for a
+  committed reference artifact.
 - **A release artifact needs a clean tree.** Plain `build` and `build
   --standalone` refuse dirty checkouts unless `--allow-dirty` is passed; use
   that flag only for a local preview, never for something published.
@@ -160,6 +175,7 @@ version that crept back into the root `Cargo.toml`.
 | `channel … only accepts …` | `warp-installer channel set <name> <repo> --platform <host>` on a matching host, or run it there |
 | `artifact digest mismatch` | do not install; the manifest and the tag disagree, report it |
 | `no channel configured` | `warp-installer channel set <name> <repo> --default` once |
+| `channel publish` fails with `unable to access 'https://github.com/...'` | it synced app checkouts first; use `--local` to publish existing dist payloads, or `--no-sync` to build the current clean checkouts without fetching |
 
 ## Where the rest lives
 

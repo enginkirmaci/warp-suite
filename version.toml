@@ -7,7 +7,7 @@
 # `v<version>`), the kit line (`kits-v<version>`) with one version per crate,
 # and the delivery engine's own line. An ordinary commit touches only the suite
 # PATCH; the other two move only with the thing they describe.
-version = "0.2.240"
+version = "0.2.241"
 
 [kit]
 # The kit line's release version: the `kits-v<version>` tag. It moves when a
@@ -30,4 +30,4 @@ warpui-kit-worktree = "0.2.225"
 # The warp-installer engine's own line. It moves by hand (`version.py
 # bump-engine`) when the CLI surface or a published schema changes; it is not
 # the suite version, and the engine ships inside suite releases.
-version = "0.2.1"
+version = "0.2.2"

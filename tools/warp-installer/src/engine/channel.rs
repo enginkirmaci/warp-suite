@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use super::build::{self, BuildOptions, PackageInfo};
-use super::config::Suite;
+use super::config::{App, Suite};
 use super::git;
 use super::install::{self, InstallRoots};
+use super::package;
 use super::support::{self, host_platform, sha256_hex, write_text};
 use warpui_kit_platform::{paths, registry};
 
@@ -623,6 +624,11 @@ impl OpenChannel {
 pub struct PublishOptions {
     pub apps: Vec<String>,
     pub dry_run: bool,
+    /// Publish the payloads that local builds already produced under
+    /// `dist/<platform>/<app>/` instead of syncing and building the source
+    /// checkouts. Local publishes intentionally accept dirty or non-`main`
+    /// checkouts because that is where `install --local --build` builds from.
+    pub local: bool,
     /// Apps whose sync failed or diverged in this run; their previous artifact
     /// stays published, but the current source must not be claimed as built.
     pub blocked: Vec<String>,
@@ -725,6 +731,9 @@ pub fn publish(
     suite: &Suite,
     options: &PublishOptions,
 ) -> anyhow::Result<PublishSummary> {
+    if options.local {
+        return publish_local(channel, channel_name, suite, options);
+    }
     let platform = host_platform();
     ensure_channel_platform(channel, channel_name, platform)?;
     let remote = OpenChannel::open(channel, false, true)?;
@@ -829,6 +838,205 @@ pub fn publish(
         return Ok(summary);
     }
 
+    finish_publish(&remote, platform, &mut manifest, &mut summary, pending)?;
+    Ok(summary)
+}
+
+/// Package and publish the payloads that local builds already produced under
+/// `dist/<platform>/<app>/`. No sync and no cargo build run here: the local
+/// checkout is read only for the facts a manifest entry needs, and an
+/// unchanged payload is reused by its own fingerprint.
+fn publish_local(
+    channel: &ChannelConfig,
+    channel_name: &str,
+    suite: &Suite,
+    options: &PublishOptions,
+) -> anyhow::Result<PublishSummary> {
+    let platform = host_platform();
+    ensure_channel_platform(channel, channel_name, platform)?;
+    let remote = OpenChannel::open(channel, false, true)?;
+    let mut manifest = remote.manifest();
+    manifest.validate()?;
+    let selected = suite.select(&options.apps)?;
+    let explicit = !options.apps.is_empty();
+    let dist_root = suite.root.join("dist").join(platform);
+    let mut summary = PublishSummary::default();
+    let mut pending: Vec<(String, PackageInfo, Option<ChannelEntry>)> = Vec::new();
+    let mut found = 0usize;
+
+    for app in selected {
+        if !app.supports(platform) {
+            summary.skipped.push(app.name.clone());
+            continue;
+        }
+        let previous = manifest.entry(&app.name, platform).cloned();
+        let version = match app.version() {
+            Ok(version) => version,
+            Err(error) => {
+                println!("unavailable  {}: {error}", app.name);
+                summary.unavailable.push(app.name.clone());
+                if previous.is_some() {
+                    mark_unavailable(&mut manifest, &app.name, platform);
+                }
+                continue;
+            }
+        };
+        let archive_name = package::archive_name(&app.name, &version, platform)?;
+        let payload_name = archive_name
+            .strip_suffix(".zip")
+            .or_else(|| archive_name.strip_suffix(".tar.gz"))
+            .unwrap_or(&archive_name);
+        let payload_dir = dist_root.join(&app.name).join(payload_name);
+        if !payload_dir.is_dir() {
+            let message = format!(
+                "no local build at {}; run `warp-installer install --local --build --app {}` first",
+                payload_dir.display(),
+                app.name
+            );
+            if explicit {
+                bail!("{}: {message}", app.name);
+            }
+            println!("missing      {}: {message}", app.name);
+            summary.unavailable.push(app.name.clone());
+            if previous.is_some() {
+                mark_unavailable(&mut manifest, &app.name, platform);
+            }
+            continue;
+        }
+        found += 1;
+        let payload_digest = match install::digest_of_payload(&payload_dir) {
+            Ok(digest) => digest,
+            Err(error) => {
+                println!("error        {}: {error:#}", app.name);
+                summary.failed.push(app.name.clone());
+                if previous.is_some() {
+                    mark_unavailable(&mut manifest, &app.name, platform);
+                }
+                continue;
+            }
+        };
+        let fingerprint = match build::fingerprint_local_payload(app, &version, &payload_digest) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                println!("error        {}: {error:#}", app.name);
+                summary.failed.push(app.name.clone());
+                if previous.is_some() {
+                    mark_unavailable(&mut manifest, &app.name, platform);
+                }
+                continue;
+            }
+        };
+        if let Some(previous) = previous.as_ref()
+            && previous.fingerprint == fingerprint.value
+        {
+            mark_available(&mut manifest, &app.name, platform);
+            println!(
+                "reuse        {}: local build unchanged ({})",
+                app.name,
+                short_commit(&fingerprint.commit)
+            );
+            summary.reused.push(app.name.clone());
+            continue;
+        }
+        if options.dry_run {
+            println!(
+                "would publish {}: {} from local build ({channel_name}/{platform})",
+                app.name, version
+            );
+            summary.built.push(app.name.clone());
+            continue;
+        }
+        let package = match package_local_payload(
+            suite,
+            app,
+            &version,
+            &archive_name,
+            payload_name,
+            &payload_dir,
+            &fingerprint,
+        ) {
+            Ok(package) => package,
+            Err(error) => {
+                println!("error        {}: {error:#}", app.name);
+                summary.failed.push(app.name.clone());
+                if previous.is_some() {
+                    mark_unavailable(&mut manifest, &app.name, platform);
+                }
+                continue;
+            }
+        };
+        println!(
+            "packaged     {}: {} ({channel_name}/{platform})",
+            app.name, version
+        );
+        pending.push((app.name.clone(), package, previous));
+    }
+
+    if found == 0 {
+        bail!(
+            "no local builds found for {platform} under {}; run \
+             `warp-installer install --local --build` first",
+            dist_root.display()
+        );
+    }
+    if options.dry_run {
+        return Ok(summary);
+    }
+    finish_publish(&remote, platform, &mut manifest, &mut summary, pending)?;
+    Ok(summary)
+}
+
+fn package_local_payload(
+    suite: &Suite,
+    app: &App,
+    version: &str,
+    archive_name: &str,
+    payload_name: &str,
+    payload_dir: &Path,
+    fingerprint: &build::SourceFingerprint,
+) -> anyhow::Result<PackageInfo> {
+    let platform = host_platform();
+    let bins = install::payload_bins(payload_dir, platform)?;
+    let gui_bin = install::payload_gui_bin(app, &bins, platform)?;
+    let out_dir = payload_dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no output directory", payload_dir.display()))?;
+    let archive = out_dir.join(archive_name);
+    if platform == "windows-x64" {
+        package::create_zip(payload_dir, &archive)?;
+    } else {
+        package::create_tar_gz(payload_dir, payload_name, &archive)?;
+    }
+    let digest = support::digest_of_file(&archive)?;
+    let size = fs::metadata(&archive)
+        .with_context(|| format!("stat {}", archive.display()))?
+        .len();
+    Ok(PackageInfo {
+        app_id: app.app_id().to_string(),
+        version: version.to_string(),
+        commit: fingerprint.commit.clone(),
+        display_name: app.display_name(),
+        platform: platform.to_string(),
+        format: package::archive_format(platform)?.to_string(),
+        archive_name: archive_name.to_string(),
+        archive,
+        payload_dir: payload_dir.to_path_buf(),
+        size,
+        digest,
+        bins,
+        gui_bin,
+        fingerprint: fingerprint.value.clone(),
+        kit: Some(suite.kits_tag().to_string()).filter(|kit| !kit.is_empty()),
+    })
+}
+
+fn finish_publish(
+    remote: &OpenChannel,
+    platform: &str,
+    manifest: &mut ChannelManifest,
+    summary: &mut PublishSummary,
+    pending: Vec<(String, PackageInfo, Option<ChannelEntry>)>,
+) -> anyhow::Result<()> {
     for (name, package, _) in &pending {
         let tag = artifact_tag(&package.app_id, &package.platform, &package.digest);
         let message = format!(
@@ -860,7 +1068,7 @@ pub fn publish(
         summary.built.push(name);
     }
 
-    remote.write_manifest(&manifest)?;
+    remote.write_manifest(manifest)?;
     summary.manifest_changed =
         remote.commit_and_push_manifest(&format!("channel: update {platform} manifest"))?;
     for tag in pruned_tags {
@@ -868,7 +1076,7 @@ pub fn publish(
             println!("warning: could not prune old tag {tag}: {error:#}");
         }
     }
-    Ok(summary)
+    Ok(())
 }
 
 fn short_commit(commit: &str) -> String {
@@ -1499,5 +1707,98 @@ mod tests {
         let entry = manifest.entry("demo", "linux-x64").expect("entry");
         assert!(!entry.source_available);
         assert_eq!(entry.digest, final_digest);
+    }
+
+    fn write_local_payload(suite: &Path, platform: &str) -> PathBuf {
+        let name = if platform == "windows-x64" {
+            "demo-0.1.0-windows-x64"
+        } else {
+            "demo-0.1.0-linux"
+        };
+        let payload = suite.join("dist").join(platform).join("demo").join(name);
+        if platform == "windows-x64" {
+            write(&payload.join("demo.exe"), "demo binary");
+        } else {
+            executable(&payload.join("bin/demo"), "demo binary");
+        }
+        payload
+    }
+
+    #[test]
+    fn local_publish_packages_existing_payloads_without_syncing_or_building() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let payload = write_local_payload(&fixture.suite, platform);
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        let local = PublishOptions {
+            local: true,
+            ..PublishOptions::default()
+        };
+
+        let dry_publish = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                local: true,
+                dry_run: true,
+                ..PublishOptions::default()
+            },
+        )
+        .expect("dry local publish");
+        assert_eq!(dry_publish.built, vec!["demo".to_string()]);
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 0);
+
+        // A local build usually comes from a dirty checkout; it must still be
+        // publishable without the clean-main rule that guards source builds.
+        write(
+            &fixture.app.join("src/main.rs"),
+            "fn main() { println!(\"local work\"); }\n",
+        );
+
+        let first = publish(&config, "test", &suite, &local).expect("first local publish");
+        assert!(first.failed.is_empty(), "{:?}", first.failed);
+        assert_eq!(first.built, vec!["demo".to_string()]);
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 1);
+
+        let client = OpenChannel::open(&config, true, false).expect("client");
+        let entry = client
+            .manifest()
+            .entry("demo", platform)
+            .cloned()
+            .expect("entry");
+        let digest = install::digest_of_payload(&payload).expect("payload digest");
+        let fingerprint = build::fingerprint_local_payload(
+            suite.app("demo").expect("demo app"),
+            "0.1.0",
+            &digest,
+        )
+        .expect("local fingerprint");
+        assert_eq!(entry.version, "0.1.0");
+        assert_eq!(entry.fingerprint, fingerprint.value);
+        assert!(entry.source_available);
+        let fetched = client.fetch_artifact(&entry).expect("fetch");
+        assert_eq!(format!("sha256:{}", sha256_hex(&fetched)), entry.digest);
+        assert_eq!(entry.size, fetched.len() as u64);
+
+        let second = publish(&config, "test", &suite, &local).expect("second local publish");
+        assert_eq!(second.reused, vec!["demo".to_string()]);
+        assert!(second.built.is_empty());
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 1);
+
+        // Rebuilding the payload at the same version publishes a new artifact.
+        if platform == "windows-x64" {
+            write(&payload.join("demo.exe"), "demo binary v2");
+        } else {
+            executable(&payload.join("bin/demo"), "demo binary v2");
+        }
+        let third = publish(&config, "test", &suite, &local).expect("third local publish");
+        assert_eq!(third.built, vec!["demo".to_string()]);
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 2);
     }
 }

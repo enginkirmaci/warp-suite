@@ -42,8 +42,9 @@ Publish
   channel set <name> <repo> [--branch BRANCH] [--default] [--platform PLATFORM]...
         platforms default to the current host for a new channel and are preserved otherwise
   channel default <name>
-  channel publish [NAME] [--app NAME]... [--no-sync] [--dry-run]
-        sync apps, build only changed apps, and publish their artifact tags and manifest
+  channel publish [NAME] [--app NAME]... [--local] [--no-sync] [--dry-run]
+        sync apps, build only changed apps, and publish their artifact tags and manifest;
+        --local publishes the payloads that local builds already produced under dist/
 
 Install
   install [--bundle DIR]
@@ -72,6 +73,7 @@ Examples:
   warp-installer channel list  # Show configured channels, branches and allowed platforms.
   warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
   warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
+  warp-installer channel publish team --local  # Publish local builds without syncing or rebuilding.
   warp-installer update --channel team  # Install team artifacts that differ from the installed state.
   warp-installer build --changed --dry-run  # Report which apps would rebuild without starting a build.
   warp-installer --version  # Print the delivery engine version.
@@ -524,6 +526,7 @@ struct PublishCli {
     apps: Vec<String>,
     root: Option<PathBuf>,
     sync: bool,
+    local: bool,
     dry_run: bool,
 }
 
@@ -533,6 +536,7 @@ fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
         apps: Vec::new(),
         root: None,
         sync: true,
+        local: false,
         dry_run: false,
     };
     let mut index = 0;
@@ -550,6 +554,7 @@ fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
                 .push(value(rest, &mut index, "--app")?.to_string()),
             "--root" => parsed.root = Some(PathBuf::from(value(rest, &mut index, "--root")?)),
             "--no-sync" => parsed.sync = false,
+            "--local" => parsed.local = true,
             "--dry-run" => parsed.dry_run = true,
             "-h" | "--help" => bail!("{}", usage()),
             other if other.starts_with('-') => {
@@ -578,7 +583,11 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
     let root = suite_root(cli.root.as_deref())?;
     let mut suite = Suite::load(&root)?;
     let mut blocked = Vec::new();
-    if cli.sync && !cli.dry_run {
+    if cli.local {
+        if cli.dry_run {
+            println!("dry run: local builds will be published; app checkouts were not synced");
+        }
+    } else if cli.sync && !cli.dry_run {
         let results = setup::sync_apps(&suite, &cli.apps, false, false)?;
         setup::report_sync(&results);
         for result in &results {
@@ -587,6 +596,8 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
             }
         }
         suite = Suite::load(&root)?;
+    } else if !cli.dry_run {
+        println!("no-sync: using the current app checkouts without fetching");
     } else if cli.dry_run {
         println!("dry run: app checkouts were not synced");
     }
@@ -597,6 +608,7 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
         &PublishOptions {
             apps: cli.apps,
             dry_run: cli.dry_run,
+            local: cli.local,
             blocked,
         },
     )?;
@@ -607,6 +619,25 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
         summary.unavailable.len(),
         summary.failed.len()
     );
+    if summary.built.is_empty() && summary.reused.is_empty() && !summary.unavailable.is_empty() {
+        if cli.local {
+            eprintln!(
+                "hint: no local build was publishable; run `warp-installer install --local --build` first"
+            );
+        } else if !cli.sync {
+            eprintln!(
+                "hint: --no-sync only skips the fetch; a source publish still needs a clean main \
+                 checkout. Use `warp-installer channel publish {name} --local` to publish the \
+                 existing local builds."
+            );
+        } else {
+            eprintln!(
+                "hint: the selected checkouts were not clean, on main, or could not be synced; a \
+                 source publish only builds from a clean main checkout. Use `warp-installer \
+                 channel publish {name} --local` to publish the existing local builds."
+            );
+        }
+    }
     if !summary.failed.is_empty() {
         bail!(
             "{} app build(s) failed: {}",

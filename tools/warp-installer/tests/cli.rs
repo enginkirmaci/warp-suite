@@ -228,6 +228,100 @@ fn channel_configuration_and_status_round_trip_through_the_cli() {
     assert!(report.contains("no managed apps installed"), "{report}");
 }
 
+#[test]
+fn channel_publish_local_uses_dist_payloads_without_syncing_app_origins() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let root = tmp.path().join("warp-suite");
+    let app = root.join("apps/demo");
+    write_file(
+        &root.join("suite.toml"),
+        "[suite]\nversion = \"0.1.0\"\n\n[apps.demo]\nrepo = \"https://invalid.invalid/demo.git\"\ntag = \"v0.1.0\"\n",
+    );
+    write_file(
+        &app.join("app.toml"),
+        "[app]\npackage = \"demo\"\ndisplay_name = \"Demo\"\n",
+    );
+    write_file(&app.join("version.toml"), "version = \"0.1.0\"\n");
+    git(&app, &["init", "--quiet", "-b", "main"]);
+    git(&app, &["config", "user.email", "test@example.com"]);
+    git(&app, &["config", "user.name", "Test"]);
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "--quiet", "-m", "initial"]);
+    git(
+        &app,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://invalid.invalid/demo.git",
+        ],
+    );
+
+    let platform = if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    };
+    let payload_name = if cfg!(windows) {
+        "demo-0.1.0-windows-x64"
+    } else {
+        "demo-0.1.0-linux"
+    };
+    let payload = root
+        .join("dist")
+        .join(platform)
+        .join("demo")
+        .join(payload_name);
+    if cfg!(windows) {
+        write_file(&payload.join("demo.exe"), "demo");
+    } else {
+        write_file(&payload.join("bin/demo"), "demo");
+    }
+
+    let remote = tmp.path().join("channel.git");
+    fs::create_dir_all(&remote).expect("mkdir remote");
+    git(&remote, &["init", "--quiet", "--bare", "-b", "main"]);
+
+    let set = run(
+        home,
+        &[
+            "channel",
+            "set",
+            "team",
+            remote.to_str().expect("utf8"),
+            "--default",
+            "--platform",
+            platform,
+        ],
+    );
+    assert!(set.status.success(), "{}", text(&set));
+
+    // The app origin is invalid: any sync attempt would fail. --local must
+    // package the dist payload and publish it without touching that remote.
+    let publish = run(
+        home,
+        &[
+            "channel",
+            "publish",
+            "team",
+            "--local",
+            "--root",
+            root.to_str().expect("utf8"),
+        ],
+    );
+    let rendered = text(&publish);
+    assert!(publish.status.success(), "{rendered}");
+    assert!(rendered.contains("packaged"), "{rendered}");
+    assert!(!rendered.contains("fetch"), "{rendered}");
+
+    let tags = git(&remote, &["tag", "--list"]);
+    assert!(tags.contains("artifacts/demo/"), "{tags}");
+    let manifest = git(&remote, &["show", "main:manifest.json"]);
+    assert!(manifest.contains("\"demo\""), "{manifest}");
+    assert!(manifest.contains("\"version\": \"0.1.0\""), "{manifest}");
+}
+
 #[cfg(unix)]
 #[test]
 fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
