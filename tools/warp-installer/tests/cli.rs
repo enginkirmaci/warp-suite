@@ -668,21 +668,24 @@ fn install_local_asks_before_closing_a_running_app() {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).expect("mkdir home");
     let root = tmp.path().join("warp-suite");
-    let app = root.join("apps/warp-demo-cli");
+    let app = root.join("apps/warp-demo-local-cli");
     write_file(
         &root.join("suite.toml"),
-        "[suite]\nversion = \"0.1.0\"\n\n[apps.warp-demo-cli]\nrepo = \"https://invalid.invalid/demo.git\"\ntag = \"v0.1.0\"\n",
+        "[suite]\nversion = \"0.1.0\"\n\n[apps.warp-demo-local-cli]\nrepo = \"https://invalid.invalid/demo.git\"\ntag = \"v0.1.0\"\n",
     );
     write_file(
         &app.join("app.toml"),
-        "[app]\npackage = \"warp-demo-cli\"\ndisplay_name = \"Warp Demo CLI\"\n",
+        "[app]\npackage = \"warp-demo-local-cli\"\ndisplay_name = \"Warp Demo CLI\"\n",
     );
     write_file(&app.join("version.toml"), "version = \"0.1.0\"\n");
-    let payload = root.join("dist/linux-x64/warp-demo-cli/warp-demo-cli-0.1.0-linux");
-    write_file(&payload.join("bin/warp-demo-cli"), "#!/bin/sh\necho demo\n");
+    let payload = root.join("dist/linux-x64/warp-demo-local-cli/warp-demo-local-cli-0.1.0-linux");
     write_file(
-        &payload.join("applications/warp-demo-cli.desktop"),
-        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-demo-cli\n",
+        &payload.join("bin/warp-demo-local-cli"),
+        "#!/bin/sh\necho demo\n",
+    );
+    write_file(
+        &payload.join("applications/warp-demo-local-cli.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-demo-local-cli\n",
     );
     write_file(&payload.join("LICENSE"), "license");
 
@@ -690,7 +693,7 @@ fn install_local_asks_before_closing_a_running_app() {
     let data_root = home.join("custom-share");
     let running_dir = tmp.path().join("running");
     fs::create_dir_all(&running_dir).expect("mkdir running");
-    let running = running_dir.join("warp-demo-cli");
+    let running = running_dir.join("warp-demo-local-cli");
     fs::copy("/bin/sleep", &running).expect("copy sleep");
     let mut permissions = fs::metadata(&running).expect("metadata").permissions();
     permissions.set_mode(0o755);
@@ -709,7 +712,7 @@ fn install_local_asks_before_closing_a_running_app() {
             .args(["install", "--local", "--root"])
             .arg(&root)
             .arg("--app")
-            .arg("warp-demo-cli")
+            .arg("warp-demo-local-cli")
             .args(extra)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
@@ -738,7 +741,7 @@ fn install_local_asks_before_closing_a_running_app() {
     let approved = install(&["--yes"]);
     let rendered = text(&approved);
     assert!(approved.status.success(), "{rendered}");
-    assert!(bin_root.join("warp-demo-cli").is_file());
+    assert!(bin_root.join("warp-demo-local-cli").is_file());
     assert!(
         fs::read_link(format!("/proc/{}/exe", child.id())).is_err(),
         "the approved install must close the app"
@@ -755,7 +758,7 @@ fn uninstall_asks_before_closing_a_running_cli() {
     let home = tmp.path().join("home");
     let bin_root = home.join("custom-bin");
     fs::create_dir_all(&bin_root).expect("mkdir bin root");
-    let target = bin_root.join("warp-demo-cli");
+    let target = bin_root.join("warp-demo-remove-cli");
     fs::copy("/bin/sleep", &target).expect("copy sleep");
     let mut permissions = fs::metadata(&target).expect("metadata").permissions();
     permissions.set_mode(0o755);
@@ -763,7 +766,7 @@ fn uninstall_asks_before_closing_a_running_cli() {
     write_file(
         &home.join(".warp/channel-state.json"),
         &format!(
-            "{{\n  \"schema_version\": 1,\n  \"apps\": {{\n    \"warp-demo-cli\": {{\n      \"channel\": \"local\",\n      \"platform\": \"linux-x64\",\n      \"version\": \"0.1.0\",\n      \"commit\": \"abc\",\n      \"digest\": \"sha256:00\",\n      \"format\": \"dir\",\n      \"mode\": \"local\",\n      \"executable\": \"{}\",\n      \"files\": [\"{}\"]\n    }}\n  }}\n}}\n",
+            "{{\n  \"schema_version\": 1,\n  \"apps\": {{\n    \"warp-demo-remove-cli\": {{\n      \"channel\": \"local\",\n      \"platform\": \"linux-x64\",\n      \"version\": \"0.1.0\",\n      \"commit\": \"abc\",\n      \"digest\": \"sha256:00\",\n      \"format\": \"dir\",\n      \"mode\": \"local\",\n      \"executable\": \"{}\",\n      \"files\": [\"{}\"]\n    }}\n  }}\n}}\n",
             target.display(),
             target.display()
         ),
@@ -779,7 +782,7 @@ fn uninstall_asks_before_closing_a_running_cli() {
     let uninstall = |extra: &[&str]| {
         let mut command = Command::new(binary());
         command
-            .args(["uninstall", "--app", "warp-demo-cli"])
+            .args(["uninstall", "--app", "warp-demo-remove-cli"])
             .args(extra)
             .env("HOME", &home)
             .env("USERPROFILE", &home)

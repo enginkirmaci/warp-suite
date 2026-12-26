@@ -16,7 +16,7 @@ use super::running::{self, ClosePrompt};
 use super::setup::{self, SetupOptions};
 use super::suite;
 use super::support::{canonicalize, host_platform, write_text};
-use warpui_kit_platform::packages::{PackageKind, PackageRegistry};
+use warpui_kit_platform::packages::{PackageId, PackageKind, PackageRegistry, SourceKind};
 
 pub fn usage() -> &'static str {
     "\
@@ -70,6 +70,12 @@ Inspect
   packages list [--installed|--available] [--kind app|plugin] [--channel NAME]
         list installed and available app and plugin packages from channels,
         suite bundles, local builds and recorded local plugins
+  packages on <package-id> [--source channel|suite|local-build] [--channel NAME] [--dry-run] [--yes]
+        install an app package and its missing dependencies from a known source;
+        --dry-run prints the resolved plan without changing anything
+  packages off <package-id> [--dry-run] [--yes]
+        remove an app package and only its owned files and registrations;
+        refuses while another installed package requires it
   version | --version
         print the delivery engine's version
 
@@ -105,7 +111,7 @@ pub fn run(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
         "install" => install_command(rest, registry_path),
         "uninstall" => uninstall_command(rest, registry_path),
         "status" => status_command(rest),
-        "packages" => packages_command(rest),
+        "packages" => packages_command(rest, registry_path),
         "suite" => suite_command(rest),
         "kit" => kit_command(rest),
         "help" | "--help" | "-h" => {
@@ -791,6 +797,7 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
     }
     let state_path = install::state_file();
     let mut state = install::load_state(&state_path)?;
+    let before_state = state.clone();
     let names: Vec<String> = if all {
         state.apps.keys().cloned().collect()
     } else {
@@ -808,6 +815,23 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
         }
     }
     running::close_running(&targets, &mut close)?;
+    let package_registry = install::package_registry_for(&state_path);
+    let raw_packages = package_registry.load().with_context(|| {
+        format!(
+            "read package registry {}",
+            package_registry.path().display()
+        )
+    })?;
+    let removed_ids: Vec<PackageId> = names
+        .iter()
+        .map(|name| {
+            let local = before_state
+                .apps
+                .get(name)
+                .is_some_and(|installed| installed.mode == "local" || installed.channel == "local");
+            packages::legacy_package_id(name, local)
+        })
+        .collect::<anyhow::Result<_>>()?;
     for name in names {
         let Some(installed) = state.apps.get(&name).cloned() else {
             continue;
@@ -816,6 +840,15 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
         state.apps.remove(&name);
         install::save_state(&state_path, &state)?;
         println!("uninstalled  {name} ({removed} files)");
+    }
+    if !removed_ids.is_empty() {
+        packages::write_registry_transition(
+            &package_registry,
+            &raw_packages,
+            &before_state,
+            &[],
+            &removed_ids,
+        )?;
     }
     Ok(())
 }
@@ -866,10 +899,9 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         if allow_dirty && !build_local {
             bail!("--allow-dirty requires --build");
         }
-        if !install::load_bundle_state(&install::bundle_state_file())?
-            .apps
-            .is_empty()
-        {
+        if install::bundle_state_installed(&install::load_bundle_state(
+            &install::bundle_state_file(),
+        )?) {
             bail!(
                 "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
                  before installing local builds"
@@ -899,7 +931,17 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     if !apps.is_empty() || root.is_some() || dry_run || build_local || allow_dirty {
         bail!("--app, --root, --dry-run, --build and --allow-dirty require --local");
     }
-    if let Some((name, _)) = install::load_state(&install::state_file())?
+    let channel_state = install::load_state(&install::state_file())?;
+    let bundle = bundle.unwrap_or(std::env::current_dir().context("read current directory")?);
+    let indexed = package::load_index(&bundle)?.is_some();
+    if indexed {
+        if let Some((name, _)) = channel_state.apps.iter().next() {
+            bail!(
+                "`{name}` is installed from a channel or local build; run `warp-installer \
+                 uninstall --app {name}` (or `--all`) before installing a combined suite bundle"
+            );
+        }
+    } else if let Some((name, _)) = channel_state
         .apps
         .iter()
         .find(|(_, installed)| installed.channel == "local")
@@ -909,7 +951,6 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
              (or `--all`) before installing a combined bundle"
         );
     }
-    let bundle = bundle.unwrap_or(std::env::current_dir().context("read current directory")?);
     let packages = PackageRegistry::open();
     let state = install::install_bundle(
         &bundle,
@@ -994,7 +1035,7 @@ fn status_command(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn packages_command(args: &[String]) -> anyhow::Result<()> {
+fn packages_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         print!("{}", usage());
         return Ok(());
@@ -1002,12 +1043,107 @@ fn packages_command(args: &[String]) -> anyhow::Result<()> {
     let rest = &args[1..];
     match sub {
         "list" => packages_list(rest),
+        "on" => packages_on(rest, registry_path),
+        "off" => packages_off(rest, registry_path),
         "help" | "--help" | "-h" => {
             println!("{}", usage());
             Ok(())
         }
         other => bail!("unknown packages command `{other}`\n\n{}", usage()),
     }
+}
+
+fn packages_on(rest: &[String], registry_path: &Path) -> anyhow::Result<()> {
+    let mut id = None;
+    let mut source = None;
+    let mut channel = None;
+    let mut dry_run = false;
+    let mut yes = false;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--source" => {
+                let text = value(rest, &mut index, "--source")?;
+                let Some(parsed) = SourceKind::parse(text) else {
+                    bail!(
+                        "unknown source `{text}` (expected channel, suite, local-build or local-plugin)"
+                    );
+                };
+                source = Some(parsed);
+            }
+            "--channel" => channel = Some(value(rest, &mut index, "--channel")?.to_string()),
+            "--dry-run" => dry_run = true,
+            "--yes" | "-y" => yes = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                bail!("unknown option `{other}` for packages on\n\n{}", usage())
+            }
+            other => {
+                if id.is_some() {
+                    bail!("packages on takes one package id, not `{other}`");
+                }
+                id = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    let id_text = id.ok_or_else(|| anyhow::anyhow!("packages on needs a package id"))?;
+    let id = PackageId::parse(&id_text).with_context(|| format!("package id `{id_text}`"))?;
+    let mut ask = |question: &str| confirm_stdin(question);
+    let mut close = if yes {
+        ClosePrompt::Yes
+    } else {
+        ClosePrompt::Ask(&mut ask)
+    };
+    packages::on(
+        &id,
+        &packages::OnOptions {
+            source,
+            channel,
+            dry_run,
+        },
+        registry_path,
+        &mut close,
+    )
+}
+
+fn packages_off(rest: &[String], registry_path: &Path) -> anyhow::Result<()> {
+    let mut id = None;
+    let mut dry_run = false;
+    let mut yes = false;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--dry-run" => dry_run = true,
+            "--yes" | "-y" => yes = true,
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                bail!("unknown option `{other}` for packages off\n\n{}", usage())
+            }
+            other => {
+                if id.is_some() {
+                    bail!("packages off takes one package id, not `{other}`");
+                }
+                id = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    let id_text = id.ok_or_else(|| anyhow::anyhow!("packages off needs a package id"))?;
+    let id = PackageId::parse(&id_text).with_context(|| format!("package id `{id_text}`"))?;
+    let mut ask = |question: &str| confirm_stdin(question);
+    let mut close = if yes {
+        ClosePrompt::Yes
+    } else {
+        ClosePrompt::Ask(&mut ask)
+    };
+    packages::off(&id, dry_run, registry_path, &mut close)
 }
 
 fn packages_list(rest: &[String]) -> anyhow::Result<()> {

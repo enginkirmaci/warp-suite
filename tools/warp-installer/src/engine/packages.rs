@@ -14,12 +14,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::channel;
-use super::config::{Suite, find_suite_root};
-use super::install;
+use super::config::{App, Suite, find_suite_root};
+use super::install::{
+    self, BundleInstallState, ChannelState as InstalledChannelState, InstallRoots,
+};
 use super::package;
+use super::running::{self, ClosePrompt};
 use super::support::{canonicalize, host_platform};
 use warpui_kit_platform::packages::{
-    PackageId, PackageKind, PackageRegistry, PackageSource, PackagesFile, SourceKind,
+    PackageId, PackageKind, PackageRecord, PackageRegistry, PackageSource, PackagesFile, SourceKind,
 };
 
 /// Which packages a catalog request includes.
@@ -219,18 +222,28 @@ struct ChannelState {
 pub fn catalog(options: &CatalogOptions) -> anyhow::Result<PackageCatalog> {
     let platform = host_platform().to_string();
     let registry = PackageRegistry::open();
-    let registry_file = registry.load()?;
+    let raw = registry.load()?;
+    let channel_state = install::load_state(&install::state_file())?;
+    let mut registry_file = raw;
+    migrate_legacy_records(&mut registry_file, &channel_state)?;
+    catalog_from_registry(options, &platform, &registry_file)
+}
 
+fn catalog_from_registry(
+    options: &CatalogOptions,
+    platform: &str,
+    registry_file: &PackagesFile,
+) -> anyhow::Result<PackageCatalog> {
     let mut issues = Vec::new();
     let mut offers: Offers = BTreeMap::new();
 
-    let channel_state = read_channel_source(options, &platform, &mut issues, &mut offers)?;
-    let suite_attempts = read_suite_bundles(&registry_file, &platform, &mut issues, &mut offers);
-    read_local_builds(&platform, &mut issues, &mut offers);
-    read_known_local_sources(&platform, &registry_file, &mut offers);
+    let channel_state = read_channel_source(options, platform, &mut issues, &mut offers)?;
+    let suite_attempts = read_suite_bundles(registry_file, platform, &mut issues, &mut offers);
+    read_local_builds(platform, &mut issues, &mut offers);
+    read_known_local_sources(platform, registry_file, &mut offers);
     ensure_record_sources(
-        &registry_file,
-        &platform,
+        registry_file,
+        platform,
         &channel_state,
         &suite_attempts,
         &mut offers,
@@ -293,10 +306,1647 @@ pub fn catalog(options: &CatalogOptions) -> anyhow::Result<PackageCatalog> {
     }
 
     Ok(PackageCatalog {
-        platform,
+        platform: platform.to_string(),
         packages,
         issues,
     })
+}
+
+/// Options for `packages on`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnOptions {
+    /// Install from this source instead of resolving the single available one.
+    pub source: Option<SourceKind>,
+    /// Read this configured channel instead of the default channel.
+    pub channel: Option<String>,
+    /// Only print the resolved plan; change nothing.
+    pub dry_run: bool,
+}
+
+fn package_source_label(source: &PackageSource) -> String {
+    match source {
+        PackageSource::Channel { channel } => format!("channel:{channel}"),
+        PackageSource::Suite { bundle } => {
+            format!("suite:{}", normalize_path(bundle).display())
+        }
+        PackageSource::LocalBuild { payload_root } => {
+            format!("local-build:{}", normalize_path(payload_root).display())
+        }
+        PackageSource::LocalPlugin { folder } => {
+            format!("local-plugin:{}", normalize_path(folder).display())
+        }
+    }
+}
+
+fn same_normalized_path(left: &Path, right: &Path) -> bool {
+    normalize_path(left) == normalize_path(right)
+}
+
+fn legacy_bundle_state(state: &BundleInstallState) -> bool {
+    state
+        .bundle
+        .as_ref()
+        .is_none_or(|bundle| bundle.as_os_str().is_empty())
+        && state.packages.is_empty()
+        && (!state.apps.is_empty() || !state.files.is_empty())
+}
+
+fn legacy_bundle_contains(state: &BundleInstallState, id: &PackageId) -> bool {
+    legacy_bundle_state(state)
+        && state.apps.iter().any(|(key, executable)| {
+            key == id.name()
+                || executable
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == id.name() || name == format!("{}.exe", id.name()))
+        })
+}
+
+fn installed_bundle_source(
+    effective: &PackagesFile,
+    bundle_state: &BundleInstallState,
+) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(bundle) = bundle_state
+        .bundle
+        .as_ref()
+        .filter(|bundle| !bundle.as_os_str().is_empty())
+    {
+        return Ok(Some(normalize_path(bundle)));
+    }
+    let mut bundles = BTreeSet::new();
+    for id in &bundle_state.packages {
+        if let Some(record) = effective.record(id)
+            && let PackageSource::Suite { bundle } = &record.source
+        {
+            bundles.insert(normalize_path(bundle));
+        }
+    }
+    if bundles.len() > 1 {
+        bail!(
+            "the installed bundle state references more than one bundle: {}",
+            bundles
+                .iter()
+                .map(|bundle| bundle.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(bundles.into_iter().next())
+}
+
+fn ambiguity_error<'a>(
+    id: &PackageId,
+    sources: impl Iterator<Item = &'a CatalogSource>,
+) -> anyhow::Error {
+    let labels = sources
+        .map(CatalogSource::label)
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::anyhow!(
+        "package `{id}` is available from multiple sources: {labels}; pass --source channel|suite|local-build"
+    )
+}
+
+fn ensure_source_available(source: &CatalogSource) -> anyhow::Result<()> {
+    if source.available {
+        return Ok(());
+    }
+    let reason = source
+        .unavailable_reason
+        .clone()
+        .unwrap_or_else(|| "source is unavailable".to_string());
+    let guidance = match source.kind {
+        SourceKind::Suite => {
+            " (restore the installed bundle with `warp-installer install --bundle <dir>`; installed packages can still be removed with `packages off`)"
+        }
+        SourceKind::LocalBuild => {
+            " (build the payload first with `warp-installer build --app <app>` or `warp-installer install --local --build`)"
+        }
+        SourceKind::Channel | SourceKind::LocalPlugin => "",
+    };
+    bail!(
+        "source `{}` is unavailable: {reason}{guidance}",
+        source.label()
+    );
+}
+
+fn same_source(left: &CatalogSource, right: &CatalogSource) -> bool {
+    match right.kind {
+        SourceKind::Channel => left.kind == SourceKind::Channel && left.channel == right.channel,
+        SourceKind::Suite => {
+            left.kind == SourceKind::Suite
+                && left
+                    .path
+                    .as_deref()
+                    .zip(right.path.as_deref())
+                    .is_some_and(|(left, right)| same_normalized_path(left, right))
+        }
+        SourceKind::LocalBuild => left.kind == SourceKind::LocalBuild,
+        SourceKind::LocalPlugin => left.kind == SourceKind::LocalPlugin,
+    }
+}
+
+fn resolve_source_for(
+    package: &CatalogPackage,
+    requested: Option<SourceKind>,
+    preferred: Option<&CatalogSource>,
+) -> anyhow::Result<CatalogSource> {
+    if let Some(kind) = requested {
+        let matching: Vec<&CatalogSource> = package
+            .sources
+            .iter()
+            .filter(|source| source.kind == kind)
+            .collect();
+        if matching.is_empty() {
+            let known = package
+                .sources
+                .iter()
+                .map(CatalogSource::label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "package `{}` is not available from source `{}`{}",
+                package.id,
+                kind.as_str(),
+                if known.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (known sources: {known})")
+                }
+            );
+        }
+        if matching.len() > 1 {
+            let available: Vec<&CatalogSource> = matching
+                .iter()
+                .copied()
+                .filter(|source| source.available)
+                .collect();
+            if available.len() != 1 {
+                return Err(ambiguity_error(&package.id, matching.into_iter()));
+            }
+            return Ok(available[0].clone());
+        }
+        let selected = matching[0].clone();
+        ensure_source_available(&selected)?;
+        return Ok(selected);
+    }
+    if let Some(preferred) = preferred {
+        let same: Vec<&CatalogSource> = package
+            .sources
+            .iter()
+            .filter(|source| source.available && same_source(source, preferred))
+            .collect();
+        if same.len() == 1 {
+            return Ok(same[0].clone());
+        }
+        if same.len() > 1 {
+            return Err(ambiguity_error(&package.id, same.into_iter()));
+        }
+    }
+    let available: Vec<&CatalogSource> = package
+        .sources
+        .iter()
+        .filter(|source| source.available)
+        .collect();
+    if available.len() == 1 {
+        return Ok(available[0].clone());
+    }
+    if available.len() > 1 {
+        return Err(ambiguity_error(&package.id, available.into_iter()));
+    }
+    if package.sources.is_empty() {
+        bail!(
+            "package `{}` is not available from any known source",
+            package.id
+        );
+    }
+    let details = package
+        .sources
+        .iter()
+        .map(|source| {
+            format!(
+                "{}: {}",
+                source.label(),
+                source
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("unavailable")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!(
+        "package `{}` is not available from any known source ({details})",
+        package.id
+    )
+}
+
+fn ensure_target_mode(
+    id: &PackageId,
+    selected: &CatalogSource,
+    effective: &PackagesFile,
+    bundle_state: &BundleInstallState,
+) -> anyhow::Result<()> {
+    match selected.kind {
+        SourceKind::Channel | SourceKind::LocalBuild => {
+            if bundle_mode_active(effective, bundle_state) {
+                bail!(
+                    "a combined suite bundle is installed; run `warp-installer uninstall --bundle` before installing `{id}` from {} sources",
+                    selected.kind.as_str()
+                );
+            }
+        }
+        SourceKind::Suite => {
+            let blocking: Vec<String> = effective
+                .installed_packages()
+                .filter(|record| {
+                    record.kind == PackageKind::App
+                        && !matches!(record.source, PackageSource::Suite { .. })
+                })
+                .map(|record| record.id.to_string())
+                .collect();
+            if !blocking.is_empty() {
+                bail!(
+                    "cannot install `{id}` from the combined suite bundle while channel/local app packages are installed ({}); switch modes by removing them first with `warp-installer uninstall --app <name>` or `warp-installer packages off <id>`",
+                    blocking.join(", ")
+                );
+            }
+            match installed_bundle_source(effective, bundle_state)? {
+                Some(installed) => {
+                    if let Some(selected_bundle) = selected.path.as_deref()
+                        && !same_normalized_path(&installed, selected_bundle)
+                    {
+                        bail!(
+                            "suite source {} does not match the installed bundle {}",
+                            selected.label(),
+                            normalize_path(&installed).display()
+                        );
+                    }
+                }
+                None => {
+                    if legacy_bundle_state(bundle_state) {
+                        bail!(
+                            "the installed combined suite bundle has no package index (legacy bundle); per-package installs are unavailable. Run `warp-installer install --bundle <dir>` with a package-indexed bundle, or `warp-installer uninstall --bundle` first"
+                        );
+                    }
+                    bail!(
+                        "no combined suite bundle is installed; run `warp-installer install --bundle <dir>` first"
+                    );
+                }
+            }
+        }
+        SourceKind::LocalPlugin => bail!("source `local-plugin` cannot install app packages"),
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ResolvedNode {
+    id: PackageId,
+    source: CatalogSource,
+    dependency_of: Option<PackageId>,
+}
+
+struct PlanBuilder<'a> {
+    catalog: &'a PackageCatalog,
+    effective: &'a PackagesFile,
+    target_mode: SourceKind,
+    nodes: BTreeMap<PackageId, ResolvedNode>,
+    order: Vec<PackageId>,
+    stack: Vec<PackageId>,
+}
+
+impl PlanBuilder<'_> {
+    fn add(
+        &mut self,
+        id: PackageId,
+        source: CatalogSource,
+        dependency_of: Option<PackageId>,
+    ) -> anyhow::Result<()> {
+        if self.effective.installed(&id).is_some() {
+            return Ok(());
+        }
+        if self.nodes.contains_key(&id) {
+            return Ok(());
+        }
+        if let Some(index) = self.stack.iter().position(|entry| entry == &id) {
+            let mut chain: Vec<String> = self.stack[index..]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            chain.push(id.to_string());
+            bail!("dependency cycle: {}", chain.join(" -> "));
+        }
+        let requires = source.requires.clone();
+        self.stack.push(id.clone());
+        for requirement in requires {
+            if requirement.kind() != PackageKind::App {
+                bail!(
+                    "package `{id}` requires `{requirement}`, but plugin package dependencies are not handled by `packages on` yet"
+                );
+            }
+            if self.effective.installed(&requirement).is_some() {
+                continue;
+            }
+            let package = self.catalog.package(&requirement).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "package `{id}` requires `{requirement}`, which is not available from any known source"
+                )
+            })?;
+            let dependency_source =
+                resolve_source_for(package, None, Some(&source)).with_context(|| {
+                    format!("resolve dependency `{requirement}` required by `{id}`")
+                })?;
+            let target_suite = self.target_mode == SourceKind::Suite;
+            let dependency_suite = dependency_source.kind == SourceKind::Suite;
+            if target_suite != dependency_suite {
+                bail!(
+                    "`{id}` requires `{requirement}` from {} but this install cannot mix the combined suite bundle with channel/local app packages",
+                    dependency_source.label()
+                );
+            }
+            self.add(requirement, dependency_source, Some(id.clone()))?;
+        }
+        self.stack.pop();
+        self.nodes.insert(
+            id.clone(),
+            ResolvedNode {
+                id: id.clone(),
+                source,
+                dependency_of,
+            },
+        );
+        self.order.push(id);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<ResolvedNode> {
+        self.order
+            .into_iter()
+            .filter_map(|id| self.nodes.remove(&id))
+            .collect()
+    }
+}
+
+struct LocalInstallSpec {
+    channel_key: String,
+    display_name: String,
+    version: String,
+    platform: String,
+    payload_root: PathBuf,
+    bins: Vec<String>,
+    gui_bin: String,
+    digest: String,
+    commit: String,
+    requires: Vec<PackageId>,
+}
+
+fn prepare_local_install(
+    id: &PackageId,
+    source: &CatalogSource,
+) -> anyhow::Result<LocalInstallSpec> {
+    let platform = host_platform();
+    let payload_root = source
+        .path
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("local-build source for `{id}` has no payload root"))?;
+    let payload_root = normalize_path(&payload_root);
+    if !payload_root.is_dir() {
+        bail!(
+            "no local build for `{id}` at {}; run `warp-installer build --app {}` or `warp-installer install --local --build --app {}` first",
+            payload_root.display(),
+            id.name(),
+            id.name()
+        );
+    }
+    let suite = current_suite();
+    let app = find_suite_app(suite.as_ref(), id.name());
+    let (channel_key, display_name) = match app {
+        Some(app) => (
+            app.name.clone(),
+            if source.name.trim().is_empty() {
+                app.display_name()
+            } else {
+                source.name.clone()
+            },
+        ),
+        None => (
+            id.name().to_string(),
+            if source.name.trim().is_empty() {
+                id.name().to_string()
+            } else {
+                source.name.clone()
+            },
+        ),
+    };
+    let rebuild = format!(
+        "run `warp-installer build --app {key}` or `warp-installer install --local --build --app {key}` first",
+        key = channel_key
+    );
+    let bins = install::payload_bins(&payload_root, platform).with_context(|| {
+        format!(
+            "invalid local build for `{id}` at {}; {rebuild}",
+            payload_root.display()
+        )
+    })?;
+    let gui_bin = match app {
+        Some(app) => install::payload_gui_bin(app, &bins, platform).with_context(|| {
+            format!(
+                "invalid local build for `{id}` at {}; {rebuild}",
+                payload_root.display()
+            )
+        })?,
+        None => {
+            let suffix = if platform == "windows-x64" {
+                ".exe"
+            } else {
+                ""
+            };
+            let candidate = format!("{}{suffix}", channel_key);
+            if bins.iter().any(|bin| bin == &candidate) {
+                candidate
+            } else {
+                bins.first().cloned().ok_or_else(|| {
+                    anyhow::anyhow!("{} built payload has no binaries", payload_root.display())
+                })?
+            }
+        }
+    };
+    let gui_path = if platform == "windows-x64" {
+        payload_root.join(&gui_bin)
+    } else {
+        payload_root.join("bin").join(&gui_bin)
+    };
+    if !gui_path.is_file() {
+        bail!(
+            "local build for `{id}` at {} is missing {}; {rebuild}",
+            payload_root.display(),
+            gui_path.display()
+        );
+    }
+    let version = if source.version.trim().is_empty() || source.version == "unknown" {
+        app.and_then(|app| app.version().ok())
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        source.version.clone()
+    };
+    let digest = install::digest_of_payload(&payload_root)?;
+    let commit = app
+        .and_then(|app| super::git::short_head(&app.dir))
+        .unwrap_or_else(|| "unknown".to_string());
+    Ok(LocalInstallSpec {
+        channel_key,
+        display_name,
+        version,
+        platform: platform.to_string(),
+        payload_root,
+        bins,
+        gui_bin,
+        digest,
+        commit,
+        requires: source.requires.clone(),
+    })
+}
+
+fn prepare_suite_install(
+    id: &PackageId,
+    source: &CatalogSource,
+    effective: &PackagesFile,
+    roots: &InstallRoots,
+) -> anyhow::Result<install::PlannedBundlePackage> {
+    let bundle = source
+        .path
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("suite source for `{id}` has no bundle path"))?;
+    let bundle = normalize_path(&bundle);
+    if !bundle.is_dir() {
+        bail!(
+            "suite source {} does not exist; run `warp-installer install --bundle <dir>` to restore it",
+            bundle.display()
+        );
+    }
+    let index = package::load_index(&bundle)
+        .with_context(|| format!("read package index in {}", bundle.display()))?;
+    let Some(index) = index else {
+        bail!(
+            "bundle {} has no package index (legacy bundle); per-package installs are unavailable; run `warp-installer install --bundle <dir>` with a package-indexed bundle or `warp-installer uninstall --bundle`",
+            bundle.display()
+        );
+    };
+    let entry = index.package(id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "package `{id}` is not in the installed bundle's package index at {}",
+            bundle.display()
+        )
+    })?;
+    if entry.kind != PackageKind::App {
+        bail!("`{id}` is not an app package");
+    }
+    let plan = install::plan_bundle_package(&bundle, host_platform(), entry, roots)
+        .with_context(|| format!("validate package `{id}` in {}", bundle.display()))?;
+    let protected = protected_resolved_files(effective, id);
+    for file in &plan.files {
+        if resolve_path(file).is_some_and(|resolved| protected.contains(&resolved)) {
+            bail!(
+                "installing `{id}` from {} would overwrite {} owned by another installed package",
+                bundle.display(),
+                file.display()
+            );
+        }
+    }
+    Ok(plan)
+}
+
+fn suite_source_error(
+    id: &PackageId,
+    effective: &PackagesFile,
+    bundle_state: &BundleInstallState,
+) -> anyhow::Result<()> {
+    if legacy_bundle_state(bundle_state) {
+        bail!(
+            "the installed combined suite bundle has no package index (legacy bundle); per-package installs are unavailable. Run `warp-installer install --bundle <dir>` with a package-indexed bundle, or `warp-installer uninstall --bundle` first"
+        );
+    }
+    match installed_bundle_source(effective, bundle_state)? {
+        Some(bundle) => {
+            let bundle = normalize_path(&bundle);
+            if !bundle.is_dir() {
+                bail!(
+                    "suite source {} does not exist; run `warp-installer install --bundle <dir>` to restore the installed bundle (installed packages can still be removed with `packages off`)",
+                    bundle.display()
+                );
+            }
+            match package::load_index(&bundle)
+                .with_context(|| format!("read package index in {}", bundle.display()))?
+            {
+                Some(index) => {
+                    if index.package(id).is_none() {
+                        bail!(
+                            "package `{id}` is not in the installed bundle's package index at {}",
+                            bundle.display()
+                        );
+                    }
+                }
+                None => {
+                    bail!(
+                        "bundle {} has no package index (legacy bundle); per-package installs are unavailable; run `warp-installer install --bundle <dir>` with a package-indexed bundle or `warp-installer uninstall --bundle`",
+                        bundle.display()
+                    );
+                }
+            }
+            bail!(
+                "package `{id}` is not available from the installed bundle {}",
+                bundle.display()
+            );
+        }
+        None => bail!(
+            "no combined suite bundle is installed; run `warp-installer install --bundle <dir>` first"
+        ),
+    }
+}
+
+fn local_source_error(id: &PackageId) -> Option<anyhow::Error> {
+    let suite = current_suite()?;
+    let app = find_suite_app(Some(&suite), id.name())?;
+    let platform = host_platform();
+    let version = app.version().ok();
+    let dist = suite.root.join("dist").join(platform).join(&app.name);
+    let payload = version
+        .as_ref()
+        .and_then(|version| local_payload_dir(&suite.root, &app.name, version, platform).ok());
+    if payload.as_ref().is_some_and(|payload| payload.is_dir()) {
+        return None;
+    }
+    let location = payload.unwrap_or(dist);
+    Some(anyhow::anyhow!(
+        "no local build for `{id}` at {}; run `warp-installer build --app {}` or `warp-installer install --local --build --app {}` first",
+        location.display(),
+        app.name,
+        app.name
+    ))
+}
+
+enum PreparedInstall {
+    Channel {
+        entry: channel::ChannelEntry,
+        archive: PathBuf,
+    },
+    ChannelDeferred,
+    Suite {
+        plan: install::PlannedBundlePackage,
+    },
+    Local(LocalInstallSpec),
+}
+
+struct PreparedNode {
+    node: ResolvedNode,
+    install: PreparedInstall,
+}
+
+fn plan_line(node: &ResolvedNode, action: &str) -> String {
+    let dependency = match &node.dependency_of {
+        Some(parent) => format!(" (dependency of {parent})"),
+        None => String::new(),
+    };
+    format!(
+        "{action:<13} {}: {} [{}]{dependency}",
+        node.id,
+        node.source.version,
+        node.source.label()
+    )
+}
+
+fn channel_target_paths(
+    platform: &str,
+    app: &str,
+    bins: &[String],
+    roots: &InstallRoots,
+) -> Vec<PathBuf> {
+    let target_dir = if platform == "windows-x64" {
+        roots.windows_prefix.join(app)
+    } else {
+        roots.bin_root.clone()
+    };
+    bins.iter().map(|bin| target_dir.join(bin)).collect()
+}
+
+/// Install an app package and its missing dependencies, then record them in the
+/// shared registry. Does not touch Station activation.
+pub fn on(
+    id: &PackageId,
+    options: &OnOptions,
+    registry_path: &Path,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<()> {
+    if id.kind() != PackageKind::App {
+        bail!(
+            "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
+        );
+    }
+    if options.source == Some(SourceKind::LocalPlugin) {
+        bail!("source `local-plugin` cannot install app packages");
+    }
+    if let Some(kind) = options.source
+        && kind != SourceKind::Channel
+        && options.channel.is_some()
+    {
+        bail!("`--channel` only applies to the `channel` source");
+    }
+    let package_registry = PackageRegistry::open();
+    let raw = package_registry.load()?;
+    let mut channel_state = install::load_state(&install::state_file())?;
+    let before_channel_state = channel_state.clone();
+    let mut effective = raw.clone();
+    migrate_legacy_records(&mut effective, &channel_state)?;
+    let mut bundle_state = install::load_bundle_state(&install::bundle_state_file())?;
+    if let Some(record) = effective.installed(id) {
+        if !options.dry_run {
+            write_registry_transition(&package_registry, &raw, &before_channel_state, &[], &[])?;
+        }
+        println!(
+            "already installed  {id}: {} [{}]",
+            record.version,
+            package_source_label(&record.source)
+        );
+        return Ok(());
+    }
+    let platform = host_platform().to_string();
+    let catalog = catalog_from_registry(
+        &CatalogOptions {
+            channel: options.channel.clone(),
+            kind: None,
+            state: CatalogState::All,
+        },
+        &platform,
+        &effective,
+    )?;
+    let Some(package) = catalog.package(id) else {
+        if options.source == Some(SourceKind::Suite) {
+            return suite_source_error(id, &effective, &bundle_state);
+        }
+        if legacy_bundle_state(&bundle_state) && legacy_bundle_contains(&bundle_state, id) {
+            bail!(
+                "`{id}` is part of the installed combined suite bundle, which has no package index (legacy bundle); per-package installs and removals are unavailable. Run `warp-installer uninstall --bundle` or install a package-indexed bundle"
+            );
+        }
+        if matches!(options.source, Some(SourceKind::LocalBuild) | None)
+            && let Some(error) = local_source_error(id)
+        {
+            return Err(error);
+        }
+        if options.source == Some(SourceKind::Channel) {
+            if let Some(issue) = catalog
+                .issues
+                .iter()
+                .find(|issue| issue.kind == SourceKind::Channel)
+            {
+                bail!(
+                    "package `{id}` is not available from the channel source: {}",
+                    issue.reason
+                );
+            }
+            let config = channel::load_channels(&channel::channels_file())?;
+            let selected = options
+                .channel
+                .clone()
+                .or_else(|| {
+                    config
+                        .default
+                        .clone()
+                        .filter(|name| config.channels.contains_key(name))
+                })
+                .or_else(|| {
+                    if config.channels.len() == 1 {
+                        config.channels.keys().next().cloned()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(name) = selected {
+                bail!(
+                    "channel `{name}` has no {platform} artifact for `{}`",
+                    id.name()
+                );
+            }
+        }
+        bail!(
+            "package `{id}` is not available from any known source; run `warp-installer packages list` to see available packages"
+        );
+    };
+    let target_source = resolve_source_for(package, options.source, None)?;
+    ensure_target_mode(id, &target_source, &effective, &bundle_state)?;
+    let mut builder = PlanBuilder {
+        catalog: &catalog,
+        effective: &effective,
+        target_mode: target_source.kind,
+        nodes: BTreeMap::new(),
+        order: Vec::new(),
+        stack: Vec::new(),
+    };
+    builder.add(id.clone(), target_source, None)?;
+    let resolved = builder.finish();
+
+    let roots = InstallRoots::from_env();
+    let scratch = if options.dry_run {
+        None
+    } else {
+        Some(tempfile::tempdir().context("create package scratch directory")?)
+    };
+    let mut prepared = Vec::with_capacity(resolved.len());
+    for node in resolved {
+        let install = match node.source.kind {
+            SourceKind::Channel => {
+                if options.dry_run {
+                    PreparedInstall::ChannelDeferred
+                } else {
+                    let channel_name = node.source.channel.clone().ok_or_else(|| {
+                        anyhow::anyhow!("channel source for `{}` has no channel name", node.id)
+                    })?;
+                    let artifact = channel::prepare_channel_install(
+                        &channel_name,
+                        node.id.name(),
+                        &platform,
+                        scratch
+                            .as_ref()
+                            .expect("a scratch directory exists outside dry-run")
+                            .path(),
+                    )
+                    .with_context(|| {
+                        format!("prepare `{}` from channel `{channel_name}`", node.id)
+                    })?;
+                    PreparedInstall::Channel {
+                        entry: artifact.entry,
+                        archive: artifact.archive,
+                    }
+                }
+            }
+            SourceKind::Suite => {
+                let plan = prepare_suite_install(&node.id, &node.source, &effective, &roots)?;
+                PreparedInstall::Suite { plan }
+            }
+            SourceKind::LocalBuild => {
+                let spec = prepare_local_install(&node.id, &node.source)?;
+                PreparedInstall::Local(spec)
+            }
+            SourceKind::LocalPlugin => {
+                bail!("source `local-plugin` cannot install app packages")
+            }
+        };
+        prepared.push(PreparedNode { node, install });
+    }
+
+    if options.dry_run {
+        for node in &prepared {
+            println!("{}", plan_line(&node.node, "would install"));
+        }
+        println!("dry run: no files or settings were changed");
+        return Ok(());
+    }
+
+    let mut targets = Vec::new();
+    for node in &prepared {
+        match &node.install {
+            PreparedInstall::Channel { entry, .. } => {
+                targets.extend(channel_target_paths(
+                    &platform,
+                    node.node.id.name(),
+                    &entry.bins,
+                    &roots,
+                ));
+                if let Some(previous) = channel_state.apps.get(node.node.id.name()) {
+                    targets.extend(previous.files.iter().cloned());
+                }
+            }
+            PreparedInstall::Suite { plan } => {
+                targets.extend(plan.files.iter().cloned());
+                if let Some(executable) = &plan.executable {
+                    targets.push(executable.clone());
+                }
+            }
+            PreparedInstall::Local(spec) => {
+                let target_dir = if spec.platform == "windows-x64" {
+                    roots.windows_prefix.join(&spec.channel_key)
+                } else {
+                    roots.bin_root.clone()
+                };
+                for bin in &spec.bins {
+                    targets.push(target_dir.join(bin));
+                }
+                if let Some(previous) = channel_state.apps.get(&spec.channel_key) {
+                    targets.extend(previous.files.iter().cloned());
+                }
+            }
+            PreparedInstall::ChannelDeferred => {}
+        }
+    }
+    running::close_running(&targets, close)?;
+
+    let planned_lines: Vec<String> = prepared
+        .iter()
+        .map(|node| plan_line(&node.node, "installed"))
+        .collect();
+    let mut new_records = Vec::new();
+    let mut channel_state_changed = false;
+    let mut bundle_state_changed = false;
+    for prepared_node in prepared {
+        let PreparedNode { node, install } = prepared_node;
+        let id = node.id.clone();
+        let source = node.source;
+        match install {
+            PreparedInstall::Channel { entry, archive } => {
+                let app = id.name().to_string();
+                let channel_name = source.channel.clone().ok_or_else(|| {
+                    anyhow::anyhow!("channel source for `{id}` has no channel name")
+                })?;
+                let previous = channel_state.apps.get(&app).cloned();
+                let payload = install::PayloadInfo {
+                    app_id: &app,
+                    platform: &platform,
+                    version: &entry.version,
+                    commit: &entry.commit,
+                    digest: &entry.digest,
+                    format: &entry.format,
+                    bins: &entry.bins,
+                    gui_bin: &entry.gui_bin,
+                    display_name: &entry.display_name,
+                    channel: &channel_name,
+                };
+                let installed = install::install_archive(
+                    &archive,
+                    &payload,
+                    previous.as_ref(),
+                    registry_path,
+                    &roots,
+                )
+                .with_context(|| format!("install `{id}` from channel `{channel_name}`"))?;
+                let name = if entry.display_name.trim().is_empty() {
+                    app.clone()
+                } else {
+                    entry.display_name.clone()
+                };
+                let mut record = PackageRecord::new(
+                    id.clone(),
+                    name,
+                    entry.version.clone(),
+                    platform.clone(),
+                    PackageSource::Channel {
+                        channel: channel_name,
+                    },
+                );
+                record.files = installed.files.clone();
+                record.executable = Some(installed.executable.clone());
+                record.requires = entry.requires.clone();
+                record
+                    .validate()
+                    .with_context(|| format!("package record `{id}`"))?;
+                new_records.push(record);
+                channel_state.apps.insert(app, installed);
+                channel_state_changed = true;
+            }
+            PreparedInstall::Local(spec) => {
+                let previous = channel_state.apps.get(&spec.channel_key).cloned();
+                let payload = install::PayloadInfo {
+                    app_id: &spec.channel_key,
+                    platform: &spec.platform,
+                    version: &spec.version,
+                    commit: &spec.commit,
+                    digest: &spec.digest,
+                    format: "dir",
+                    bins: &spec.bins,
+                    gui_bin: &spec.gui_bin,
+                    display_name: &spec.display_name,
+                    channel: "local",
+                };
+                let mut installed = install::install_payload_dir(
+                    &spec.payload_root,
+                    &payload,
+                    previous.as_ref(),
+                    registry_path,
+                    &roots,
+                )
+                .with_context(|| format!("install `{id}` from {}", spec.payload_root.display()))?;
+                installed.mode = "local".to_string();
+                let mut record = PackageRecord::new(
+                    id.clone(),
+                    spec.display_name.clone(),
+                    installed.version.clone(),
+                    spec.platform.clone(),
+                    PackageSource::LocalBuild {
+                        payload_root: spec.payload_root.clone(),
+                    },
+                );
+                record.files = installed.files.clone();
+                record.executable = Some(installed.executable.clone());
+                record.requires = spec.requires;
+                record
+                    .validate()
+                    .with_context(|| format!("package record `{id}`"))?;
+                new_records.push(record);
+                channel_state
+                    .apps
+                    .insert(spec.channel_key.clone(), installed);
+                channel_state_changed = true;
+            }
+            PreparedInstall::Suite { plan } => {
+                let bundle = source
+                    .path
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("suite source for `{id}` has no bundle path"))?;
+                let bundle = normalize_path(&bundle);
+                if bundle_state.bundle.is_none() {
+                    bundle_state.bundle =
+                        Some(canonicalize(&bundle).unwrap_or_else(|_| bundle.clone()));
+                }
+                let record = install::install_bundle_package(
+                    &bundle,
+                    &source.platform,
+                    &plan,
+                    &mut bundle_state,
+                    registry_path,
+                    &roots,
+                )?;
+                new_records.push(record);
+                bundle_state_changed = true;
+            }
+            PreparedInstall::ChannelDeferred => {
+                bail!("internal error: channel install was not prepared");
+            }
+        }
+    }
+    if channel_state_changed {
+        install::save_state(&install::state_file(), &channel_state)?;
+    }
+    if bundle_state_changed {
+        install::save_bundle_state(&install::bundle_state_file(), &bundle_state)?;
+    }
+    write_registry_transition(
+        &package_registry,
+        &raw,
+        &before_channel_state,
+        &new_records,
+        &[],
+    )?;
+    for line in planned_lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+struct RemovalPlan {
+    delete_files: Vec<PathBuf>,
+    app_registry_keys: Vec<String>,
+    channel_state_keys: Vec<String>,
+    bundle_membership: bool,
+    bundle_app_keys: Vec<String>,
+}
+
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    if let Ok(canonical) = canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut tail = Vec::new();
+    let mut current = path;
+    loop {
+        if current.exists() {
+            let mut base = canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+            for part in tail.iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        let parent = current.parent()?;
+        tail.push(current.file_name()?.to_os_string());
+        current = parent;
+    }
+}
+
+fn confined_path(id: &PackageId, path: &Path, roots: &InstallRoots) -> anyhow::Result<PathBuf> {
+    let Some(resolved) = resolve_path(path) else {
+        bail!(
+            "refusing to remove `{id}`: recorded file {} is not an absolute path inside the installer roots",
+            path.display()
+        );
+    };
+    let allowed = [
+        &roots.windows_prefix,
+        &roots.bin_root,
+        &roots.data_root,
+        &roots.appdata,
+    ]
+    .into_iter()
+    .filter_map(|root| resolve_path(root))
+    .any(|root| resolved.starts_with(&root) && resolved != root);
+    if !allowed {
+        bail!(
+            "refusing to remove `{id}`: recorded file {} is outside the installer roots",
+            path.display()
+        );
+    }
+    Ok(resolved)
+}
+
+fn owned_files(record: &PackageRecord) -> Vec<PathBuf> {
+    let mut files: BTreeSet<PathBuf> = record.files.iter().cloned().collect();
+    if let Some(executable) = &record.executable {
+        files.insert(executable.clone());
+    }
+    files.into_iter().collect()
+}
+
+fn protected_resolved_files(effective: &PackagesFile, id: &PackageId) -> BTreeSet<PathBuf> {
+    let mut protected = BTreeSet::new();
+    for record in effective
+        .installed_packages()
+        .filter(|record| &record.id != id)
+    {
+        for file in owned_files(record) {
+            if let Some(resolved) = resolve_path(&file) {
+                protected.insert(resolved);
+            }
+        }
+    }
+    protected
+}
+
+fn resolved_set(files: &[PathBuf]) -> BTreeSet<PathBuf> {
+    files.iter().filter_map(|file| resolve_path(file)).collect()
+}
+
+fn validate_removal(
+    id: &PackageId,
+    record: &PackageRecord,
+    effective: &PackagesFile,
+    bundle_state: &BundleInstallState,
+    channel_state: &InstalledChannelState,
+    roots: &InstallRoots,
+) -> anyhow::Result<RemovalPlan> {
+    let owned = owned_files(record);
+    let mut owned_resolved = Vec::with_capacity(owned.len());
+    for file in &owned {
+        owned_resolved.push((file.clone(), confined_path(id, file, roots)?));
+    }
+    let protected = protected_resolved_files(effective, id);
+    let mut delete_files = owned_resolved
+        .into_iter()
+        .filter(|(_, resolved)| !protected.contains(resolved))
+        .map(|(file, _)| file)
+        .collect::<Vec<_>>();
+    match &record.source {
+        PackageSource::Channel { .. } | PackageSource::LocalBuild { .. } => {
+            if bundle_state.packages.contains(id) {
+                bail!(
+                    "package `{id}` is also registered in the installed suite bundle; run `warp-installer uninstall --bundle` before removing a channel or local install"
+                );
+            }
+            let mut matched_keys = BTreeSet::new();
+            for (key, installed) in &channel_state.apps {
+                let name_matches = key == id.name();
+                let executable_matches = record
+                    .executable
+                    .as_ref()
+                    .is_some_and(|executable| executable == &installed.executable);
+                if !name_matches && !executable_matches {
+                    continue;
+                }
+                let files_match = resolved_set(&installed.files) == resolved_set(&record.files);
+                let executable_match = record.executable.as_ref().is_none_or(|executable| {
+                    same_normalized_path(executable, &installed.executable)
+                });
+                let version_match =
+                    installed.version == record.version && installed.platform == record.platform;
+                let source_match = match &record.source {
+                    PackageSource::LocalBuild { .. } => installed.channel == "local",
+                    PackageSource::Channel { .. } => installed.channel != "local",
+                    _ => false,
+                };
+                if !(files_match && executable_match && version_match && source_match) {
+                    bail!(
+                        "the installed state for `{id}` ({key}) does not match the package record; run `warp-installer uninstall --app {key}` to repair the state"
+                    );
+                }
+                matched_keys.insert(key.clone());
+            }
+            let mut app_registry_keys: Vec<String> = matched_keys.iter().cloned().collect();
+            if !app_registry_keys.iter().any(|key| key == id.name()) {
+                app_registry_keys.push(id.name().to_string());
+            }
+            Ok(RemovalPlan {
+                delete_files,
+                app_registry_keys,
+                channel_state_keys: matched_keys.into_iter().collect(),
+                bundle_membership: false,
+                bundle_app_keys: Vec::new(),
+            })
+        }
+        PackageSource::Suite { bundle } => {
+            if let Some((key, _)) = channel_state.apps.iter().find(|(key, installed)| {
+                *key == id.name()
+                    || record
+                        .executable
+                        .as_ref()
+                        .is_some_and(|executable| executable == &installed.executable)
+            }) {
+                bail!(
+                    "the installed state for `{id}` ({key}) belongs to a channel or local install and does not match the suite package record; run `warp-installer uninstall --app {key}` first"
+                );
+            }
+            let recorded_bundle = normalize_path(bundle);
+            if let Some(state_bundle) = bundle_state
+                .bundle
+                .as_ref()
+                .filter(|bundle| !bundle.as_os_str().is_empty())
+            {
+                let state_bundle = normalize_path(state_bundle);
+                if !same_normalized_path(&state_bundle, &recorded_bundle) {
+                    bail!(
+                        "package `{id}` record source {} does not match the installed bundle {}",
+                        recorded_bundle.display(),
+                        state_bundle.display()
+                    );
+                }
+            }
+            if !bundle_state.packages.contains(id) {
+                bail!(
+                    "package `{id}` is not registered in the installed suite bundle; refusing to remove it"
+                );
+            }
+            if recorded_bundle.is_dir() {
+                let index = package::load_index(&recorded_bundle).with_context(|| {
+                    format!("read package index in {}", recorded_bundle.display())
+                })?;
+                let Some(index) = index else {
+                    bail!(
+                        "the installed bundle {} has no package index (legacy bundle); run `warp-installer uninstall --bundle` instead",
+                        recorded_bundle.display()
+                    );
+                };
+                let entry = index.package(id).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "package `{id}` is not listed in the installed bundle's package index at {}",
+                        recorded_bundle.display()
+                    )
+                })?;
+                let platform = if record.platform.trim().is_empty() {
+                    host_platform()
+                } else {
+                    record.platform.as_str()
+                };
+                let plan = install::plan_bundle_package(&recorded_bundle, platform, entry, roots)
+                    .with_context(|| {
+                    format!("validate `{id}` against {}", recorded_bundle.display())
+                })?;
+                if record
+                    .executable
+                    .as_ref()
+                    .and_then(|path| resolve_path(path))
+                    != plan.executable.as_ref().and_then(|path| resolve_path(path))
+                {
+                    bail!(
+                        "package `{id}` record executable does not match the installed bundle's package index at {}; reinstall the bundle or run `warp-installer uninstall --bundle`",
+                        recorded_bundle.display()
+                    );
+                }
+                let expected = install::expected_bundle_record_files(&plan, bundle_state, roots);
+                if resolved_set(&record.files) != resolved_set(&expected) {
+                    bail!(
+                        "package `{id}` record files do not match the installed bundle's package index at {}; reinstall the bundle or run `warp-installer uninstall --bundle`",
+                        recorded_bundle.display()
+                    );
+                }
+                // A package destination may collide with a shared, unowned
+                // bundle file (for example `icons/x` and `share/icons/x`).
+                // Keep such a file: it is not solely owned by this package.
+                let mut package_files = BTreeSet::new();
+                for package in &index.packages {
+                    for file in &package.files {
+                        package_files.insert(PathBuf::from(file));
+                    }
+                }
+                let folders: &[&str] = if platform == "windows-x64" {
+                    &["apps"]
+                } else {
+                    &["bin", "applications", "icons", "share"]
+                };
+                let mut shared_destinations = BTreeSet::new();
+                for folder in folders {
+                    let directory = recorded_bundle.join(folder);
+                    if !directory.is_dir() {
+                        continue;
+                    }
+                    for relative in super::support::walk_files(&directory, &[])? {
+                        let relative = relative.to_string_lossy().replace('\\', "/");
+                        let bundle_relative = format!("{folder}/{relative}");
+                        if package_files.contains(Path::new(&bundle_relative)) {
+                            continue;
+                        }
+                        if let Ok(destination) =
+                            install::bundle_destination(platform, &bundle_relative, roots)
+                            && let Some(resolved) = resolve_path(&destination)
+                        {
+                            shared_destinations.insert(resolved);
+                        }
+                    }
+                }
+                if !shared_destinations.is_empty() {
+                    delete_files.retain(|file| {
+                        resolve_path(file)
+                            .is_none_or(|resolved| !shared_destinations.contains(&resolved))
+                    });
+                }
+            }
+            let bundle_app_keys = record
+                .executable
+                .as_ref()
+                .map(|executable| {
+                    bundle_state
+                        .apps
+                        .iter()
+                        .filter(|(_, installed)| *installed == executable)
+                        .map(|(key, _)| key.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let mut app_registry_keys = bundle_app_keys.clone();
+            if !app_registry_keys.iter().any(|key| key == id.name()) {
+                app_registry_keys.push(id.name().to_string());
+            }
+            Ok(RemovalPlan {
+                delete_files,
+                app_registry_keys,
+                channel_state_keys: Vec::new(),
+                bundle_membership: true,
+                bundle_app_keys,
+            })
+        }
+        PackageSource::LocalPlugin { .. } => {
+            bail!(
+                "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
+            )
+        }
+    }
+}
+
+/// Remove an app package and only the files and registrations it owns. Does not
+/// touch Station activation, user data or dependencies.
+pub fn off(
+    id: &PackageId,
+    dry_run: bool,
+    registry_path: &Path,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<()> {
+    if id.kind() != PackageKind::App {
+        bail!(
+            "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
+        );
+    }
+    let package_registry = PackageRegistry::open();
+    let raw = package_registry.load()?;
+    let mut channel_state = install::load_state(&install::state_file())?;
+    let before_channel_state = channel_state.clone();
+    let mut effective = raw.clone();
+    migrate_legacy_records(&mut effective, &channel_state)?;
+    let mut bundle_state = install::load_bundle_state(&install::bundle_state_file())?;
+    let Some(record) = effective.installed(id).cloned() else {
+        if legacy_bundle_contains(&bundle_state, id) {
+            bail!(
+                "`{id}` is part of the installed combined suite bundle, which has no package index (legacy bundle); remove the whole bundle with `warp-installer uninstall --bundle`"
+            );
+        }
+        println!("already off  {id}");
+        return Ok(());
+    };
+    let dependents: Vec<&PackageRecord> = effective
+        .installed_packages()
+        .filter(|dependent| {
+            dependent.id != *id
+                && dependent
+                    .requires
+                    .iter()
+                    .any(|requirement| requirement == id)
+        })
+        .collect();
+    if !dependents.is_empty() {
+        let list = dependents
+            .iter()
+            .map(|dependent| dependent.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "cannot remove `{id}`: required by {list}; turn them off first with `warp-installer packages off <id>`"
+        );
+    }
+    let roots = InstallRoots::from_env();
+    let source_label = package_source_label(&record.source);
+    let removal = validate_removal(
+        id,
+        &record,
+        &effective,
+        &bundle_state,
+        &channel_state,
+        &roots,
+    )?;
+    if dry_run {
+        println!(
+            "would remove {id}: {} [{}] ({} file(s))",
+            record.version,
+            source_label,
+            removal.delete_files.len()
+        );
+        println!("dry run: no files or settings were changed");
+        return Ok(());
+    }
+    running::close_running(&removal.delete_files, close)?;
+    let executable = record.executable.clone().unwrap_or_default();
+    let removed = install::uninstall_files(
+        &executable,
+        &record.platform,
+        &removal.delete_files,
+        id.name(),
+    )?;
+    if let Some(executable) = &record.executable {
+        for key in &removal.app_registry_keys {
+            install::remove_app_registry_entry(registry_path, key, executable)?;
+        }
+    }
+    if !removal.channel_state_keys.is_empty() {
+        let mut changed = false;
+        for key in &removal.channel_state_keys {
+            changed |= channel_state.apps.remove(key).is_some();
+        }
+        if changed {
+            install::save_state(&install::state_file(), &channel_state)?;
+        }
+    }
+    if removal.bundle_membership {
+        bundle_state.packages.retain(|package| package != id);
+        for key in &removal.bundle_app_keys {
+            bundle_state.apps.remove(key);
+        }
+        if bundle_state.bundle.is_none()
+            && let PackageSource::Suite { bundle } = &record.source
+        {
+            bundle_state.bundle = Some(normalize_path(bundle));
+        }
+        install::save_bundle_state(&install::bundle_state_file(), &bundle_state)?;
+    }
+    write_registry_transition(
+        &package_registry,
+        &raw,
+        &before_channel_state,
+        &[],
+        std::slice::from_ref(id),
+    )?;
+    println!("uninstalled  {id} ({removed} files removed) [{source_label}]");
+    Ok(())
+}
+
+/// Resolve the package id of a legacy channel-state app key. Channel installs
+/// are keyed by the manifest's app name; local installs use the app checkout's
+/// package id when the suite is available.
+pub(super) fn legacy_package_id(key: &str, local: bool) -> anyhow::Result<PackageId> {
+    if !local {
+        return PackageId::app(key)
+            .with_context(|| format!("legacy installed app `{key}` is not a valid package id"));
+    }
+    let suite = current_suite();
+    let app = suite.as_ref().and_then(|suite| {
+        suite
+            .apps
+            .iter()
+            .find(|app| app.name == key || app.app_id() == key)
+    });
+    match app {
+        Some(app) => PackageId::app(app.app_id())
+            .with_context(|| format!("legacy installed app `{key}` is not a valid package id")),
+        None => PackageId::app(key)
+            .with_context(|| format!("legacy installed app `{key}` is not a valid package id")),
+    }
+}
+
+fn current_suite() -> Option<Suite> {
+    let cwd = std::env::current_dir().ok()?;
+    let root = find_suite_root(&cwd).ok()?;
+    Suite::load(&root).ok()
+}
+
+fn find_suite_app<'a>(suite: Option<&'a Suite>, key: &str) -> Option<&'a App> {
+    suite.and_then(|suite| {
+        suite
+            .apps
+            .iter()
+            .find(|app| app.name == key || app.app_id() == key)
+    })
+}
+
+fn legacy_local_payload_root(
+    file: &PackagesFile,
+    id: &PackageId,
+    key: &str,
+    version: &str,
+    platform: &str,
+    suite: Option<&Suite>,
+) -> PathBuf {
+    if let Some(record) = file.record(id)
+        && let PackageSource::LocalBuild { payload_root } = &record.source
+    {
+        return normalize_path(payload_root);
+    }
+    if let Some(PackageSource::LocalBuild { payload_root }) = file.known_local_source(id) {
+        return normalize_path(payload_root);
+    }
+    if let Some(app) = find_suite_app(suite, key) {
+        let suite = suite.expect("an app came from a loaded suite");
+        let candidate_version = if version.trim().is_empty() || version == "unknown" {
+            app.version().ok()
+        } else {
+            Some(version.to_string())
+        };
+        if let Some(candidate_version) = &candidate_version
+            && let Ok(payload) =
+                local_payload_dir(&suite.root, &app.name, candidate_version, platform)
+            && payload.is_dir()
+        {
+            return normalize_path(&payload);
+        }
+        let app_dist = suite.root.join("dist").join(platform).join(&app.name);
+        if let Some(found) = find_payload_dir(&app_dist) {
+            return normalize_path(&found);
+        }
+        if let Some(candidate_version) = &candidate_version
+            && let Ok(payload) =
+                local_payload_dir(&suite.root, &app.name, candidate_version, platform)
+        {
+            return normalize_path(&payload);
+        }
+    }
+    PathBuf::from(format!("<unknown local payload for {key}>"))
+}
+
+/// Bring pre-existing channel-state installs into the package registry. Records
+/// that are already installed in the registry win; the migration only fills in
+/// missing (or non-installed) records and is idempotent.
+pub(super) fn migrate_legacy_records(
+    file: &mut PackagesFile,
+    state: &InstalledChannelState,
+) -> anyhow::Result<bool> {
+    let suite = current_suite();
+    let mut changed = false;
+    for (key, installed) in &state.apps {
+        let app = find_suite_app(suite.as_ref(), key);
+        let local = installed.mode == "local" || installed.channel == "local";
+        let id = if local {
+            match app {
+                Some(app) => PackageId::app(app.app_id()),
+                None => PackageId::app(key),
+            }
+        } else {
+            PackageId::app(key)
+        }
+        .with_context(|| format!("legacy installed app `{key}` is not a valid package id"))?;
+        if file.installed(&id).is_some() {
+            continue;
+        }
+        let existing = file.record(&id).cloned();
+        let source = if local {
+            PackageSource::LocalBuild {
+                payload_root: legacy_local_payload_root(
+                    file,
+                    &id,
+                    key,
+                    &installed.version,
+                    &installed.platform,
+                    suite.as_ref(),
+                ),
+            }
+        } else {
+            if installed.channel.trim().is_empty() {
+                bail!("legacy installed app `{key}` has no channel name");
+            }
+            PackageSource::Channel {
+                channel: installed.channel.clone(),
+            }
+        };
+        let name = app.map(App::display_name).unwrap_or_else(|| key.clone());
+        let mut record = PackageRecord::new(
+            id,
+            name,
+            installed.version.clone(),
+            installed.platform.clone(),
+            source,
+        );
+        record.files = installed.files.clone();
+        record.executable = Some(installed.executable.clone());
+        record.requires = existing
+            .as_ref()
+            .map(|record| record.requires.clone())
+            .unwrap_or_default();
+        if existing.as_ref() == Some(&record) {
+            continue;
+        }
+        file.insert(record)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Apply a legacy migration, removals and insertions to one registry document.
+pub(super) fn merged_registry(
+    file: &mut PackagesFile,
+    legacy: &InstalledChannelState,
+    records: &[PackageRecord],
+    remove: &[PackageId],
+) -> anyhow::Result<()> {
+    migrate_legacy_records(file, legacy)?;
+    for id in remove {
+        if let Some(record) = file.record(id).cloned()
+            && let Some(source) = record.local_source()
+        {
+            file.set_local_source(id, source.clone())?;
+        }
+        file.remove(id);
+    }
+    for record in records {
+        file.insert(record.clone())?;
+    }
+    Ok(())
+}
+
+/// Write a registry transition only when it would change the file. The caller
+/// passes the raw document it loaded so an idempotent no-op writes nothing.
+pub(super) fn write_registry_transition(
+    registry: &PackageRegistry,
+    raw: &PackagesFile,
+    legacy: &InstalledChannelState,
+    records: &[PackageRecord],
+    remove: &[PackageId],
+) -> anyhow::Result<()> {
+    let mut desired = raw.clone();
+    merged_registry(&mut desired, legacy, records, remove)?;
+    if desired != *raw {
+        registry
+            .update(|file| merged_registry(file, legacy, records, remove))
+            .with_context(|| format!("update package registry {}", registry.path().display()))?;
+    }
+    Ok(())
+}
+
+/// Whether app packages are currently in combined-bundle mode.
+pub(super) fn bundle_mode_active(
+    registry: &PackagesFile,
+    bundle_state: &BundleInstallState,
+) -> bool {
+    install::bundle_state_installed(bundle_state)
+        || registry.installed_packages().any(|record| {
+            record.kind == PackageKind::App && matches!(record.source, PackageSource::Suite { .. })
+        })
 }
 
 fn read_channel_source(
@@ -443,7 +2093,7 @@ fn read_channel_source(
                     name,
                     version: entry.version.clone(),
                     platform: platform.to_string(),
-                    requires: Vec::new(),
+                    requires: entry.requires.clone(),
                     available: true,
                     unavailable_reason: None,
                 };
@@ -462,7 +2112,18 @@ fn read_suite_bundles(
     offers: &mut Offers,
 ) -> BTreeMap<PathBuf, Result<(), String>> {
     let mut attempts = BTreeMap::new();
-    let bundles: BTreeSet<PathBuf> = registry
+    let bundle_state = match install::load_bundle_state(&install::bundle_state_file()) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            issues.push(SourceIssue {
+                kind: SourceKind::Suite,
+                detail: None,
+                reason: format!("could not read the bundle install state: {error:#}"),
+            });
+            None
+        }
+    };
+    let mut bundles: BTreeSet<PathBuf> = registry
         .packages
         .values()
         .filter_map(|record| match &record.source {
@@ -470,38 +2131,43 @@ fn read_suite_bundles(
             _ => None,
         })
         .collect();
+    if let Some(bundle) = bundle_state
+        .as_ref()
+        .and_then(|state| state.bundle.as_ref())
+        .filter(|bundle| !bundle.as_os_str().is_empty())
+    {
+        bundles.insert(normalize_path(bundle));
+    }
 
     if bundles.is_empty() {
-        let issue = match install::load_bundle_state(&install::bundle_state_file()) {
-            Ok(state)
+        let issue = match bundle_state.as_ref() {
+            Some(state)
                 if state.apps.is_empty() && state.files.is_empty() && state.packages.is_empty() =>
             {
-                SourceIssue {
+                Some(SourceIssue {
                     kind: SourceKind::Suite,
                     detail: None,
                     reason: "no installed combined suite bundle".to_string(),
-                }
+                })
             }
-            Ok(state) if state.packages.is_empty() => SourceIssue {
+            Some(state) if state.packages.is_empty() => Some(SourceIssue {
                 kind: SourceKind::Suite,
                 detail: None,
                 reason: "installed combined suite bundle has no package index (legacy bundle)"
                     .to_string(),
-            },
-            Ok(_) => SourceIssue {
+            }),
+            Some(_) => Some(SourceIssue {
                 kind: SourceKind::Suite,
                 detail: None,
                 reason:
                     "installed combined suite bundle has package records missing from the registry"
                         .to_string(),
-            },
-            Err(error) => SourceIssue {
-                kind: SourceKind::Suite,
-                detail: None,
-                reason: format!("could not read the bundle install state: {error:#}"),
-            },
+            }),
+            None => None,
         };
-        issues.push(issue);
+        if let Some(issue) = issue {
+            issues.push(issue);
+        }
     }
 
     for bundle in bundles {

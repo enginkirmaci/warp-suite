@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_warp-installer")
@@ -50,6 +53,308 @@ fn text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("read json")).expect("parse json")
+}
+
+fn write_json(path: &Path, value: &Value) {
+    write_file(
+        path,
+        &serde_json::to_string_pretty(value).expect("json text"),
+    );
+}
+
+fn set_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(unix)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut text = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+#[cfg(unix)]
+fn create_tar_gz(payload: &Path, top: &str, archive: &Path) {
+    if let Some(parent) = archive.parent() {
+        fs::create_dir_all(parent).expect("mkdir archive parent");
+    }
+    let file = fs::File::create(archive).expect("create archive");
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    builder.follow_symlinks(false);
+    builder
+        .append_dir_all(top, payload)
+        .expect("append payload to tar");
+    let encoder = builder.into_inner().expect("finish tar");
+    encoder.finish().expect("finish gzip");
+}
+
+#[cfg(unix)]
+struct ChannelApp<'a> {
+    id: &'a str,
+    name: &'a str,
+    version: &'a str,
+    requires: &'a [&'a str],
+}
+
+#[cfg(unix)]
+fn write_channel_payload(work: &Path, app: &str, version: &str) -> PathBuf {
+    let payload = work.join(format!("{app}-{version}"));
+    write_file(&payload.join("bin").join(app), "#!/bin/sh\necho app\n");
+    write_file(
+        &payload.join("applications").join(format!("{app}.desktop")),
+        &format!("[Desktop Entry]\nExec=__WARP_SUITE_BIN__/{app}\n"),
+    );
+    write_file(&payload.join("LICENSE"), "license text");
+    payload
+}
+
+/// Create a bare local channel repository with real payload artifacts and a
+/// manifest that points at them. Returns the origin repository path.
+#[cfg(unix)]
+fn publish_channel(root: &Path, channel: &str, apps: &[ChannelApp<'_>]) -> PathBuf {
+    let platform = host_platform();
+    let work = root.join(format!("{channel}-channel-work"));
+    fs::create_dir_all(&work).expect("mkdir channel work");
+    let origin = root.join(format!("{channel}-origin.git"));
+    let seed = root.join(format!("{channel}-seed"));
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    git(&origin, &["init", "--quiet", "--bare", "-b", "main"]);
+    fs::create_dir_all(&seed).expect("mkdir seed");
+    git(&seed, &["init", "--quiet", "-b", "main"]);
+    git(&seed, &["config", "user.email", "test@example.com"]);
+    git(&seed, &["config", "user.name", "Test"]);
+
+    let mut entries = Map::new();
+    let mut artifacts: Vec<(String, PathBuf, String)> = Vec::new();
+    for spec in apps {
+        let payload = write_channel_payload(&work, spec.id, spec.version);
+        let archive_name = format!("{}-{}-linux.tar.gz", spec.id, spec.version);
+        let archive = work.join(&archive_name);
+        create_tar_gz(
+            &payload,
+            &format!("{}-{}-linux", spec.id, spec.version),
+            &archive,
+        );
+        let bytes = fs::read(&archive).expect("read archive");
+        let digest = format!("sha256:{}", sha256_hex(&bytes));
+        let hex = digest.strip_prefix("sha256:").expect("digest prefix");
+        let tag = format!("artifacts/{}/{platform}/{hex}", spec.id);
+        let entry = json!({
+            "version": spec.version,
+            "commit": "abc",
+            "format": "tar.gz",
+            "archive": archive_name,
+            "digest": digest,
+            "size": bytes.len(),
+            "tag": tag,
+            "display_name": spec.name,
+            "gui_bin": spec.id,
+            "bins": [spec.id],
+            "requires": spec.requires,
+        });
+        entries.insert(spec.id.to_string(), object([(platform.to_string(), entry)]));
+        artifacts.push((archive_name, archive, tag));
+    }
+    let manifest = json!({
+        "schema_version": 1,
+        "apps": Value::Object(entries),
+    });
+    write_json(&seed.join("manifest.json"), &manifest);
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "--quiet", "-m", "initial"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", origin.to_str().expect("utf8")],
+    );
+    git(&seed, &["push", "--quiet", "-u", "origin", "main"]);
+    let manifest_commit = git(&seed, &["rev-parse", "HEAD"]);
+    for (archive_name, archive, tag) in artifacts {
+        fs::copy(&archive, seed.join(&archive_name)).expect("copy artifact");
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "--quiet", "-m", "artifact"]);
+        git(&seed, &["tag", &tag]);
+        git(&seed, &["push", "--quiet", "origin", &tag]);
+        git(&seed, &["reset", "--hard", &manifest_commit]);
+    }
+    origin
+}
+
+#[cfg(unix)]
+struct BundleApp<'a> {
+    id: &'a str,
+    name: &'a str,
+    version: &'a str,
+    requires: &'a [&'a str],
+}
+
+/// Write a Linux combined suite bundle that carries a package index and can be
+/// installed through `install --bundle`. Shared files are deliberately not
+/// owned by any package.
+#[cfg(unix)]
+fn write_installable_bundle(root: &Path, apps: &[BundleApp<'_>]) -> PathBuf {
+    let platform = host_platform();
+    let bundle = root.join("bundle");
+    write_file(&bundle.join("bin/warp-installer"), "helper");
+    write_file(
+        &bundle.join("share/shared/common.txt"),
+        "shared bundle file",
+    );
+    set_executable(&bundle.join("bin/warp-installer"));
+    let mut packages = Vec::new();
+    for app in apps {
+        write_file(&bundle.join("bin").join(app.id), "app");
+        write_file(
+            &bundle
+                .join("applications")
+                .join(format!("{}.desktop", app.id)),
+            &format!("[Desktop Entry]\nExec=__WARP_SUITE_BIN__/{}\n", app.id),
+        );
+        set_executable(&bundle.join("bin").join(app.id));
+        packages.push(json!({
+            "id": format!("app:{}", app.id),
+            "kind": "app",
+            "name": app.name,
+            "version": app.version,
+            "platform": platform,
+            "files": [
+                format!("applications/{}.desktop", app.id),
+                format!("bin/{}", app.id),
+            ],
+            "requires": app.requires,
+            "executable": format!("bin/{}", app.id),
+        }));
+    }
+    write_json(
+        &bundle.join("package-index.json"),
+        &json!({
+            "schema_version": 1,
+            "packages": packages,
+        }),
+    );
+    bundle
+}
+
+#[cfg(unix)]
+fn install_bundle(home: &Path, bundle: &Path) -> Output {
+    run_in(
+        home,
+        home,
+        &["install", "--bundle", bundle.to_str().expect("bundle path")],
+    )
+}
+
+#[cfg(unix)]
+fn write_channel_state(home: &Path, apps: Value) {
+    write_json(
+        &home.join(".warp/channel-state.json"),
+        &json!({
+            "schema_version": 1,
+            "apps": apps,
+        }),
+    );
+}
+
+#[cfg(unix)]
+fn write_apps_registry(home: &Path, apps: Value) {
+    write_json(
+        &home.join(".warp/apps.json"),
+        &json!({
+            "schema_version": 1,
+            "apps": apps,
+        }),
+    );
+}
+
+#[cfg(unix)]
+fn channel_state_app(
+    channel: &str,
+    platform: &str,
+    version: &str,
+    executable: &Path,
+    files: &[PathBuf],
+    mode: &str,
+    format: &str,
+) -> Value {
+    json!({
+        "channel": channel,
+        "platform": platform,
+        "version": version,
+        "commit": "abc",
+        "digest": "sha256:00",
+        "format": format,
+        "mode": mode,
+        "executable": executable,
+        "files": files,
+    })
+}
+
+#[cfg(unix)]
+fn legacy_installed_files(home: &Path, app: &str) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let executable = home.join(".local/bin").join(app);
+    let desktop = home
+        .join(".local/share/applications")
+        .join(format!("{app}.desktop"));
+    write_file(&executable, "#!/bin/sh\necho legacy\n");
+    set_executable(&executable);
+    write_file(
+        &desktop,
+        &format!("[Desktop Entry]\nExec=__WARP_SUITE_BIN__/{app}\n"),
+    );
+    (
+        executable.clone(),
+        desktop.clone(),
+        vec![executable, desktop],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_sleep(path: &Path) -> std::process::Child {
+    use std::process::Stdio;
+    for _ in 0..100 {
+        match Command::new(path)
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return child,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("spawn sleep: {error}"),
+        }
+    }
+    panic!("spawn sleep: executable stayed busy");
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_process(path: &Path, pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fs::read_link(format!("/proc/{pid}/exe")).is_err() && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = path;
 }
 
 fn write_file(path: &Path, body: &str) {
@@ -953,11 +1258,11 @@ fn packages_list_rejects_conflicting_and_unknown_options() {
         "{missing_channel_text}"
     );
 
-    let unknown_sub = run(home, &["packages", "on", "app:warp-notes"]);
+    let unknown_sub = run(home, &["packages", "frobnicate"]);
     let unknown_sub_text = text(&unknown_sub);
     assert!(!unknown_sub.status.success(), "{unknown_sub_text}");
     assert!(
-        unknown_sub_text.contains("unknown packages command `on`"),
+        unknown_sub_text.contains("unknown packages command `frobnicate`"),
         "{unknown_sub_text}"
     );
 
@@ -985,6 +1290,15 @@ fn packages_list_is_documented_in_help() {
         "{help_text}"
     );
 
+    assert!(
+        help_text.contains("packages on <package-id>"),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains("packages off <package-id>"),
+        "{help_text}"
+    );
+
     for args in [
         &["packages", "--help"][..],
         &["packages", "list", "--help"][..],
@@ -997,6 +1311,30 @@ fn packages_list_is_documented_in_help() {
             rendered.contains(
                 "packages list [--installed|--available] [--kind app|plugin] [--channel NAME]"
             ),
+            "{args:?}: {rendered}"
+        );
+        assert!(
+            rendered.contains("packages on <package-id>"),
+            "{args:?}: {rendered}"
+        );
+        assert!(
+            rendered.contains("packages off <package-id>"),
+            "{args:?}: {rendered}"
+        );
+    }
+    for args in [
+        &["packages", "on", "--help"][..],
+        &["packages", "off", "--help"][..],
+    ] {
+        let output = run(home, args);
+        let rendered = text(&output);
+        assert!(output.status.success(), "{args:?}: {rendered}");
+        assert!(
+            rendered.contains("packages on <package-id>"),
+            "{args:?}: {rendered}"
+        );
+        assert!(
+            rendered.contains("packages off <package-id>"),
             "{args:?}: {rendered}"
         );
     }
@@ -1069,5 +1407,1843 @@ fn packages_list_handles_an_installed_legacy_bundle_without_writing() {
         fs::read(home.join(".warp/bundle-install.json")).expect("bundle state after"),
         state_before,
         "listing must not change the bundle install state"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_on_off_channel_are_idempotent_and_dry_run_changes_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel(
+        tmp.path(),
+        "team",
+        &[ChannelApp {
+            id: "chan-app",
+            name: "Channel App",
+            version: "0.4.0",
+            requires: &[],
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    let dry_on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:chan-app", "--dry-run"],
+    );
+    let dry_text = text(&dry_on);
+    assert!(dry_on.status.success(), "{dry_text}");
+    assert!(dry_text.contains("would install"), "{dry_text}");
+    assert!(dry_text.contains("app:chan-app"), "{dry_text}");
+    assert!(dry_text.contains("channel:team"), "{dry_text}");
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "a dry run must not write the channel state: {dry_text}"
+    );
+    assert!(
+        !home.join(".warp/packages.json").exists(),
+        "a dry run must not write the package registry: {dry_text}"
+    );
+    assert!(
+        !home.join(".warp/apps.json").exists(),
+        "a dry run must not write the app registry: {dry_text}"
+    );
+    assert!(
+        !home.join(".local/bin/chan-app").exists(),
+        "a dry run must not install files: {dry_text}"
+    );
+
+    let on = run_in(&home, &home, &["packages", "on", "app:chan-app"]);
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(on_text.contains("installed"), "{on_text}");
+    assert!(on_text.contains("app:chan-app"), "{on_text}");
+    assert!(on_text.contains("channel:team"), "{on_text}");
+
+    let executable = home.join(".local/bin/chan-app");
+    let desktop = home.join(".local/share/applications/chan-app.desktop");
+    let license = home.join(".local/share/doc/chan-app/LICENSE");
+    assert!(executable.is_file(), "{on_text}");
+    assert!(desktop.is_file(), "{on_text}");
+    assert!(license.is_file(), "{on_text}");
+    assert_eq!(
+        read_json(&home.join(".warp/apps.json"))["apps"]["chan-app"],
+        json!(executable)
+    );
+
+    let packages_path = home.join(".warp/packages.json");
+    let packages = read_json(&packages_path);
+    let record = &packages["packages"]["app:chan-app"];
+    assert_eq!(record["installed"], true, "{packages}");
+    assert_eq!(record["source"]["kind"], "channel", "{packages}");
+    assert_eq!(record["source"]["channel"], "team", "{packages}");
+    assert_eq!(record["requires"], json!([]), "{packages}");
+    assert_eq!(record["executable"], json!(executable), "{packages}");
+    let owned: Vec<String> = record["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|file| file.as_str().expect("file").to_string())
+        .collect();
+    for file in [&executable, &desktop, &license] {
+        assert!(
+            owned.contains(&file.to_string_lossy().into_owned()),
+            "record must own {}: {packages}",
+            file.display()
+        );
+    }
+    let state = read_json(&home.join(".warp/channel-state.json"));
+    assert_eq!(state["apps"]["chan-app"]["channel"], "team", "{state}");
+    assert_eq!(state["apps"]["chan-app"]["mode"], "installed", "{state}");
+
+    let user_data = home.join(".warp/chan-app/data.txt");
+    write_file(&user_data, "user data");
+
+    let packages_before = fs::read(&packages_path).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+    let apps_before = fs::read(home.join(".warp/apps.json")).expect("apps before");
+    let again = run_in(&home, &home, &["packages", "on", "app:chan-app"]);
+    let again_text = text(&again);
+    assert!(again.status.success(), "{again_text}");
+    assert!(again_text.contains("already installed"), "{again_text}");
+    assert_eq!(
+        fs::read(&packages_path).expect("packages after no-op"),
+        packages_before,
+        "an already installed package must not change the registry"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after no-op"),
+        state_before,
+        "an already installed package must not change the channel state"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/apps.json")).expect("apps after no-op"),
+        apps_before,
+        "an already installed package must not change the app registry"
+    );
+
+    let dry_off = run_in(
+        &home,
+        &home,
+        &["packages", "off", "app:chan-app", "--dry-run"],
+    );
+    let dry_off_text = text(&dry_off);
+    assert!(dry_off.status.success(), "{dry_off_text}");
+    assert!(dry_off_text.contains("would remove"), "{dry_off_text}");
+    assert!(dry_off_text.contains("app:chan-app"), "{dry_off_text}");
+    assert!(executable.is_file(), "{dry_off_text}");
+    assert_eq!(
+        fs::read(&packages_path).expect("packages after dry off"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after dry off"),
+        state_before
+    );
+
+    let off = run_in(&home, &home, &["packages", "off", "app:chan-app"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(off_text.contains("uninstalled"), "{off_text}");
+    assert!(off_text.contains("app:chan-app"), "{off_text}");
+    assert!(!executable.exists(), "{off_text}");
+    assert!(!desktop.exists(), "{off_text}");
+    assert!(!license.exists(), "{off_text}");
+    let apps_after = read_json(&home.join(".warp/apps.json"));
+    assert!(
+        apps_after["apps"].get("chan-app").is_none(),
+        "the app registry entry must be removed: {apps_after}"
+    );
+    let packages_after = read_json(&packages_path);
+    assert!(
+        packages_after["packages"].get("app:chan-app").is_none(),
+        "the package record must be removed: {packages_after}"
+    );
+    let state_after = read_json(&home.join(".warp/channel-state.json"));
+    assert!(
+        state_after["apps"].get("chan-app").is_none(),
+        "the channel state entry must be removed: {state_after}"
+    );
+    assert!(user_data.is_file(), "user data must survive off");
+
+    let packages_off_before = fs::read(&packages_path).expect("packages off before");
+    let state_off_before =
+        fs::read(home.join(".warp/channel-state.json")).expect("state off before");
+    let apps_off_before = fs::read(home.join(".warp/apps.json")).expect("apps off before");
+    let off_again = run_in(&home, &home, &["packages", "off", "app:chan-app"]);
+    let off_again_text = text(&off_again);
+    assert!(off_again.status.success(), "{off_again_text}");
+    assert!(off_again_text.contains("already off"), "{off_again_text}");
+    assert_eq!(
+        fs::read(&packages_path).expect("packages after repeat off"),
+        packages_off_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after repeat off"),
+        state_off_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/apps.json")).expect("apps after repeat off"),
+        apps_off_before
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_on_installs_dependencies_first_and_off_refuses_dependents() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel(
+        tmp.path(),
+        "team",
+        &[
+            ChannelApp {
+                id: "dep-app",
+                name: "Dependency App",
+                version: "0.1.0",
+                requires: &[],
+            },
+            ChannelApp {
+                id: "main-app",
+                name: "Main App",
+                version: "0.2.0",
+                requires: &["app:dep-app"],
+            },
+        ],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    let dry = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:main-app", "--dry-run"],
+    );
+    let dry_text = text(&dry);
+    assert!(dry.status.success(), "{dry_text}");
+    assert!(
+        dry_text.find("app:dep-app").expect("dep in dry run")
+            < dry_text.find("app:main-app").expect("main in dry run"),
+        "the dry run must list dependencies before the package: {dry_text}"
+    );
+    assert!(!home.join(".local/bin/main-app").exists(), "{dry_text}");
+    assert!(!home.join(".local/bin/dep-app").exists(), "{dry_text}");
+
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:main-app", "--source", "channel"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(
+        on_text.find("installed").expect("installed line")
+            < on_text.find("app:main-app").expect("main installed"),
+        "{on_text}"
+    );
+    assert!(
+        on_text.find("app:dep-app").expect("dep installed")
+            < on_text.find("app:main-app").expect("main installed"),
+        "dependencies must be installed before the package: {on_text}"
+    );
+    assert!(home.join(".local/bin/dep-app").is_file(), "{on_text}");
+    assert!(home.join(".local/bin/main-app").is_file(), "{on_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:main-app"]["requires"],
+        json!(["app:dep-app"]),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:dep-app"]["installed"], true,
+        "{packages}"
+    );
+    let main_state = read_json(&home.join(".warp/channel-state.json"));
+    assert!(
+        main_state["apps"].get("dep-app").is_some() && main_state["apps"].get("main-app").is_some(),
+        "{main_state}"
+    );
+
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+    let refused = run_in(&home, &home, &["packages", "off", "app:dep-app"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("required by") && refused_text.contains("app:main-app"),
+        "a dependent package must be named: {refused_text}"
+    );
+    assert!(home.join(".local/bin/dep-app").is_file(), "{refused_text}");
+    assert!(home.join(".local/bin/main-app").is_file(), "{refused_text}");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after refusal"),
+        state_before
+    );
+
+    let off_main = run_in(&home, &home, &["packages", "off", "app:main-app"]);
+    assert!(off_main.status.success(), "{}", text(&off_main));
+    assert!(!home.join(".local/bin/main-app").exists());
+    assert!(
+        home.join(".local/bin/dep-app").is_file(),
+        "removing the dependent must not remove its dependency"
+    );
+    let off_dep = run_in(&home, &home, &["packages", "off", "app:dep-app"]);
+    assert!(off_dep.status.success(), "{}", text(&off_dep));
+    assert!(!home.join(".local/bin/dep-app").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_on_fails_cleanly_on_dependency_cycles_and_missing_dependencies() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let cyclic = publish_channel(
+        tmp.path(),
+        "cycle",
+        &[
+            ChannelApp {
+                id: "cycle-a",
+                name: "Cycle A",
+                version: "0.1.0",
+                requires: &["app:cycle-b"],
+            },
+            ChannelApp {
+                id: "cycle-b",
+                name: "Cycle B",
+                version: "0.1.0",
+                requires: &["app:cycle-a"],
+            },
+        ],
+    );
+    write_channels(&home, Some("cycle"), &[("cycle", &cyclic)]);
+
+    let cycle = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:cycle-a", "--source", "channel"],
+    );
+    let cycle_text = text(&cycle);
+    assert!(!cycle.status.success(), "{cycle_text}");
+    assert!(
+        cycle_text.contains("cycle")
+            && cycle_text.contains("app:cycle-a")
+            && cycle_text.contains("app:cycle-b"),
+        "a dependency cycle must be reported without guessing: {cycle_text}"
+    );
+    assert!(!home.join(".local/bin/cycle-a").exists(), "{cycle_text}");
+    assert!(!home.join(".local/bin/cycle-b").exists(), "{cycle_text}");
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "a cycle must not leave state: {cycle_text}"
+    );
+    assert!(
+        !home.join(".warp/packages.json").exists(),
+        "a cycle must not write the package registry: {cycle_text}"
+    );
+
+    let missing = publish_channel(
+        tmp.path(),
+        "missing",
+        &[ChannelApp {
+            id: "missing-main",
+            name: "Missing Main",
+            version: "0.1.0",
+            requires: &["app:missing-dep"],
+        }],
+    );
+    write_channels(&home, Some("missing"), &[("missing", &missing)]);
+    let unavailable = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:missing-main", "--source", "channel"],
+    );
+    let unavailable_text = text(&unavailable);
+    assert!(!unavailable.status.success(), "{unavailable_text}");
+    assert!(
+        unavailable_text.contains("app:missing-dep"),
+        "an unavailable dependency must be named: {unavailable_text}"
+    );
+    assert!(
+        !home.join(".local/bin/missing-main").exists(),
+        "the package must not be installed when a dependency is unavailable: {unavailable_text}"
+    );
+    assert!(
+        !home.join(".local/bin/missing-dep").exists(),
+        "{unavailable_text}"
+    );
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "an unavailable dependency must not leave state: {unavailable_text}"
+    );
+    assert!(
+        !home.join(".warp/packages.json").exists(),
+        "an unavailable dependency must not write the package registry: {unavailable_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_on_reports_ambiguous_sources_and_honors_source_and_channel_choices() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let platform = host_platform();
+
+    let suite_root = tmp.path().join("warp-suite");
+    write_suite_checkout(
+        &suite_root,
+        &[("shared-app", "Shared App", "0.3.0")],
+        &[("shared-app", "0.3.0")],
+    );
+    let payload = suite_root
+        .join("dist")
+        .join(platform)
+        .join("shared-app")
+        .join(payload_name("shared-app", "0.3.0"));
+    let origin = publish_channel(
+        tmp.path(),
+        "team",
+        &[ChannelApp {
+            id: "shared-app",
+            name: "Shared Channel App",
+            version: "0.4.0",
+            requires: &[],
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    let bundle = write_bundle(
+        &tmp.path().join("sources"),
+        vec![
+            json!({
+                "id": "app:shared-app",
+                "kind": "app",
+                "name": "Shared Suite App",
+                "version": "0.5.0",
+                "platform": platform,
+                "files": [],
+                "requires": [],
+            }),
+            json!({
+                "id": "app:suite-marker",
+                "kind": "app",
+                "name": "Suite Marker",
+                "version": "0.1.0",
+                "platform": platform,
+                "files": [],
+                "requires": [],
+            }),
+        ],
+    );
+    let mut marker = package_record(
+        "app:suite-marker",
+        "Suite Marker",
+        "0.1.0",
+        source_suite(&bundle),
+        &[],
+    );
+    marker["installed"] = json!(false);
+    write_registry(&home, [("app:suite-marker".to_string(), marker)], []);
+    let registry_before = fs::read(home.join(".warp/packages.json")).expect("registry before");
+
+    let ambiguous = run_in(&home, &suite_root, &["packages", "on", "app:shared-app"]);
+    let ambiguous_text = text(&ambiguous);
+    assert!(!ambiguous.status.success(), "{ambiguous_text}");
+    assert!(
+        ambiguous_text.contains("multiple sources")
+            || ambiguous_text.contains("more than one source"),
+        "{ambiguous_text}"
+    );
+    assert!(ambiguous_text.contains("channel:team"), "{ambiguous_text}");
+    assert!(
+        ambiguous_text.contains(&format!("suite:{}", canonical(&bundle).display())),
+        "{ambiguous_text}"
+    );
+    assert!(
+        ambiguous_text.contains(&format!("local-build:{}", canonical(&payload).display())),
+        "{ambiguous_text}"
+    );
+    assert!(ambiguous_text.contains("--source"), "{ambiguous_text}");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("registry after ambiguity"),
+        registry_before,
+        "ambiguous source resolution must change nothing"
+    );
+    assert!(
+        !home.join(".local/bin/shared-app").exists(),
+        "{ambiguous_text}"
+    );
+
+    let local = run_in(
+        &home,
+        &suite_root,
+        &[
+            "packages",
+            "on",
+            "app:shared-app",
+            "--source",
+            "local-build",
+        ],
+    );
+    let local_text = text(&local);
+    assert!(local.status.success(), "{local_text}");
+    assert!(local_text.contains("local-build"), "{local_text}");
+    assert!(home.join(".local/bin/shared-app").is_file(), "{local_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:shared-app"]["source"]["kind"], "local-build",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:shared-app"]["source"]["payload_root"],
+        json!(canonical(&payload)),
+        "{packages}"
+    );
+    let off_local = run_in(&home, &home, &["packages", "off", "app:shared-app"]);
+    assert!(off_local.status.success(), "{}", text(&off_local));
+
+    let channel = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "app:shared-app",
+            "--source",
+            "channel",
+            "--channel",
+            "team",
+        ],
+    );
+    let channel_text = text(&channel);
+    assert!(channel.status.success(), "{channel_text}");
+    assert!(channel_text.contains("channel:team"), "{channel_text}");
+    assert!(
+        home.join(".local/bin/shared-app").is_file(),
+        "{channel_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:shared-app"]["source"]["kind"], "channel",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:shared-app"]["source"]["channel"], "team",
+        "{packages}"
+    );
+    let off_channel = run_in(&home, &home, &["packages", "off", "app:shared-app"]);
+    assert!(off_channel.status.success(), "{}", text(&off_channel));
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_local_build_on_off_keep_known_source_and_fail_clearly_when_missing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let missing_suite = tmp.path().join("missing-builds-suite");
+    write_suite_checkout(
+        &missing_suite,
+        &[("missing-local", "Missing Local", "0.3.0")],
+        &[],
+    );
+    let missing_build = run_in(
+        &home,
+        &missing_suite,
+        &[
+            "packages",
+            "on",
+            "app:missing-local",
+            "--source",
+            "local-build",
+        ],
+    );
+    let missing_build_text = text(&missing_build);
+    assert!(!missing_build.status.success(), "{missing_build_text}");
+    assert!(
+        missing_build_text.contains("no local build")
+            && missing_build_text.contains("build --app missing-local"),
+        "a payload that was never built must explain how to build it: {missing_build_text}"
+    );
+    assert!(
+        !home.join(".local/bin/missing-local").exists(),
+        "{missing_build_text}"
+    );
+    assert!(
+        !home.join(".warp/channel-state.json").exists()
+            && !home.join(".warp/packages.json").exists(),
+        "a missing local payload must not leave state: {missing_build_text}"
+    );
+
+    let suite_root = tmp.path().join("warp-suite");
+    write_suite_checkout(
+        &suite_root,
+        &[("local-app", "Local App", "0.2.0")],
+        &[("local-app", "0.2.0")],
+    );
+    let platform = host_platform();
+    let payload = suite_root
+        .join("dist")
+        .join(platform)
+        .join("local-app")
+        .join(payload_name("local-app", "0.2.0"));
+
+    let on = run_in(
+        &home,
+        &suite_root,
+        &["packages", "on", "app:local-app", "--source", "local-build"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(on_text.contains("local-build"), "{on_text}");
+    assert!(on_text.contains("app:local-app"), "{on_text}");
+    let executable = home.join(".local/bin/local-app");
+    assert!(executable.is_file(), "{on_text}");
+    assert_eq!(
+        read_json(&home.join(".warp/apps.json"))["apps"]["local-app"],
+        json!(executable),
+        "{on_text}"
+    );
+    let packages_path = home.join(".warp/packages.json");
+    let packages = read_json(&packages_path);
+    assert_eq!(
+        packages["packages"]["app:local-app"]["source"]["kind"], "local-build",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:local-app"]["source"]["payload_root"],
+        json!(canonical(&payload)),
+        "{packages}"
+    );
+    let state = read_json(&home.join(".warp/channel-state.json"));
+    assert_eq!(state["apps"]["local-app"]["channel"], "local", "{state}");
+    assert_eq!(state["apps"]["local-app"]["mode"], "local", "{state}");
+
+    let off = run_in(&home, &home, &["packages", "off", "app:local-app"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!executable.exists(), "{off_text}");
+    let packages = read_json(&packages_path);
+    assert!(
+        packages["packages"].get("app:local-app").is_none(),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["local_sources"]["app:local-app"]["kind"], "local-build",
+        "a known local source must survive off: {packages}"
+    );
+    assert_eq!(
+        packages["local_sources"]["app:local-app"]["payload_root"],
+        json!(canonical(&payload)),
+        "{packages}"
+    );
+    assert!(
+        read_json(&home.join(".warp/channel-state.json"))["apps"]
+            .get("local-app")
+            .is_none()
+    );
+    assert!(
+        read_json(&home.join(".warp/apps.json"))["apps"]
+            .get("local-app")
+            .is_none()
+    );
+
+    // Reinstall from the recorded local source even outside the suite checkout.
+    let again = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:local-app", "--source", "local-build"],
+    );
+    let again_text = text(&again);
+    assert!(again.status.success(), "{again_text}");
+    assert!(executable.is_file(), "{again_text}");
+
+    fs::rename(&payload, tmp.path().join("payload-gone")).expect("move payload away");
+    let off_missing = run_in(&home, &home, &["packages", "off", "app:local-app"]);
+    assert!(off_missing.status.success(), "{}", text(&off_missing));
+    assert!(!executable.exists());
+    assert!(
+        read_json(&home.join(".warp/channel-state.json"))["apps"]
+            .get("local-app")
+            .is_none()
+    );
+
+    let missing = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:local-app", "--source", "local-build"],
+    );
+    let missing_text = text(&missing);
+    assert!(!missing.status.success(), "{missing_text}");
+    assert!(
+        missing_text.contains("payload root") && missing_text.contains("does not exist"),
+        "a missing local payload must fail clearly: {missing_text}"
+    );
+    assert!(
+        missing_text.contains("build"),
+        "the error must say how to build the payload: {missing_text}"
+    );
+    assert!(!executable.exists(), "{missing_text}");
+    let packages = read_json(&packages_path);
+    assert!(
+        packages["packages"].get("app:local-app").is_none(),
+        "a failed on must not leave an installed record: {packages}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_suite_per_package_off_and_on_persist_the_bundle_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[
+            BundleApp {
+                id: "warp-notes",
+                name: "Warp Notes",
+                version: "0.1.71",
+                requires: &[],
+            },
+            BundleApp {
+                id: "warp-pomodoro",
+                name: "Warp Pomodoro",
+                version: "0.2.50",
+                requires: &[],
+            },
+        ],
+    );
+    let canonical_bundle = canonical(&bundle);
+
+    let install = install_bundle(&home, &bundle);
+    let install_text = text(&install);
+    assert!(install.status.success(), "{install_text}");
+    let notes_bin = home.join(".local/bin/warp-notes");
+    let notes_desktop = home.join(".local/share/applications/warp-notes.desktop");
+    let pomodoro_bin = home.join(".local/bin/warp-pomodoro");
+    let pomodoro_desktop = home.join(".local/share/applications/warp-pomodoro.desktop");
+    let shared = home.join(".local/share/shared/common.txt");
+    let helper = home.join(".local/bin/warp-installer");
+    for file in [
+        &notes_bin,
+        &notes_desktop,
+        &pomodoro_bin,
+        &pomodoro_desktop,
+        &shared,
+        &helper,
+    ] {
+        assert!(
+            file.is_file(),
+            "{} missing after install: {install_text}",
+            file.display()
+        );
+    }
+    let state_path = home.join(".warp/bundle-install.json");
+    let state = read_json(&state_path);
+    assert_eq!(
+        state["bundle"],
+        json!(canonical_bundle),
+        "the bundle source must be recorded: {state}"
+    );
+    let state_packages: Vec<String> = state["packages"]
+        .as_array()
+        .expect("bundle packages")
+        .iter()
+        .map(|id| id.as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(
+        state_packages,
+        vec!["app:warp-notes", "app:warp-pomodoro"],
+        "{state}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:warp-notes"]["source"]["bundle"],
+        json!(canonical_bundle),
+        "{packages}"
+    );
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert_eq!(apps["apps"]["warp-notes"], json!(notes_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(pomodoro_bin), "{apps}");
+    let user_data = home.join(".warp/warp-notes/data.txt");
+    write_file(&user_data, "user notes");
+
+    let off_notes = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let off_notes_text = text(&off_notes);
+    assert!(off_notes.status.success(), "{off_notes_text}");
+    assert!(off_notes_text.contains("uninstalled"), "{off_notes_text}");
+    assert!(!notes_bin.exists(), "{off_notes_text}");
+    assert!(!notes_desktop.exists(), "{off_notes_text}");
+    assert!(
+        pomodoro_bin.is_file(),
+        "other packages must stay: {off_notes_text}"
+    );
+    assert!(
+        pomodoro_desktop.is_file(),
+        "other packages must stay: {off_notes_text}"
+    );
+    assert!(
+        shared.is_file(),
+        "unrelated bundle files must stay: {off_notes_text}"
+    );
+    assert!(
+        helper.is_file(),
+        "the shared helper must stay: {off_notes_text}"
+    );
+    assert!(user_data.is_file(), "user data must stay: {off_notes_text}");
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert!(apps["apps"].get("warp-notes").is_none(), "{apps}");
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(pomodoro_bin), "{apps}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("app:warp-notes").is_none(),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:warp-pomodoro"]["installed"], true,
+        "{packages}"
+    );
+    let state = read_json(&state_path);
+    assert_eq!(
+        state["packages"],
+        json!(["app:warp-pomodoro"]),
+        "the bundle membership must drop only the removed package: {state}"
+    );
+    assert_eq!(state["bundle"], json!(canonical_bundle), "{state}");
+
+    let off_last = run_in(&home, &home, &["packages", "off", "app:warp-pomodoro"]);
+    let off_last_text = text(&off_last);
+    assert!(off_last.status.success(), "{off_last_text}");
+    assert!(!pomodoro_bin.exists(), "{off_last_text}");
+    assert!(!pomodoro_desktop.exists(), "{off_last_text}");
+    assert!(shared.is_file(), "{off_last_text}");
+    assert!(helper.is_file(), "{off_last_text}");
+    let state = read_json(&state_path);
+    assert_eq!(
+        state["bundle"],
+        json!(canonical_bundle),
+        "the bundle source must survive removing the last package: {state}"
+    );
+    assert_eq!(state["packages"], json!([]), "{state}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"]
+            .as_object()
+            .expect("packages map")
+            .is_empty(),
+        "{packages}"
+    );
+
+    // Reopen from the recorded bundle source without a suite checkout.
+    let reopen = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:warp-notes", "--source", "suite"],
+    );
+    let reopen_text = text(&reopen);
+    assert!(reopen.status.success(), "{reopen_text}");
+    assert!(reopen_text.contains("suite:"), "{reopen_text}");
+    assert!(notes_bin.is_file(), "{reopen_text}");
+    assert!(notes_desktop.is_file(), "{reopen_text}");
+    assert_eq!(
+        read_json(&home.join(".warp/apps.json"))["apps"]["warp-notes"],
+        json!(notes_bin)
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:warp-notes"]["source"]["kind"], "suite",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:warp-notes"]["source"]["bundle"],
+        json!(canonical_bundle),
+        "{packages}"
+    );
+    assert_eq!(
+        read_json(&state_path)["packages"],
+        json!(["app:warp-notes"])
+    );
+
+    // Off must still work when the bundle directory is gone; on must explain
+    // that the recorded bundle source is missing.
+    let parked = tmp.path().join("bundle-parked");
+    fs::rename(&bundle, &parked).expect("park bundle");
+    let off_missing_source = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let off_missing_text = text(&off_missing_source);
+    assert!(off_missing_source.status.success(), "{off_missing_text}");
+    assert!(!notes_bin.exists(), "{off_missing_text}");
+    assert!(shared.is_file(), "{off_missing_text}");
+    let state = read_json(&state_path);
+    assert_eq!(
+        state["bundle"],
+        json!(canonical_bundle),
+        "off must keep the recorded bundle source: {state}"
+    );
+    assert_eq!(state["packages"], json!([]), "{state}");
+
+    let on_missing_source = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:warp-notes", "--source", "suite"],
+    );
+    let on_missing_text = text(&on_missing_source);
+    assert!(!on_missing_source.status.success(), "{on_missing_text}");
+    assert!(
+        on_missing_text.contains("does not exist") && on_missing_text.contains("install --bundle"),
+        "a missing bundle source must explain how to restore it: {on_missing_text}"
+    );
+    assert!(!notes_bin.exists(), "{on_missing_text}");
+
+    fs::rename(&parked, &bundle).expect("restore bundle");
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
+    assert!(!helper.exists(), "{uninstall_text}");
+    assert!(!shared.exists(), "{uninstall_text}");
+    assert!(
+        !state_path.exists(),
+        "uninstall --bundle must clear the recorded bundle source: {uninstall_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_suite_requires_install_dependencies_and_refuse_removing_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[
+            BundleApp {
+                id: "warp-notes",
+                name: "Warp Notes",
+                version: "0.1.71",
+                requires: &[],
+            },
+            BundleApp {
+                id: "warp-pomodoro",
+                name: "Warp Pomodoro",
+                version: "0.2.50",
+                requires: &["app:warp-notes"],
+            },
+        ],
+    );
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/bundle-install.json")).expect("state before");
+    let refused = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("required by") && refused_text.contains("app:warp-pomodoro"),
+        "a suite dependent must be named: {refused_text}"
+    );
+    assert!(
+        home.join(".local/bin/warp-notes").is_file(),
+        "{refused_text}"
+    );
+    assert!(
+        home.join(".local/bin/warp-pomodoro").is_file(),
+        "{refused_text}"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/bundle-install.json")).expect("state after refusal"),
+        state_before
+    );
+
+    let off_app = run_in(&home, &home, &["packages", "off", "app:warp-pomodoro"]);
+    assert!(off_app.status.success(), "{}", text(&off_app));
+    let off_dep = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    assert!(off_dep.status.success(), "{}", text(&off_dep));
+    assert!(!home.join(".local/bin/warp-notes").exists());
+    assert!(!home.join(".local/bin/warp-pomodoro").exists());
+
+    // Turn the dependent back on from the bundle; its dependency must be
+    // installed first from the same bundle source.
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:warp-pomodoro", "--source", "suite"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(
+        on_text.find("app:warp-notes").expect("dependency line")
+            < on_text.find("app:warp-pomodoro").expect("dependent line"),
+        "the suite dependency must be installed before its dependent: {on_text}"
+    );
+    assert!(home.join(".local/bin/warp-notes").is_file(), "{on_text}");
+    assert!(home.join(".local/bin/warp-pomodoro").is_file(), "{on_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:warp-pomodoro"]["requires"],
+        json!(["app:warp-notes"]),
+        "{packages}"
+    );
+    assert_eq!(
+        read_json(&home.join(".warp/bundle-install.json"))["packages"],
+        json!(["app:warp-notes", "app:warp-pomodoro"])
+    );
+
+    let refused_again = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let refused_again_text = text(&refused_again);
+    assert!(!refused_again.status.success(), "{refused_again_text}");
+    assert!(
+        refused_again_text.contains("app:warp-pomodoro"),
+        "{refused_again_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_mode_guards_keep_bundle_and_channel_local_installs_apart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let suite_root = tmp.path().join("warp-suite");
+    write_suite_checkout(
+        &suite_root,
+        &[("local-app", "Local App", "0.2.0")],
+        &[("local-app", "0.2.0")],
+    );
+    let origin = publish_channel(
+        tmp.path(),
+        "team",
+        &[ChannelApp {
+            id: "chan-app",
+            name: "Channel App",
+            version: "0.4.0",
+            requires: &[],
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+
+    let channel_blocked = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:chan-app", "--source", "channel"],
+    );
+    let channel_blocked_text = text(&channel_blocked);
+    assert!(!channel_blocked.status.success(), "{channel_blocked_text}");
+    assert!(
+        channel_blocked_text.contains("combined suite bundle")
+            && channel_blocked_text.contains("uninstall --bundle"),
+        "a channel install must explain the bundle-mode switch: {channel_blocked_text}"
+    );
+    assert!(
+        !home.join(".local/bin/chan-app").exists(),
+        "{channel_blocked_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("app:chan-app").is_none(),
+        "{packages}"
+    );
+
+    let local_blocked = run_in(
+        &home,
+        &home,
+        &[
+            "install",
+            "--local",
+            "--root",
+            suite_root.to_str().expect("suite root"),
+            "--app",
+            "local-app",
+            "--yes",
+        ],
+    );
+    let local_blocked_text = text(&local_blocked);
+    assert!(!local_blocked.status.success(), "{local_blocked_text}");
+    assert!(
+        local_blocked_text.contains("uninstall --bundle"),
+        "{local_blocked_text}"
+    );
+    assert!(
+        !home.join(".local/bin/local-app").exists(),
+        "{local_blocked_text}"
+    );
+
+    let off = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    assert!(off.status.success(), "{}", text(&off));
+    assert!(
+        !read_json(&home.join(".warp/bundle-install.json"))["bundle"].is_null(),
+        "the bundle source stays recorded while the bundle remains installed"
+    );
+    let local_blocked_still = run_in(
+        &home,
+        &suite_root,
+        &["packages", "on", "app:local-app", "--source", "local-build"],
+    );
+    let local_blocked_still_text = text(&local_blocked_still);
+    assert!(
+        !local_blocked_still.status.success(),
+        "{local_blocked_still_text}"
+    );
+    assert!(
+        local_blocked_still_text.contains("combined suite bundle")
+            && local_blocked_still_text.contains("uninstall --bundle"),
+        "an installed bundle with no app records still owns the app mode: {local_blocked_still_text}"
+    );
+    assert!(
+        !home.join(".local/bin/local-app").exists(),
+        "{local_blocked_still_text}"
+    );
+
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    assert!(uninstall.status.success(), "{}", text(&uninstall));
+
+    let channel = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:chan-app", "--source", "channel"],
+    );
+    assert!(channel.status.success(), "{}", text(&channel));
+    assert!(home.join(".local/bin/chan-app").is_file());
+
+    let bundle_blocked = install_bundle(&home, &bundle);
+    let bundle_blocked_text = text(&bundle_blocked);
+    assert!(!bundle_blocked.status.success(), "{bundle_blocked_text}");
+    assert!(
+        bundle_blocked_text.contains("uninstall --app") && bundle_blocked_text.contains("chan-app"),
+        "installing a bundle over channel/local apps must explain the switch: {bundle_blocked_text}"
+    );
+    assert!(
+        home.join(".local/bin/chan-app").is_file(),
+        "a refused bundle install must not remove the channel app: {bundle_blocked_text}"
+    );
+    assert!(
+        !home.join(".warp/bundle-install.json").exists(),
+        "{bundle_blocked_text}"
+    );
+
+    let off_channel = run_in(&home, &home, &["packages", "off", "app:chan-app"]);
+    assert!(off_channel.status.success(), "{}", text(&off_channel));
+    let retried = install_bundle(&home, &bundle);
+    assert!(retried.status.success(), "{}", text(&retried));
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_channel_state_migrates_and_existing_commands_keep_the_registry_in_sync() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let platform = host_platform();
+    let suite_root = tmp.path().join("warp-suite");
+    write_suite_checkout(
+        &suite_root,
+        &[("local-app", "Local App", "0.2.0")],
+        &[("local-app", "0.2.0")],
+    );
+    let payload = suite_root
+        .join("dist")
+        .join(platform)
+        .join("local-app")
+        .join(payload_name("local-app", "0.2.0"));
+
+    let (chan_exe, chan_desktop, chan_files) = legacy_installed_files(&home, "chan-legacy");
+    let (local_exe, local_desktop, local_files) = legacy_installed_files(&home, "local-app");
+    write_apps_registry(
+        &home,
+        json!({
+            "chan-legacy": chan_exe,
+            "local-app": local_exe,
+        }),
+    );
+    write_channel_state(
+        &home,
+        json!({
+            "chan-legacy": channel_state_app("team", platform, "0.6.0", &chan_exe, &chan_files, "installed", "tar.gz"),
+            "local-app": channel_state_app("local", platform, "0.2.0", &local_exe, &local_files, "local", "dir"),
+        }),
+    );
+
+    let list = run_in(&home, &suite_root, &["packages", "list", "--installed"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    let chan_line = line_for(&list_text, "app:chan-legacy");
+    assert!(chan_line.starts_with("installed"), "{chan_line}");
+    assert!(chan_line.contains("sources=channel:team"), "{chan_line}");
+    let local_line = line_for(&list_text, "app:local-app");
+    assert!(local_line.starts_with("installed"), "{local_line}");
+    assert!(
+        local_line.contains(&format!(
+            "sources=local-build:{}",
+            canonical(&payload).display()
+        )),
+        "{local_line}"
+    );
+    assert!(
+        !home.join(".warp/packages.json").exists(),
+        "listing legacy installs must not write the package registry"
+    );
+
+    let on = run_in(&home, &suite_root, &["packages", "on", "app:chan-legacy"]);
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(on_text.contains("already installed"), "{on_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:chan-legacy"]["source"]["kind"], "channel",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:chan-legacy"]["source"]["channel"], "team",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:local-app"]["source"]["kind"], "local-build",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:local-app"]["source"]["payload_root"],
+        json!(canonical(&payload)),
+        "{packages}"
+    );
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let repeat = run_in(&home, &suite_root, &["packages", "on", "app:chan-legacy"]);
+    assert!(repeat.status.success(), "{}", text(&repeat));
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after repeat"),
+        packages_before,
+        "legacy migration must be idempotent"
+    );
+
+    let uninstall = run_in(
+        &home,
+        &suite_root,
+        &["uninstall", "--app", "local-app", "--yes"],
+    );
+    let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
+    assert!(!local_exe.exists(), "{uninstall_text}");
+    assert!(!local_desktop.exists(), "{uninstall_text}");
+    assert!(chan_exe.is_file(), "{uninstall_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("app:local-app").is_none(),
+        "existing uninstall must remove the package record: {packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:chan-legacy"]["installed"], true,
+        "{packages}"
+    );
+    assert_eq!(
+        packages["local_sources"]["app:local-app"]["kind"], "local-build",
+        "the known local source must survive uninstall: {packages}"
+    );
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert!(apps["apps"].get("local-app").is_none(), "{apps}");
+    assert_eq!(apps["apps"]["chan-legacy"], json!(chan_exe), "{apps}");
+    let state = read_json(&home.join(".warp/channel-state.json"));
+    assert!(state["apps"].get("local-app").is_none(), "{state}");
+    assert!(state["apps"].get("chan-legacy").is_some(), "{state}");
+
+    let off = run_in(&home, &suite_root, &["packages", "off", "app:chan-legacy"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!chan_exe.exists(), "{off_text}");
+    assert!(!chan_desktop.exists(), "{off_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"]
+            .as_object()
+            .expect("packages map")
+            .is_empty(),
+        "{packages}"
+    );
+    assert!(
+        read_json(&home.join(".warp/channel-state.json"))["apps"]
+            .get("chan-legacy")
+            .is_none()
+    );
+    assert!(
+        read_json(&home.join(".warp/apps.json"))["apps"]
+            .get("chan-legacy")
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_install_local_and_uninstall_sync_the_package_registry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let platform = host_platform();
+    let suite_root = tmp.path().join("warp-suite");
+    write_suite_checkout(
+        &suite_root,
+        &[("local-app", "Local App", "0.2.0")],
+        &[("local-app", "0.2.0")],
+    );
+    let payload = suite_root
+        .join("dist")
+        .join(platform)
+        .join("local-app")
+        .join(payload_name("local-app", "0.2.0"));
+
+    let install = run_in(
+        &home,
+        &home,
+        &[
+            "install",
+            "--local",
+            "--root",
+            suite_root.to_str().expect("suite root"),
+            "--app",
+            "local-app",
+            "--yes",
+        ],
+    );
+    let install_text = text(&install);
+    assert!(install.status.success(), "{install_text}");
+    assert!(
+        home.join(".local/bin/local-app").is_file(),
+        "{install_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["app:local-app"]["source"]["kind"], "local-build",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:local-app"]["source"]["payload_root"],
+        json!(canonical(&payload)),
+        "{packages}"
+    );
+    let list = run_in(&home, &home, &["packages", "list", "--installed"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    assert!(
+        line_for(&list_text, "app:local-app").starts_with("installed"),
+        "{list_text}"
+    );
+
+    let uninstall = run_in(&home, &home, &["uninstall", "--all", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
+    assert!(
+        !home.join(".local/bin/local-app").exists(),
+        "{uninstall_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"]
+            .as_object()
+            .expect("packages map")
+            .is_empty(),
+        "uninstall --all must clear the package record: {packages}"
+    );
+    assert!(
+        read_json(&home.join(".warp/channel-state.json"))["apps"]
+            .as_object()
+            .expect("channel apps")
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_off_refuses_out_of_root_and_mismatched_records_without_deleting() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let platform = host_platform();
+
+    // A channel/local record that names a file outside the installer roots.
+    let outside = home.join("outside.txt");
+    write_file(&outside, "do not delete");
+    let mut evil = package_record("app:evil", "Evil", "1.0.0", source_channel("team"), &[]);
+    evil["files"] = json!([outside]);
+    evil["executable"] = json!(outside);
+    write_registry(&home, [("app:evil".to_string(), evil)], []);
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let refused = run_in(&home, &home, &["packages", "off", "app:evil"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("installer roots"),
+        "an out-of-root file must be refused: {refused_text}"
+    );
+    assert!(outside.is_file(), "an out-of-root file must not be deleted");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before,
+        "a refused removal must not change the registry"
+    );
+
+    // A suite record whose bundle source is not the installed bundle.
+    let bundle_a = write_installable_bundle(
+        &tmp.path().join("bundle-a"),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    let bundle_b = write_installable_bundle(
+        &tmp.path().join("bundle-b"),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    let notes_bin = home.join(".local/bin/warp-notes");
+    let notes_desktop = home.join(".local/share/applications/warp-notes.desktop");
+    write_file(&notes_bin, "app");
+    set_executable(&notes_bin);
+    write_file(
+        &notes_desktop,
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+    );
+    let files = vec![notes_desktop.clone(), notes_bin.clone()];
+    write_json(
+        &home.join(".warp/bundle-install.json"),
+        &json!({
+            "schema_version": 1,
+            "platform": platform,
+            "files": [],
+            "apps": {},
+            "packages": ["app:warp-notes"],
+            "bundle": canonical(&bundle_a),
+        }),
+    );
+    let mut mismatched = package_record(
+        "app:warp-notes",
+        "Warp Notes",
+        "0.1.71",
+        source_suite(&bundle_b),
+        &[],
+    );
+    mismatched["files"] = json!(files);
+    mismatched["executable"] = json!(notes_bin);
+    write_registry(&home, [("app:warp-notes".to_string(), mismatched)], []);
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/bundle-install.json")).expect("state before");
+    let refused = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("does not match the installed bundle"),
+        "a record from another bundle must be refused: {refused_text}"
+    );
+    assert!(
+        notes_bin.is_file(),
+        "mismatched records must not delete files"
+    );
+    assert!(
+        notes_desktop.is_file(),
+        "mismatched records must not delete files"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/bundle-install.json")).expect("state after refusal"),
+        state_before
+    );
+
+    // A suite record with an out-of-root file and a missing bundle directory.
+    let missing_bundle = tmp.path().join("missing-bundle");
+    write_json(
+        &home.join(".warp/bundle-install.json"),
+        &json!({
+            "schema_version": 1,
+            "platform": platform,
+            "files": [],
+            "apps": {},
+            "packages": ["app:warp-notes"],
+            "bundle": missing_bundle,
+        }),
+    );
+    let mut evil_suite = package_record(
+        "app:warp-notes",
+        "Warp Notes",
+        "0.1.71",
+        source_suite(&missing_bundle),
+        &[],
+    );
+    evil_suite["files"] = json!([outside]);
+    evil_suite["executable"] = serde_json::Value::Null;
+    write_registry(&home, [("app:warp-notes".to_string(), evil_suite)], []);
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let refused = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(refused_text.contains("installer roots"), "{refused_text}");
+    assert!(outside.is_file(), "an out-of-root file must not be deleted");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before
+    );
+
+    // A channel-state entry that disagrees with the package record.
+    let channel_exe = home.join(".local/bin/chan-mismatch");
+    let channel_desktop = home.join(".local/share/applications/chan-mismatch.desktop");
+    write_file(&channel_exe, "app");
+    let mut permissions = fs::metadata(&channel_exe).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&channel_exe, permissions).expect("chmod");
+    write_file(
+        &channel_desktop,
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/chan-mismatch\n",
+    );
+    let _ = fs::remove_file(home.join(".warp/bundle-install.json"));
+    write_channel_state(
+        &home,
+        json!({
+            "chan-mismatch": channel_state_app(
+                "team",
+                platform,
+                "1.0.0",
+                &channel_exe,
+                std::slice::from_ref(&channel_exe),
+                "installed",
+                "tar.gz",
+            ),
+        }),
+    );
+    let mut mismatch_record = package_record(
+        "app:chan-mismatch",
+        "Channel Mismatch",
+        "1.0.0",
+        source_channel("team"),
+        &[],
+    );
+    mismatch_record["files"] = json!([channel_desktop, channel_exe]);
+    mismatch_record["executable"] = json!(channel_exe);
+    write_registry(
+        &home,
+        [("app:chan-mismatch".to_string(), mismatch_record)],
+        [],
+    );
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+    let refused = run_in(&home, &home, &["packages", "off", "app:chan-mismatch"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("does not match") || refused_text.contains("disagrees"),
+        "a record that disagrees with channel state must be refused: {refused_text}"
+    );
+    assert!(
+        channel_exe.is_file(),
+        "mismatched state must not delete files"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after refusal"),
+        state_before
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packages_on_and_off_ask_before_closing_running_apps() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let suite_root = tmp.path().join("warp-suite");
+    let app_dir = suite_root.join("apps/warp-demo-cli");
+    write_file(
+        &suite_root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n",
+    );
+    write_file(
+        &suite_root.join("suite.toml"),
+        "[suite]\nversion = \"0.1.0\"\n\n[apps.warp-demo-cli]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
+    );
+    write_file(
+        &app_dir.join("app.toml"),
+        "[app]\npackage = \"warp-demo-cli\"\ndisplay_name = \"Warp Demo CLI\"\n",
+    );
+    write_file(&app_dir.join("version.toml"), "version = \"0.1.0\"\n");
+    let payload = suite_root.join("dist/linux-x64/warp-demo-cli/warp-demo-cli-0.1.0-linux");
+    fs::create_dir_all(payload.join("bin")).expect("mkdir payload bin");
+    fs::copy("/bin/sleep", payload.join("bin/warp-demo-cli")).expect("copy sleep");
+    let mut permissions = fs::metadata(payload.join("bin/warp-demo-cli"))
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(payload.join("bin/warp-demo-cli"), permissions).expect("chmod");
+
+    let target = home.join(".local/bin/warp-demo-cli");
+    fs::create_dir_all(target.parent().expect("bin parent")).expect("mkdir bin");
+    fs::copy("/bin/sleep", &target).expect("copy running target");
+    let mut permissions = fs::metadata(&target).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&target, permissions).expect("chmod");
+    let before = fs::read(&target).expect("read target before");
+    let mut first = spawn_sleep(&target);
+    wait_for_process(&target, first.id());
+
+    let declined = run_in(
+        &home,
+        &suite_root,
+        &[
+            "packages",
+            "on",
+            "app:warp-demo-cli",
+            "--source",
+            "local-build",
+        ],
+    );
+    let declined_text = text(&declined);
+    assert!(!declined.status.success(), "{declined_text}");
+    assert!(declined_text.contains("running"), "{declined_text}");
+    assert!(declined_text.contains("--yes"), "{declined_text}");
+    assert_eq!(
+        fs::read(&target).expect("read target after decline"),
+        before,
+        "a declined install must not replace the running file"
+    );
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", first.id())).is_ok(),
+        "a declined install must leave the process running"
+    );
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "a declined install must not write state"
+    );
+    assert!(
+        !home.join(".warp/packages.json").exists(),
+        "a declined install must not write the package registry"
+    );
+
+    let approved = run_in(
+        &home,
+        &suite_root,
+        &[
+            "packages",
+            "on",
+            "app:warp-demo-cli",
+            "--source",
+            "local-build",
+            "--yes",
+        ],
+    );
+    let approved_text = text(&approved);
+    assert!(approved.status.success(), "{approved_text}");
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", first.id())).is_err(),
+        "the approved install must close the running process"
+    );
+    let _ = first.wait();
+    assert!(target.is_file(), "{approved_text}");
+
+    let mut second = spawn_sleep(&target);
+    wait_for_process(&target, second.id());
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+    let declined_off = run_in(&home, &home, &["packages", "off", "app:warp-demo-cli"]);
+    let declined_off_text = text(&declined_off);
+    assert!(!declined_off.status.success(), "{declined_off_text}");
+    assert!(declined_off_text.contains("running"), "{declined_off_text}");
+    assert!(declined_off_text.contains("--yes"), "{declined_off_text}");
+    assert!(target.is_file(), "a declined off must keep the files");
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", second.id())).is_ok(),
+        "a declined off must leave the process running"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after declined off"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after declined off"),
+        state_before
+    );
+
+    let approved_off = run_in(
+        &home,
+        &home,
+        &["packages", "off", "app:warp-demo-cli", "--yes"],
+    );
+    let approved_off_text = text(&approved_off);
+    assert!(approved_off.status.success(), "{approved_off_text}");
+    assert!(!target.exists(), "{approved_off_text}");
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", second.id())).is_err(),
+        "the approved off must close the running process"
+    );
+    let _ = second.wait();
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("app:warp-demo-cli").is_none(),
+        "{packages}"
+    );
+    assert!(
+        read_json(&home.join(".warp/channel-state.json"))["apps"]
+            .get("warp-demo-cli")
+            .is_none()
+    );
+}
+
+#[test]
+fn packages_toggle_rejects_plugins_and_invalid_options() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    fs::create_dir_all(home).expect("mkdir home");
+
+    let invalid_id = run(home, &["packages", "on", "warp-notes"]);
+    let invalid_text = text(&invalid_id);
+    assert!(!invalid_id.status.success(), "{invalid_text}");
+    assert!(
+        invalid_text.contains("invalid package id"),
+        "{invalid_text}"
+    );
+    assert!(invalid_text.contains("warp-installer:"), "{invalid_text}");
+
+    let missing_id = run(home, &["packages", "on"]);
+    let missing_text = text(&missing_id);
+    assert!(!missing_id.status.success(), "{missing_text}");
+    assert!(
+        missing_text.contains("packages on needs a package id"),
+        "{missing_text}"
+    );
+
+    let bad_source = run(
+        home,
+        &["packages", "on", "app:warp-notes", "--source", "git"],
+    );
+    let bad_source_text = text(&bad_source);
+    assert!(!bad_source.status.success(), "{bad_source_text}");
+    assert!(
+        bad_source_text.contains("unknown source `git`"),
+        "{bad_source_text}"
+    );
+
+    let plugin_on = run(home, &["packages", "on", "plugin:focus-timer"]);
+    let plugin_on_text = text(&plugin_on);
+    assert!(!plugin_on.status.success(), "{plugin_on_text}");
+    assert!(
+        plugin_on_text.contains("plugin") && plugin_on_text.contains("not"),
+        "plugin packages must be rejected cleanly: {plugin_on_text}"
+    );
+    let plugin_off = run(home, &["packages", "off", "plugin:focus-timer"]);
+    let plugin_off_text = text(&plugin_off);
+    assert!(!plugin_off.status.success(), "{plugin_off_text}");
+    assert!(
+        plugin_off_text.contains("plugin") && plugin_off_text.contains("not"),
+        "plugin packages must be rejected cleanly: {plugin_off_text}"
+    );
+    assert!(
+        !home.join(".warp").exists(),
+        "rejected plugin commands must not create state"
+    );
+
+    let bad_off_option = run(
+        home,
+        &["packages", "off", "app:warp-notes", "--source", "channel"],
+    );
+    let bad_off_text = text(&bad_off_option);
+    assert!(!bad_off_option.status.success(), "{bad_off_text}");
+    assert!(
+        bad_off_text.contains("unknown option `--source` for packages off"),
+        "{bad_off_text}"
+    );
+
+    let unknown_sub = run(home, &["packages", "frobnicate"]);
+    let unknown_text = text(&unknown_sub);
+    assert!(!unknown_sub.status.success(), "{unknown_text}");
+    assert!(
+        unknown_text.contains("unknown packages command `frobnicate`"),
+        "{unknown_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_suite_off_keeps_a_file_shared_with_an_unowned_bundle_destination() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    // `icons/collide.png` and `share/icons/collide.png` map to the same
+    // installed file. Only the first is owned by the package; the second is a
+    // shared bundle file that must survive removing the package.
+    write_file(&bundle.join("icons/collide.png"), "package icon");
+    write_file(&bundle.join("share/icons/collide.png"), "shared icon");
+    let index_path = bundle.join("package-index.json");
+    let mut index = read_json(&index_path);
+    index["packages"][0]["files"]
+        .as_array_mut()
+        .expect("package files")
+        .push(json!("icons/collide.png"));
+    write_json(&index_path, &index);
+
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+    let collide = home.join(".local/share/icons/collide.png");
+    assert!(collide.is_file(), "{}", text(&install));
+    let packages = read_json(&home.join(".warp/packages.json"));
+    let owned: Vec<String> = packages["packages"]["app:warp-notes"]["files"]
+        .as_array()
+        .expect("record files")
+        .iter()
+        .map(|file| file.as_str().expect("file").to_string())
+        .collect();
+    assert!(
+        owned.contains(&collide.to_string_lossy().into_owned()),
+        "the record owns the mapped destination: {packages}"
+    );
+
+    let off = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(
+        collide.is_file(),
+        "a destination shared with an unowned bundle file must not be removed: {off_text}"
+    );
+    assert!(
+        !home.join(".local/bin/warp-notes").exists(),
+        "the package's other files must still be removed: {off_text}"
     );
 }

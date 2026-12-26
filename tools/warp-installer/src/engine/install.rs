@@ -104,6 +104,9 @@ pub struct BundleInstallState {
     /// Package records this bundle registered, in canonical id order.
     #[serde(default)]
     pub packages: Vec<PackageId>,
+    /// The extracted bundle directory these packages came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<PathBuf>,
 }
 
 fn bundle_schema() -> u32 {
@@ -118,6 +121,7 @@ impl Default for BundleInstallState {
             files: Vec::new(),
             apps: BTreeMap::new(),
             packages: Vec::new(),
+            bundle: None,
         }
     }
 }
@@ -150,6 +154,28 @@ pub fn save_bundle_state(path: &Path, state: &BundleInstallState) -> anyhow::Res
     let mut text = serde_json::to_string_pretty(state).context("serialize bundle-install state")?;
     text.push('\n');
     write_text(path, &text)
+}
+
+/// Whether a combined suite bundle is installed, including a package-indexed
+/// bundle whose app packages were all toggled off.
+pub fn bundle_state_installed(state: &BundleInstallState) -> bool {
+    state
+        .bundle
+        .as_ref()
+        .is_some_and(|path| !path.as_os_str().is_empty())
+        || !state.packages.is_empty()
+        || !state.apps.is_empty()
+        || !state.files.is_empty()
+}
+
+/// The package registry that shares its directory with a channel-state file.
+pub fn package_registry_for(channel_state_path: &Path) -> PackageRegistry {
+    PackageRegistry::at(channel_state_path.with_file_name("packages.json"))
+}
+
+/// The bundle install state beside a channel-state file.
+pub fn bundle_state_for(channel_state_path: &Path) -> PathBuf {
+    channel_state_path.with_file_name("bundle-install.json")
 }
 
 /// Where an install puts its files. The command uses environment defaults;
@@ -232,7 +258,7 @@ pub fn install_archive(
 
 /// Install a payload directory already staged by a build. This is the
 /// archive-free path used by local development builds.
-fn install_payload_dir(
+pub(super) fn install_payload_dir(
     payload: &Path,
     info: &PayloadInfo<'_>,
     previous: Option<&InstalledApp>,
@@ -377,6 +403,12 @@ pub(super) fn payload_gui_bin(
         .ok_or_else(|| anyhow::anyhow!("{} built payload has no binaries", app.name))
 }
 
+struct KnownLocalPayload {
+    app_id: String,
+    display_name: String,
+    payload_dir: PathBuf,
+}
+
 /// Install the current suite-local builds under `<root>/dist/<platform>/<app>/`.
 /// The local builds share the per-user installation and state with channel
 /// installs; their state entries carry `channel = "local"` so they are visible
@@ -399,6 +431,24 @@ pub fn install_local(
     let selected = suite.select(apps)?;
     let dist_root = root.join("dist").join(platform);
     let mut state = load_state(state_path)?;
+    let before_state = state.clone();
+    let package_registry = package_registry_for(state_path);
+    let raw_packages = package_registry.load().with_context(|| {
+        format!(
+            "read package registry {}",
+            package_registry.path().display()
+        )
+    })?;
+    let mut effective_packages = raw_packages.clone();
+    super::packages::migrate_legacy_records(&mut effective_packages, &before_state)?;
+    let bundle_state = load_bundle_state(&bundle_state_for(state_path))?;
+    if super::packages::bundle_mode_active(&effective_packages, &bundle_state) {
+        bail!(
+            "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
+             before installing local builds"
+        );
+    }
+    let mut known_payloads: BTreeMap<String, KnownLocalPayload> = BTreeMap::new();
     let mut summary = LocalInstallSummary::default();
     let mut available = 0usize;
     let mut planned: Vec<PlannedLocal> = Vec::new();
@@ -444,6 +494,16 @@ pub fn install_local(
             continue;
         }
         available += 1;
+        let package_id = PackageId::app(app.app_id())
+            .with_context(|| format!("app `{}` is not a valid package id", app.app_id()))?;
+        known_payloads.insert(
+            app.name.clone(),
+            KnownLocalPayload {
+                app_id: app.app_id().to_string(),
+                display_name: app.display_name(),
+                payload_dir: canonicalize(&payload_dir).unwrap_or_else(|_| payload_dir.clone()),
+            },
+        );
         let previous = state.apps.get(&app.name).cloned();
         if let Some(existing) = &previous
             && existing.channel != "local"
@@ -453,6 +513,17 @@ pub fn install_local(
                  `warp-installer uninstall --app {}`",
                 app.name,
                 existing.channel,
+                app.name
+            );
+        }
+        if let Some(record) = effective_packages.installed(&package_id)
+            && let PackageSource::Channel { channel } = &record.source
+        {
+            bail!(
+                "{} is managed by channel `{}`; uninstall it first with \
+                 `warp-installer uninstall --app {}`",
+                app.name,
+                channel,
                 app.name
             );
         }
@@ -577,6 +648,45 @@ pub fn install_local(
             summary.installed.push(step.app_name.clone());
             println!("installed    {}: {} [local]", step.app_name, step.version);
         }
+    }
+    if !dry_run {
+        let mut local_records = Vec::new();
+        for (app_name, known) in &known_payloads {
+            let Some(installed) = state.apps.get(app_name) else {
+                continue;
+            };
+            if installed.channel != "local" {
+                continue;
+            }
+            let id = PackageId::app(&known.app_id)
+                .with_context(|| format!("app `{}` is not a valid package id", known.app_id))?;
+            let mut record = PackageRecord::new(
+                id.clone(),
+                known.display_name.clone(),
+                installed.version.clone(),
+                installed.platform.clone(),
+                PackageSource::LocalBuild {
+                    payload_root: known.payload_dir.clone(),
+                },
+            );
+            record.files = installed.files.clone();
+            record.executable = Some(installed.executable.clone());
+            record.requires = effective_packages
+                .record(&id)
+                .map(|record| record.requires.clone())
+                .unwrap_or_default();
+            record
+                .validate()
+                .with_context(|| format!("package record `{id}`"))?;
+            local_records.push(record);
+        }
+        super::packages::write_registry_transition(
+            &package_registry,
+            &raw_packages,
+            &before_state,
+            &local_records,
+            &[],
+        )?;
     }
     Ok(summary)
 }
@@ -773,7 +883,7 @@ fn create_start_menu_shortcut(
     create_shortcut(info.display_name, executable, appdata)
 }
 
-fn create_shortcut(display_name: &str, executable: &Path, appdata: &Path) -> Option<PathBuf> {
+fn shortcut_link(display_name: &str, appdata: &Path) -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
@@ -783,7 +893,11 @@ fn create_shortcut(display_name: &str, executable: &Path, appdata: &Path) -> Opt
         .join("Start Menu")
         .join("Programs")
         .join("warp-suite");
-    let link = menu.join(format!("{display_name}.lnk"));
+    Some(menu.join(format!("{display_name}.lnk")))
+}
+
+fn create_shortcut(display_name: &str, executable: &Path, appdata: &Path) -> Option<PathBuf> {
+    let link = shortcut_link(display_name, appdata)?;
     if let Some(parent) = link.parent()
         && fs::create_dir_all(parent).is_err()
     {
@@ -893,9 +1007,28 @@ pub fn uninstall(
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<usize> {
     running::close_running(&installed.files, close)?;
+    let removed = uninstall_files(
+        &installed.executable,
+        &installed.platform,
+        &installed.files,
+        app_id,
+    )?;
+    remove_app_registry_entry(registry_path, app_id, &installed.executable)?;
+    Ok(removed)
+}
+
+/// Remove the given files of one installed package. Windows app directories
+/// are pruned only when no files remain under them, so a shared or user file
+/// keeps its directory.
+pub(super) fn uninstall_files(
+    executable: &Path,
+    platform: &str,
+    files: &[PathBuf],
+    app_id: &str,
+) -> anyhow::Result<usize> {
     let mut removed = 0;
     let mut failures = Vec::new();
-    for path in &installed.files {
+    for path in files {
         match remove_file_if_exists(path) {
             Ok(true) => removed += 1,
             Ok(false) => {}
@@ -909,23 +1042,35 @@ pub fn uninstall(
             failures.join("\n")
         );
     }
-    if installed.platform == "windows-x64" {
-        remove_autostart_values(&installed.executable);
-        let app_dir = installed
-            .executable
+    if platform == "windows-x64" {
+        remove_autostart_values(executable);
+        let app_dir = executable
             .parent()
             .filter(|parent| parent.file_name().is_some_and(|name| name == app_id));
-        if let Some(app_dir) = app_dir {
+        if let Some(app_dir) = app_dir
+            && app_dir.is_dir()
+            && walk_files(app_dir, &[]).is_ok_and(|remaining| remaining.is_empty())
+        {
             let _ = fs::remove_dir_all(app_dir);
         }
     }
+    Ok(removed)
+}
+
+/// Remove one app registry entry only when it still points at the executable
+/// this package owns.
+pub(super) fn remove_app_registry_entry(
+    registry_path: &Path,
+    app_id: &str,
+    executable: &Path,
+) -> anyhow::Result<()> {
     let _lock = lock_registry(registry_path)?;
     let mut file = registry::read_at(registry_path)?;
-    if file.apps.get(app_id) == Some(&installed.executable) {
+    if file.apps.get(app_id).is_some_and(|path| path == executable) {
         file.remove(app_id);
         registry::write_at(registry_path, &file)?;
     }
-    Ok(removed)
+    Ok(())
 }
 
 enum BundleKind {
@@ -969,14 +1114,35 @@ pub fn install_bundle(
         BundleKind::Windows => "windows-x64",
     };
     let index = package::load_index(bundle)?;
-    let plans = match &index {
-        Some(index) => {
-            // Refuse a corrupt registry before touching the installed bundle.
-            packages
-                .load()
-                .with_context(|| format!("read package registry {}", packages.path().display()))?;
-            Some(plan_bundle_packages(bundle, platform, index, roots)?)
+    if index.is_some() {
+        // Refuse a corrupt registry and a mode conflict before touching the
+        // installed bundle.
+        let existing = packages
+            .load()
+            .with_context(|| format!("read package registry {}", packages.path().display()))?;
+        let blocking: Vec<PackageId> = existing
+            .installed_packages()
+            .filter(|record| {
+                record.kind == warpui_kit_platform::packages::PackageKind::App
+                    && !matches!(record.source, PackageSource::Suite { .. })
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        if !blocking.is_empty() {
+            bail!(
+                "cannot install a combined suite bundle while channel/local app packages are \
+                 installed ({}); remove them first with `warp-installer uninstall --app <name>` \
+                 or `warp-installer packages off <id>`",
+                blocking
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
+    }
+    let plans = match &index {
+        Some(index) => Some(plan_bundle_packages(bundle, platform, index, roots)?),
         None => None,
     };
     let source = canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
@@ -986,13 +1152,15 @@ pub fn install_bundle(
         None
     };
     let mut targets = bundle_targets(&kind, bundle, roots)?;
+    let mut previous_package_files = Vec::new();
     if let Some(previous) = &previous {
         targets.extend(previous.files.iter().cloned());
-        targets.extend(bundle_package_files(packages, &previous.packages)?);
+        previous_package_files = bundle_package_files(packages, &previous.packages)?;
+        targets.extend(previous_package_files.iter().cloned());
     }
     running::close_running(&targets, close)?;
-    if previous.is_some() {
-        uninstall_bundle_files(state_path, registry_path, packages)?;
+    if let Some(previous) = &previous {
+        remove_bundle_state_files(previous, &previous_package_files, registry_path)?;
     }
     let (mut state, shortcuts) = match kind {
         BundleKind::Linux => (
@@ -1001,6 +1169,9 @@ pub fn install_bundle(
         ),
         BundleKind::Windows => install_windows_bundle(bundle, roots, registry_path)?,
     };
+    if index.is_some() {
+        state.bundle = Some(source.clone());
+    }
     let records = match plans {
         Some(plans) => {
             state.packages = plans.iter().map(|plan| plan.package.id.clone()).collect();
@@ -1014,11 +1185,21 @@ pub fn install_bundle(
         None => None,
     };
     save_bundle_state(state_path, &state)?;
-    if let Some(records) = records
-        && !records.is_empty()
-    {
+    let previous_packages: Vec<PackageId> = previous
+        .as_ref()
+        .map(|state| state.packages.clone())
+        .unwrap_or_default();
+    let records = records.unwrap_or_default();
+    if !previous_packages.is_empty() || !records.is_empty() {
         packages
             .update(|file| {
+                for id in &previous_packages {
+                    if let Some(record) = file.record(id)
+                        && matches!(record.source, PackageSource::Suite { .. })
+                    {
+                        file.remove(id);
+                    }
+                }
                 for record in records {
                     file.insert(record)?;
                 }
@@ -1031,10 +1212,13 @@ pub fn install_bundle(
     Ok(state)
 }
 
-struct PlannedBundlePackage {
-    package: package::BundlePackage,
-    files: Vec<PathBuf>,
-    executable: Option<PathBuf>,
+pub(super) struct PlannedBundlePackage {
+    pub(super) package: package::BundlePackage,
+    pub(super) files: Vec<PathBuf>,
+    pub(super) executable: Option<PathBuf>,
+    /// Bundle-relative path, source file and installed destination for each
+    /// owned file, in index order.
+    pub(super) placements: Vec<(String, PathBuf, PathBuf)>,
 }
 
 /// The installed destination of a bundle-relative file owned by a package.
@@ -1077,51 +1261,198 @@ fn plan_bundle_packages(
     index: &package::BundlePackageIndex,
     roots: &InstallRoots,
 ) -> anyhow::Result<Vec<PlannedBundlePackage>> {
-    let mut plans = Vec::with_capacity(index.packages.len());
-    for package in &index.packages {
-        if package.platform != platform {
+    index
+        .packages
+        .iter()
+        .map(|package| plan_bundle_package(bundle, platform, package, roots))
+        .collect()
+}
+
+/// Resolve one bundle index entry's owned files to installed destinations and
+/// check that its sources exist in the bundle.
+pub(super) fn plan_bundle_package(
+    bundle: &Path,
+    platform: &str,
+    package: &package::BundlePackage,
+    roots: &InstallRoots,
+) -> anyhow::Result<PlannedBundlePackage> {
+    if package.platform != platform {
+        bail!(
+            "package `{}` in {} is for {}, but the bundle is {platform}",
+            package.id,
+            bundle.display(),
+            package.platform
+        );
+    }
+    let mut files = Vec::with_capacity(package.files.len());
+    let mut placements = Vec::with_capacity(package.files.len());
+    for relative in &package.files {
+        let source = bundle.join(relative);
+        if !source.is_file() {
             bail!(
-                "package `{}` in {} is for {}, but the bundle is {platform}",
+                "package `{}` lists `{relative}`, which is missing from {}",
                 package.id,
-                bundle.display(),
-                package.platform
+                bundle.display()
             );
         }
-        let mut files = Vec::with_capacity(package.files.len());
-        for relative in &package.files {
+        let destination = bundle_destination(platform, relative, roots)?;
+        files.push(destination.clone());
+        placements.push((relative.clone(), source, destination));
+    }
+    files.sort();
+    files.dedup();
+    let executable = match &package.executable {
+        Some(relative) => {
             let source = bundle.join(relative);
             if !source.is_file() {
                 bail!(
-                    "package `{}` lists `{relative}`, which is missing from {}",
+                    "package `{}` executable `{relative}` is missing from {}",
                     package.id,
                     bundle.display()
                 );
             }
-            files.push(bundle_destination(platform, relative, roots)?);
+            Some(bundle_destination(platform, relative, roots)?)
         }
-        files.sort();
-        files.dedup();
-        let executable = match &package.executable {
-            Some(relative) => {
-                let source = bundle.join(relative);
-                if !source.is_file() {
-                    bail!(
-                        "package `{}` executable `{relative}` is missing from {}",
-                        package.id,
-                        bundle.display()
-                    );
-                }
-                Some(bundle_destination(platform, relative, roots)?)
+        None => None,
+    };
+    Ok(PlannedBundlePackage {
+        package: package.clone(),
+        files,
+        executable,
+        placements,
+    })
+}
+
+/// The package files a bundle install-created record owns, including Windows
+/// Start Menu shortcuts created for the same executable.
+pub(super) fn expected_bundle_record_files(
+    plan: &PlannedBundlePackage,
+    state: &BundleInstallState,
+    roots: &InstallRoots,
+) -> Vec<PathBuf> {
+    let mut files = plan.files.clone();
+    if let Some(executable) = &plan.executable {
+        for (app, installed) in &state.apps {
+            if installed == executable
+                && let Some(shortcut) = shortcut_link(&bundle_display_name(app), &roots.appdata)
+            {
+                files.push(shortcut);
             }
-            None => None,
-        };
-        plans.push(PlannedBundlePackage {
-            package: package.clone(),
-            files,
-            executable,
-        });
+        }
     }
-    Ok(plans)
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Install one indexed package from the installed bundle into the user's
+/// installed layout, updating the bundle membership and the app registry.
+pub(super) fn install_bundle_package(
+    bundle: &Path,
+    platform: &str,
+    plan: &PlannedBundlePackage,
+    state: &mut BundleInstallState,
+    registry_path: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<PackageRecord> {
+    for (relative, source, destination) in &plan.placements {
+        match platform {
+            "linux-x64" => {
+                let folder = relative
+                    .split_once('/')
+                    .map(|(folder, _)| folder)
+                    .unwrap_or_default();
+                match folder {
+                    "bin" => {
+                        replace_file(source, destination)?;
+                        make_executable(destination)?;
+                    }
+                    "applications" => {
+                        let text = fs::read_to_string(source)
+                            .with_context(|| format!("read {}", source.display()))?;
+                        let text =
+                            text.replace("__WARP_SUITE_BIN__", &roots.bin_root.to_string_lossy());
+                        write_text(destination, &text)?;
+                    }
+                    "icons" | "share" => copy_file(source, destination)?,
+                    other => bail!(
+                        "package file `{relative}` is in unsupported Linux bundle folder `{other}`"
+                    ),
+                }
+            }
+            "windows-x64" => copy_file(source, destination)?,
+            other => bail!("unsupported install platform `{other}`"),
+        }
+    }
+    let mut shortcut = None;
+    if let Some(executable) = &plan.executable {
+        let key = if platform == "windows-x64" {
+            plan.package.files.iter().find_map(|relative| {
+                relative
+                    .strip_prefix("apps/")
+                    .and_then(|rest| rest.split('/').next())
+                    .map(str::to_string)
+            })
+        } else {
+            executable
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        };
+        if let Some(key) = key {
+            let suite_app = registry::is_suite_app(&key);
+            if platform == "windows-x64" || suite_app {
+                state.apps.insert(key.clone(), executable.clone());
+            }
+            if suite_app {
+                registry_set(registry_path, &key, executable)?;
+            }
+            if platform == "windows-x64"
+                && let Some(link) =
+                    create_shortcut(&bundle_display_name(&key), executable, &roots.appdata)
+            {
+                if !state.files.contains(&link) {
+                    state.files.push(link.clone());
+                    state.files.sort();
+                    state.files.dedup();
+                }
+                shortcut = Some(link);
+            }
+        }
+    }
+    let mut files = plan.files.clone();
+    if let Some(shortcut) = shortcut {
+        files.push(shortcut);
+    }
+    files.sort();
+    files.dedup();
+    let bundle = canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+    let mut record = PackageRecord::new(
+        plan.package.id.clone(),
+        plan.package.name.clone(),
+        plan.package.version.clone(),
+        plan.package.platform.clone(),
+        PackageSource::Suite { bundle },
+    );
+    record.files = files;
+    record.executable = plan.executable.clone();
+    record.requires = plan.package.requires.clone();
+    for file in &record.files {
+        if !file.is_file() {
+            bail!(
+                "package `{}` file `{}` was not installed",
+                record.id,
+                file.display()
+            );
+        }
+    }
+    record
+        .validate()
+        .with_context(|| format!("package record `{}`", record.id))?;
+    if !state.packages.contains(&record.id) {
+        state.packages.push(record.id.clone());
+        state.packages.sort();
+    }
+    Ok(record)
 }
 
 fn bundle_package_record(
@@ -1134,6 +1465,7 @@ fn bundle_package_record(
         package,
         files,
         executable,
+        ..
     } = plan;
     let mut record = PackageRecord::new(
         package.id,
@@ -1466,15 +1798,14 @@ pub fn uninstall_bundle(
     uninstall_bundle_files(state_path, registry_path, packages)
 }
 
-fn uninstall_bundle_files(
-    state_path: &Path,
+fn remove_bundle_state_files(
+    state: &BundleInstallState,
+    package_files: &[PathBuf],
     registry_path: &Path,
-    packages: &PackageRegistry,
 ) -> anyhow::Result<usize> {
-    let state = load_bundle_state(state_path)?;
     let mut files = BTreeSet::new();
     files.extend(state.files.iter().cloned());
-    files.extend(bundle_package_files(packages, &state.packages)?);
+    files.extend(package_files.iter().cloned());
     let current = std::env::current_exe().ok();
     let mut removed = 0;
     let mut failures = Vec::new();
@@ -1523,6 +1854,17 @@ fn uninstall_bundle_files(
     if changed {
         registry::write_at(registry_path, &file)?;
     }
+    Ok(removed)
+}
+
+fn uninstall_bundle_files(
+    state_path: &Path,
+    registry_path: &Path,
+    packages: &PackageRegistry,
+) -> anyhow::Result<usize> {
+    let state = load_bundle_state(state_path)?;
+    let package_files = bundle_package_files(packages, &state.packages)?;
+    let removed = remove_bundle_state_files(&state, &package_files, registry_path)?;
     if !state.packages.is_empty() {
         packages
             .update(|file| {

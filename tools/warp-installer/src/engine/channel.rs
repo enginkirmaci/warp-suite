@@ -1,7 +1,7 @@
 //! The team channel: a manifest on `main` and one immutable artifact tag per
 //! payload digest, with no LFS dependency.
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +16,7 @@ use super::install::{self, InstallRoots};
 use super::package;
 use super::running::{self, ClosePrompt};
 use super::support::{self, host_platform, sha256_hex, write_text};
+use warpui_kit_platform::packages::{PackageId, PackageRecord, PackageSource};
 use warpui_kit_platform::{paths, registry};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -301,6 +302,9 @@ pub struct ChannelEntry {
     pub gui_bin: String,
     #[serde(default)]
     pub bins: Vec<String>,
+    /// Canonical package ids this app package requires.
+    #[serde(default)]
+    pub requires: Vec<PackageId>,
 }
 
 fn default_true() -> bool {
@@ -687,6 +691,7 @@ fn entry_from_package(info: &PackageInfo, previous: Option<&ChannelEntry>) -> Ch
         display_name: info.display_name.clone(),
         gui_bin: info.gui_bin.clone(),
         bins: info.bins.clone(),
+        requires: Vec::new(),
     }
 }
 
@@ -1177,12 +1182,51 @@ pub fn update(
     }
 
     let mut state = install::load_state(&context.state_path)?;
+    let before_state = state.clone();
     let registry_file = registry::read_at(&context.registry_path)
         .with_context(|| format!("read {}", context.registry_path.display()))?;
+    let package_registry = install::package_registry_for(&context.state_path);
+    let raw_packages = package_registry.load().with_context(|| {
+        format!(
+            "read package registry {}",
+            package_registry.path().display()
+        )
+    })?;
+    let mut effective_packages = raw_packages.clone();
+    super::packages::migrate_legacy_records(&mut effective_packages, &before_state)?;
+    let bundle_state = install::load_bundle_state(&install::bundle_state_for(&context.state_path))?;
+    if super::packages::bundle_mode_active(&effective_packages, &bundle_state) {
+        bail!(
+            "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
+             before updating apps from channel `{channel_name}`"
+        );
+    }
+    let mut package_ids = BTreeMap::new();
+    for (app, _) in &entries {
+        let id = PackageId::app(app).with_context(|| {
+            format!("channel {channel_name} app `{app}` is not a valid package id")
+        })?;
+        let installed_locally = state
+            .apps
+            .get(app)
+            .is_some_and(|installed| installed.channel == "local");
+        let recorded_local = effective_packages
+            .installed(&id)
+            .is_some_and(|record| matches!(record.source, PackageSource::LocalBuild { .. }));
+        if installed_locally || recorded_local {
+            bail!(
+                "local build for `{app}` is installed; run `warp-installer uninstall --app {app}` \
+                 (or `warp-installer packages off app:{app}`) before updating it from channel \
+                 `{channel_name}`"
+            );
+        }
+        package_ids.insert(app.clone(), id);
+    }
     let scratch = tempfile::tempdir().context("create artifact scratch directory")?;
     let mut summary = UpdateSummary::default();
     let mut pending: Vec<PendingUpdate> = Vec::new();
     let mut targets: Vec<PathBuf> = Vec::new();
+    let mut new_records: Vec<PackageRecord> = Vec::new();
 
     for (app, entry) in entries {
         let managed = state.apps.get(&app).cloned();
@@ -1254,44 +1298,14 @@ pub fn update(
         managed,
     } in pending
     {
-        let bytes = match remote.fetch_artifact(&entry) {
-            Ok(bytes) => bytes,
+        let archive_path = match fetch_verified_archive(&remote, &app, &entry, scratch.path()) {
+            Ok(path) => path,
             Err(error) => {
                 println!("error        {app}: {error:#}");
                 summary.failed.push(app);
                 continue;
             }
         };
-        let actual = format!("sha256:{}", sha256_hex(&bytes));
-        if !digest_matches(&actual, &entry.digest) {
-            println!(
-                "error        {app}: artifact digest mismatch (manifest {}, fetched {})",
-                entry.digest, actual
-            );
-            summary.failed.push(app);
-            continue;
-        }
-        if entry.size > 0 && bytes.len() as u64 != entry.size {
-            println!(
-                "error        {app}: artifact size mismatch (manifest {}, fetched {})",
-                entry.size,
-                bytes.len()
-            );
-            summary.failed.push(app);
-            continue;
-        }
-        let archive_name = Path::new(&entry.archive)
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("{app}.archive"));
-        let archive_path = scratch
-            .path()
-            .join(format!("{}-{archive_name}", std::process::id()));
-        if let Err(error) = fs::write(&archive_path, &bytes) {
-            println!("error        {app}: write artifact: {error}");
-            summary.failed.push(app);
-            continue;
-        }
         let payload = install::PayloadInfo {
             app_id: &app,
             platform,
@@ -1318,6 +1332,33 @@ pub fn update(
                     summary.failed.push(app);
                     continue;
                 }
+                let id = package_ids.get(&app).cloned().ok_or_else(|| {
+                    anyhow!("the package id for `{app}` was not resolved before update")
+                })?;
+                let installed_state = state.apps.get(&app).cloned().ok_or_else(|| {
+                    anyhow!("the installed state for `{app}` was not saved during update")
+                })?;
+                let name = if entry.display_name.trim().is_empty() {
+                    app.clone()
+                } else {
+                    entry.display_name.clone()
+                };
+                let mut record = PackageRecord::new(
+                    id,
+                    name,
+                    entry.version.clone(),
+                    platform.to_string(),
+                    PackageSource::Channel {
+                        channel: channel_name.to_string(),
+                    },
+                );
+                record.files = installed_state.files.clone();
+                record.executable = Some(installed_state.executable.clone());
+                record.requires = entry.requires.clone();
+                record
+                    .validate()
+                    .with_context(|| format!("package record for `{app}`"))?;
+                new_records.push(record);
                 if installed {
                     println!("updated      {app}: {}", entry.version);
                     summary.updated.push(app);
@@ -1332,7 +1373,82 @@ pub fn update(
             }
         }
     }
+    if !options.dry_run {
+        super::packages::write_registry_transition(
+            &package_registry,
+            &raw_packages,
+            &before_state,
+            &new_records,
+            &[],
+        )?;
+    }
     Ok(summary)
+}
+
+fn fetch_verified_archive(
+    remote: &OpenChannel,
+    app: &str,
+    entry: &ChannelEntry,
+    scratch: &Path,
+) -> anyhow::Result<PathBuf> {
+    let bytes = remote.fetch_artifact(entry)?;
+    let actual = format!("sha256:{}", sha256_hex(&bytes));
+    if !digest_matches(&actual, &entry.digest) {
+        bail!(
+            "artifact digest mismatch (manifest {}, fetched {})",
+            entry.digest,
+            actual
+        );
+    }
+    if entry.size > 0 && bytes.len() as u64 != entry.size {
+        bail!(
+            "artifact size mismatch (manifest {}, fetched {})",
+            entry.size,
+            bytes.len()
+        );
+    }
+    let archive_name = Path::new(&entry.archive)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{app}.archive"));
+    let archive_path = scratch.join(format!("{}-{app}-{archive_name}", std::process::id()));
+    fs::write(&archive_path, &bytes)
+        .with_context(|| format!("write artifact {}", archive_path.display()))?;
+    Ok(archive_path)
+}
+
+/// One fetched, digest- and size-verified channel artifact ready to install.
+pub(super) struct PreparedChannelArtifact {
+    pub entry: ChannelEntry,
+    pub archive: PathBuf,
+}
+
+/// Resolve one app's manifest entry on a channel, fetch its artifact and verify
+/// its digest and size before any file is installed.
+pub(super) fn prepare_channel_install(
+    channel_name: &str,
+    app: &str,
+    platform: &str,
+    scratch: &Path,
+) -> anyhow::Result<PreparedChannelArtifact> {
+    let config = load_channels(&channels_file())?;
+    let channel = config.channels.get(channel_name).ok_or_else(|| {
+        anyhow!(
+            "channel `{channel_name}` is not configured; run `warp-installer channel set <name> <repo>` first"
+        )
+    })?;
+    ensure_channel_platform(channel, channel_name, platform)?;
+    let remote = OpenChannel::open(channel, true, false)?;
+    let manifest = remote
+        .manifest
+        .clone()
+        .ok_or_else(|| anyhow!("channel `{channel_name}` has no manifest"))?;
+    manifest.validate()?;
+    let entry = manifest.entry(app, platform).cloned().ok_or_else(|| {
+        anyhow!("channel `{channel_name}` has no {platform} artifact for `{app}`")
+    })?;
+    let archive = fetch_verified_archive(&remote, app, &entry, scratch)?;
+    Ok(PreparedChannelArtifact { entry, archive })
 }
 
 #[cfg(test)]
@@ -1601,6 +1717,7 @@ mod tests {
             display_name: "Demo".into(),
             gui_bin: "demo".into(),
             bins: vec!["demo".into()],
+            requires: Vec::new(),
         };
         let mut manifest = ChannelManifest::default();
         manifest
@@ -1947,5 +2064,122 @@ mod tests {
         let third = publish(&config, "test", &suite, &local).expect("third local publish");
         assert_eq!(third.built, vec!["demo".to_string()]);
         assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 2);
+    }
+
+    #[test]
+    fn update_syncs_the_package_registry_and_refuses_mode_conflicts() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![host_platform().to_string()],
+        };
+        let published =
+            publish(&config, "test", &suite, &PublishOptions::default()).expect("publish");
+        assert_eq!(published.built, vec!["demo".to_string()]);
+
+        let context = UpdateContext {
+            registry_path: fixture._tmp.path().join("registry/apps.json"),
+            state_path: fixture._tmp.path().join("state.json"),
+            roots: InstallRoots {
+                windows_prefix: fixture._tmp.path().join("prefix"),
+                bin_root: fixture._tmp.path().join("bin"),
+                data_root: fixture._tmp.path().join("share"),
+                appdata: fixture._tmp.path().join("appdata"),
+            },
+        };
+        let packages = install::package_registry_for(&context.state_path);
+
+        let dry = update(
+            &config,
+            "test",
+            &UpdateOptions {
+                dry_run: true,
+                ..UpdateOptions::default()
+            },
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("dry update");
+        assert_eq!(dry.installed, vec!["demo".to_string()]);
+        assert!(
+            !packages.path().exists(),
+            "a dry-run update must not write the package registry"
+        );
+
+        let installed = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("update");
+        assert_eq!(installed.installed, vec!["demo".to_string()]);
+        let file = packages.load().expect("package registry");
+        let id = PackageId::app("demo").expect("demo id");
+        let record = file.installed(&id).expect("demo package record");
+        assert_eq!(
+            record.source,
+            PackageSource::Channel {
+                channel: "test".to_string()
+            }
+        );
+        assert_eq!(record.version, "0.1.0");
+        assert_eq!(record.executable, Some(context.roots.bin_root.join("demo")));
+        assert!(
+            record.files.contains(&context.roots.bin_root.join("demo")),
+            "{record:?}"
+        );
+
+        let mut local_state = install::ChannelState::default();
+        local_state.apps.insert(
+            "demo".to_string(),
+            install::InstalledApp {
+                channel: "local".to_string(),
+                platform: host_platform().to_string(),
+                version: "0.1.0".to_string(),
+                commit: "abc".to_string(),
+                digest: "sha256:00".to_string(),
+                format: "dir".to_string(),
+                mode: "local".to_string(),
+                executable: context.roots.bin_root.join("demo"),
+                files: vec![context.roots.bin_root.join("demo")],
+            },
+        );
+        install::save_state(&context.state_path, &local_state).expect("save local state");
+        let error = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect_err("local mode conflict");
+        let message = format!("{error:#}");
+        assert!(message.contains("local build for `demo`"), "{message}");
+        assert!(message.contains("uninstall --app demo"), "{message}");
+
+        let bundle_state = install::BundleInstallState {
+            bundle: Some(fixture._tmp.path().join("bundle")),
+            ..install::BundleInstallState::default()
+        };
+        install::save_bundle_state(
+            &install::bundle_state_for(&context.state_path),
+            &bundle_state,
+        )
+        .expect("save bundle state");
+        let error = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect_err("bundle mode conflict");
+        let message = format!("{error:#}");
+        assert!(message.contains("combined suite bundle"), "{message}");
+        assert!(message.contains("uninstall --bundle"), "{message}");
     }
 }
