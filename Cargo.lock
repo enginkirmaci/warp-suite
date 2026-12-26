@@ -8681,7 +8681,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.225"
+version = "0.2.226"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8709,7 +8709,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.225"
+version = "0.2.226"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8732,7 +8732,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.225"
+version = "0.2.226"
 dependencies = [
  "anyhow",
  "gpui",
