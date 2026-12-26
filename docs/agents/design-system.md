@@ -130,9 +130,14 @@ would collapse those cards into the tile.
 
 The family is set in Inter, with JetBrains Mono for code, paths and hashes. The
 faces ship in `warpui-kit-core/assets/fonts` (SIL OFL, `OFL-Inter.txt` and
-`OFL-JetBrainsMono.txt` beside them). Core registers them the first time
-`apply_kit_theme` runs, so apps load nothing and keep no font files. `ui_font()`
-and `code_font()` return what resolved.
+`OFL-JetBrainsMono.txt` beside them). Core registers them in `bootstrap::init`
+before `gpui_kit::init` and seeds the component theme with the resolved
+families, so apps load nothing and keep no font files. `ui_font()` and
+`code_font()` return what resolved, and `apply_kit_theme` gets the same fonts
+back because `resolve_fonts` is idempotent. Seeding before `gpui_kit::init`
+also keeps gpui-component's first theme pass from probing the platform-default
+mono family and its missing sentinel, which logged warnings on machines
+without DejaVu Sans Mono even though no suite app draws with it.
 
 **gpui does not slant on Linux.** A family with no italic face draws `.italic()`
 upright, silently, in the live editor too. The bundled set includes italics for
@@ -330,7 +335,11 @@ its own switch.
 Every GPUI app runs one sequence before its first window, from
 `warpui_kit_core::bootstrap::init(cx, legacy_text_size, reduce_motion, retheme)`:
 
-1. `gpui_kit::init(cx)`.
+1. Seed the component theme with the bundled families (`fonts::resolve_fonts`
+   has already loaded them), so gpui-component's first theme pass does not
+   probe the platform default. `gpui_kit::init(cx)` runs next; the bootstrap
+   then restores the registry's real default light/dark theme configs and
+   re-applies the light one.
 2. `adopt_text_size(legacy_text_size)` and `adopt_palette(None)`, both reading
    the shared `~/.warp/ui.json`.
 3. `follow_palette`: installs the hook that re-runs `retheme` and refreshes

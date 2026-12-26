@@ -7,6 +7,7 @@
 use gpui::App;
 use std::rc::Rc;
 
+use crate::fonts;
 use crate::motion;
 use crate::scale::{adopt_palette, adopt_text_size, follow_palette, follow_ui_scale};
 
@@ -28,7 +29,11 @@ pub fn init(
     reduced: bool,
     retheme: impl Fn(&mut App) + 'static,
 ) {
+    let seeded_theme = seed_theme_fonts(cx);
     gpui_kit::init(cx);
+    if seeded_theme {
+        restore_default_theme_configs(cx);
+    }
     // the shared text size, seeded once from this app's old setting
     adopt_text_size(text_size);
     // the shared palette, before the first kit theme pass so the first frame
@@ -49,4 +54,50 @@ pub fn init(
     // the family motion setting, or the desktop's preference, applies before
     // the first frame
     motion::set_reduced(reduced || motion::system_prefers_reduced());
+}
+
+/// Name the bundled families on the component theme before gpui-kit's init
+/// runs. `gpui_component::init`'s first `Theme::change` probes the platform's
+/// default mono family (DejaVu Sans Mono on Linux) and a deliberately missing
+/// sentinel family; when the default is not installed GPUI logs warnings even
+/// though every suite app maps the theme to the bundled Inter/JetBrains Mono
+/// right after init. Seeding a theme makes that probe return early because
+/// the family it would probe is no longer the platform default. The bundled
+/// faces are loaded here too, so even an app whose retheme is a no-op can
+/// draw text in the seeded family.
+fn seed_theme_fonts(cx: &mut App) -> bool {
+    use gpui_kit::component::Theme;
+
+    if cx.has_global::<Theme>() {
+        return false;
+    }
+    fonts::resolve_fonts(cx);
+    let mut theme = Theme::default();
+    theme.font_family = gpui::SharedString::from(fonts::ui_font());
+    theme.mono_font_family = gpui::SharedString::from(fonts::code_font());
+    cx.set_global(theme);
+    true
+}
+
+/// The pre-seeded theme carries empty placeholder light/dark configs because
+/// the registry does not exist until gpui-component's init creates it. Once
+/// init has run, put the registry's real default configs back and re-apply
+/// the light one, leaving the component theme exactly where a normal init
+/// would have left it (apart from the already-seeded fonts).
+fn restore_default_theme_configs(cx: &mut App) {
+    use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+
+    let (light, dark) = {
+        let registry = ThemeRegistry::global(cx);
+        (
+            registry.default_light_theme().clone(),
+            registry.default_dark_theme().clone(),
+        )
+    };
+    {
+        let theme = Theme::global_mut(cx);
+        theme.light_theme = light;
+        theme.dark_theme = dark;
+    }
+    Theme::change(ThemeMode::Light, None, cx);
 }

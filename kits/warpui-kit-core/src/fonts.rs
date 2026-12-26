@@ -76,6 +76,9 @@ pub fn resolve_fonts(cx: &App) {
             tracing::warn!("bundled fonts failed to load: {err}");
         }
     });
+    if UI_FONT_RESOLVED.get().is_some() && CODE_FONT_RESOLVED.get().is_some() {
+        return;
+    }
     let installed = cx.text_system().all_font_names();
     let pick = |candidates: &[&str]| {
         candidates

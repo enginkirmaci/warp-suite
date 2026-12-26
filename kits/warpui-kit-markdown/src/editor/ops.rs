@@ -188,7 +188,10 @@ pub fn enter(text: &str, selection: Selection) -> Change {
 fn newline(text: &str, range: Range<usize>, line: &LiveLine) -> Change {
     let indent = leading_whitespace(&text[line.range.clone()]);
     let keep = indent.len().min(range.start - line.range.start);
-    let skip = text[range.end..line.range.end]
+    // A selection can span past this line; only spaces on the caret's own
+    // line are dropped, never bytes read backwards from a later line.
+    let scan_from = range.end.min(line.range.end);
+    let skip = text[scan_from..line.range.end]
         .bytes()
         .take_while(|&b| b == b' ')
         .count();
@@ -2133,6 +2136,18 @@ mod tests {
                 ("  para|", "  para\n  |"),
                 ("|- item", "\n|- item"),
                 ("-| item", "-\n|item"),
+            ],
+        );
+    }
+
+    #[test]
+    fn enter_replaces_a_multi_line_selection() {
+        check(
+            enter,
+            &[
+                ("|a\nb|", "\n|"),
+                ("a|b\nc|d", "a\n|d"),
+                ("  a|b\nc|d", "  a\n  |d"),
             ],
         );
     }
