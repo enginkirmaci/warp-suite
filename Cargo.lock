@@ -8709,7 +8709,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.226"
+version = "0.2.227"
 dependencies = [
  "anyhow",
  "gpui",
