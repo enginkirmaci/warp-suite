@@ -13,7 +13,9 @@
 //! requires. It deliberately has no activation/enabled field: activation is
 //! Station's setting, not installation state. A local source's recorded folder
 //! lets `packages on` reinstall a local plugin after `packages off`; removing
-//! an installed record never removes its known local source.
+//! an installed record never removes its known local source. Every record whose
+//! source is local must have a matching `local_sources` entry with the same
+//! source; `local_sources` may still hold entries without an installed record.
 //!
 //! # File contract
 //!
@@ -37,8 +39,9 @@
 //!   "unknown" entry. [`crate::config::Store::preserving_unknown`] is not used
 //!   here because its generic merge cannot tell an unknown entry in a record
 //!   map from a record the live build removed.
-//! - `schema_version` is written as [`SCHEMA_VERSION`] (1) on every save; a
-//!   file without it or with another version is refused.
+//! - `schema_version` is written as [`SCHEMA_VERSION`] (1) on every save. The
+//!   package registry owns this fixed version independently of the other
+//!   config stores; a file without it or with another version is refused.
 //!
 //! # Identity and sources
 //!
@@ -47,7 +50,9 @@
 //! `a-z`, `0-9`, single hyphens, no leading/trailing hyphen, at most 40
 //! characters). The reserved local-manifest id `pomodoro` is a valid registry
 //! reference (`plugin:pomodoro`): that rule belongs to local plugin manifests,
-//! not to package identity.
+//! not to package identity. The first-party `plugin:pomodoro` package itself
+//! uses a channel or suite source; a `local-plugin` source for that id is
+//! rejected, while `requires` references to `plugin:pomodoro` stay valid.
 //!
 //! [`PackageSource`] records the channel name or the path the package can be
 //! installed/reinstalled from. `local-build` installs only `app` packages and
@@ -107,13 +112,16 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::config::{self, Store};
+use crate::config;
 
 /// The package-registry schema this build reads and writes.
-pub const SCHEMA_VERSION: u32 = config::CURRENT_VERSION;
+pub const SCHEMA_VERSION: u32 = 1;
 
 /// The longest package-id slug, in ASCII bytes.
 const MAX_ID_LEN: usize = 40;
+
+/// The reserved first-party plugin id, which is not a local-plugin package.
+const RESERVED_LOCAL_PLUGIN_ID: &str = "pomodoro";
 
 const SLUG_RULE: &str = "id must be a lowercase slug (a-z, 0-9, single hyphens), \
     no leading or trailing hyphen, at most 40 characters";
@@ -504,6 +512,7 @@ impl PackageRecord {
         self.source
             .validate_for(self.kind)
             .with_context(|| format!("package `{}` source", self.id))?;
+        reject_local_plugin_source_for_first_party(&self.id, &self.source)?;
         let mut seen = BTreeSet::new();
         for requirement in &self.requires {
             if requirement == &self.id {
@@ -600,11 +609,16 @@ impl PackagesFile {
         source
             .validate_for(id.kind())
             .with_context(|| format!("known local source for `{id}`"))?;
+        reject_local_plugin_source_for_first_party(id, &source)?;
         self.local_sources.insert(id.clone(), source);
         Ok(())
     }
 
     /// Remove a known local source without touching any installed record.
+    ///
+    /// A record whose source still names this local source breaks the
+    /// package/local-source invariant; remove or re-source that record first,
+    /// or validation will reject the next save.
     pub fn remove_local_source(&mut self, id: &PackageId) -> Option<PackageSource> {
         self.local_sources.remove(id)
     }
@@ -616,6 +630,19 @@ impl PackagesFile {
                 bail!("package record `{}` is filed under `{id}`", record.id);
             }
             record.validate()?;
+            if record.source.is_local() {
+                match self.local_sources.get(id) {
+                    Some(known) if known == &record.source => {}
+                    Some(_) => bail!(
+                        "package `{}` local source does not match its known local source entry",
+                        record.id
+                    ),
+                    None => bail!(
+                        "package `{}` uses a local source with no known local source entry",
+                        record.id
+                    ),
+                }
+            }
         }
         for (id, source) in &self.local_sources {
             if !source.is_local() {
@@ -627,9 +654,29 @@ impl PackagesFile {
             source
                 .validate_for(id.kind)
                 .with_context(|| format!("known local source for `{id}`"))?;
+            reject_local_plugin_source_for_first_party(id, source)?;
         }
         Ok(())
     }
+}
+
+/// Reject a local-plugin source for the first-party `plugin:pomodoro` package.
+///
+/// `plugin:pomodoro` is delivered by channel or suite sources; a local
+/// `pomodoro` folder is reserved for local plugin manifests, not registry
+/// packages of that id. References to the id (for example in `requires`) stay
+/// valid.
+fn reject_local_plugin_source_for_first_party(
+    id: &PackageId,
+    source: &PackageSource,
+) -> anyhow::Result<()> {
+    if id.kind() == PackageKind::Plugin
+        && id.name() == RESERVED_LOCAL_PLUGIN_ID
+        && matches!(source, PackageSource::LocalPlugin { .. })
+    {
+        bail!("`{id}` is the first-party plugin and cannot use a `local-plugin` source");
+    }
+    Ok(())
 }
 
 /// The user's package registry file, `~/.warp/packages.json`.
@@ -704,22 +751,20 @@ impl PackageRegistry {
     }
 
     /// Read the current JSON body without its `schema_version`, after checking
-    /// the schema version. `None` means the file does not exist.
+    /// this registry's own [`SCHEMA_VERSION`]. `None` means the file does not
+    /// exist.
     fn read_document(&self) -> anyhow::Result<Option<Map<String, Value>>> {
-        // `Store<Value>` owns the version and JSON error semantics shared by
-        // every versioned suite document.
-        let store = Store::<Value>::new(self.path.clone());
-        let document = store
-            .load()
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("read package registry {}", self.path.display())));
+            }
+        };
+        let document = parse_versioned_document(&text, SCHEMA_VERSION)
             .with_context(|| format!("read package registry {}", self.path.display()))?;
-        match document {
-            Value::Null => Ok(None),
-            Value::Object(map) => Ok(Some(map)),
-            _ => bail!(
-                "package registry {} is not a JSON object",
-                self.path.display()
-            ),
-        }
+        Ok(Some(document))
     }
 
     fn parse_document(
@@ -790,6 +835,35 @@ fn with_registry_lock<T>(path: &Path, write: impl FnOnce() -> T) -> T {
         let _ = lock.unlock();
     }
     out
+}
+
+/// Parse one registry document at `supported` schema version, removing the
+/// reserved version key. The package registry owns its fixed version, so it
+/// checks that version here with the same corrupt, unversioned, older and
+/// newer behavior as the config stores.
+fn parse_versioned_document(
+    text: &str,
+    supported: u32,
+) -> Result<Map<String, Value>, config::Error> {
+    let mut value: Value = serde_json::from_str(text)?;
+    let object = value.as_object_mut().ok_or(config::Error::NotAnObject)?;
+    let found = match object.remove(config::VERSION_KEY) {
+        Some(version) => version.as_u64().ok_or(config::Error::Unversioned)?,
+        None => 0,
+    };
+    if found == 0 {
+        return Err(config::Error::Unversioned);
+    }
+    if found > u64::from(supported) {
+        return Err(config::Error::Newer { found, supported });
+    }
+    if found < u64::from(supported) {
+        return Err(config::Error::Older { found, supported });
+    }
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(config::Error::NotAnObject),
+    }
 }
 
 /// Carry unknown fields from the current document into its replacement while
@@ -1435,6 +1509,139 @@ mod tests {
     }
 
     #[test]
+    fn a_local_record_must_have_a_matching_known_local_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&dir);
+        let path = registry_file(&dir);
+        let folder = dir.path().join("my-plugin");
+        let plugin_id = id("plugin:focus-timer");
+        let plugin = local_plugin("plugin:focus-timer", &folder);
+
+        let mut valid = PackagesFile::default();
+        valid.insert(plugin).unwrap();
+        valid.validate().unwrap();
+        let mut document = serde_json::to_value(&valid).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .insert("schema_version".into(), json!(1));
+
+        // A record naming a local source without a known source entry is invalid.
+        let mut missing = document.clone();
+        missing["local_sources"] = json!({});
+        write_value(&path, &missing);
+        let err = format!("{:#}", registry.load().unwrap_err());
+        assert!(err.contains("local source"), "{err}");
+
+        // A known source with a different folder does not match either.
+        let mut mismatched = document;
+        mismatched["local_sources"]["plugin:focus-timer"]["folder"] = json!("plugins/elsewhere");
+        write_value(&path, &mismatched);
+        let err = format!("{:#}", registry.load().unwrap_err());
+        assert!(err.contains("local source"), "{err}");
+
+        // A known source may still exist without an installed record.
+        let mut source_only = PackagesFile::default();
+        source_only
+            .set_local_source(
+                &id("plugin:off-plugin"),
+                PackageSource::LocalPlugin {
+                    folder: "plugins/off".into(),
+                },
+            )
+            .unwrap();
+        source_only.validate().unwrap();
+        assert!(source_only.installed_packages().next().is_none());
+
+        // Dropping a source a record still needs is rejected by validation and
+        // by a write transaction.
+        let mut document = serde_json::to_value(&valid).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .insert("schema_version".into(), json!(1));
+        write_value(&path, &document);
+        let before = fs::read_to_string(&path).unwrap();
+        let result = registry.update(|file| {
+            file.remove_local_source(&plugin_id);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn first_party_pomodoro_plugin_rejects_a_local_plugin_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&dir);
+        let path = registry_file(&dir);
+        let pomodoro = id("plugin:pomodoro");
+        let folder = PathBuf::from("plugins/pomodoro");
+
+        let mut local = PackageRecord::new(
+            pomodoro.clone(),
+            "Pomodoro",
+            "1.0.0",
+            "linux-x64",
+            PackageSource::LocalPlugin {
+                folder: folder.clone(),
+            },
+        );
+        let mut file = PackagesFile::default();
+        let err = file.insert(local.clone()).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("first-party"), "{text}");
+        assert!(text.contains("local-plugin"), "{text}");
+        assert!(file.packages.is_empty());
+        assert!(file.local_sources.is_empty());
+
+        let err = file
+            .set_local_source(&pomodoro, PackageSource::LocalPlugin { folder })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("first-party"), "{err:#}");
+        assert!(file.local_sources.is_empty());
+
+        // Channel and suite sources stay valid for the first-party plugin.
+        local.source = PackageSource::Channel {
+            channel: "stable".into(),
+        };
+        file.insert(local.clone()).unwrap();
+        assert_eq!(file.installed(&pomodoro), Some(&local));
+        let mut suite = local.clone();
+        suite.source = PackageSource::Suite {
+            bundle: "bundle".into(),
+        };
+        let mut suite_file = PackagesFile::default();
+        suite_file.insert(suite.clone()).unwrap();
+        assert_eq!(suite_file.installed(&pomodoro), Some(&suite));
+
+        // A requires reference to plugin:pomodoro stays a valid canonical id.
+        let mut dependent =
+            local_plugin("plugin:focus-timer", &PathBuf::from("plugins/focus-timer"));
+        dependent.requires = vec![pomodoro.clone()];
+        let mut dependent_file = PackagesFile::default();
+        dependent_file.insert(dependent.clone()).unwrap();
+        assert_eq!(
+            dependent_file.installed(&id("plugin:focus-timer")),
+            Some(&dependent)
+        );
+
+        // A raw version-1 local_sources entry for plugin:pomodoro is rejected.
+        write_value(
+            &path,
+            &json!({
+                "schema_version": 1,
+                "packages": {},
+                "local_sources": {
+                    "plugin:pomodoro": {"kind": "local-plugin", "folder": "plugins/pomodoro"}
+                }
+            }),
+        );
+        let err = format!("{:#}", registry.load().unwrap_err());
+        assert!(err.contains("first-party"), "{err}");
+    }
+
+    #[test]
     fn local_sources_can_be_added_removed_and_are_validated() {
         let dir = tempfile::tempdir().unwrap();
         let registry = registry(&dir);
@@ -1672,6 +1879,187 @@ mod tests {
         assert_eq!(
             saved["packages"]["app:warp-notes"]["future_record_field"].as_str(),
             Some("kept")
+        );
+    }
+
+    #[test]
+    fn unknown_fields_inside_local_sources_are_carried_through_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&dir);
+        let path = registry_file(&dir);
+        let folder = dir.path().join("my-plugin");
+        let plugin_id = id("plugin:focus-timer");
+        let mut file = PackagesFile::default();
+        file.insert(local_plugin("plugin:focus-timer", &folder))
+            .unwrap();
+        registry.save(&file).unwrap();
+
+        let mut saved = saved_json(&path);
+        saved["local_sources"]["plugin:focus-timer"]["future_local_field"] = json!({"keep": true});
+        saved["packages"]["plugin:focus-timer"]["source"]["future_record_source_field"] = json!(9);
+        write_value(&path, &saved);
+
+        let updated = registry
+            .update(|file| {
+                let mut record = file.installed(&plugin_id).expect("record").clone();
+                record.version = "0.2.0".into();
+                file.insert(record)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            updated.installed(&plugin_id).expect("record").version,
+            "0.2.0"
+        );
+
+        let saved = saved_json(&path);
+        assert_eq!(
+            saved["local_sources"]["plugin:focus-timer"]["future_local_field"]["keep"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            saved["local_sources"]["plugin:focus-timer"]["kind"].as_str(),
+            Some("local-plugin")
+        );
+        assert_eq!(
+            saved["packages"]["plugin:focus-timer"]["source"]["future_record_source_field"]
+                .as_u64(),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn removing_a_local_source_with_unknown_fields_does_not_resurrect_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&dir);
+        let path = registry_file(&dir);
+        let plugin_id = id("plugin:focus-timer");
+        let mut file = PackagesFile::default();
+        file.set_local_source(
+            &plugin_id,
+            PackageSource::LocalPlugin {
+                folder: "plugins/focus-timer".into(),
+            },
+        )
+        .unwrap();
+        registry.save(&file).unwrap();
+
+        let mut saved = saved_json(&path);
+        saved["local_sources"]["plugin:focus-timer"]["future_local_field"] = json!("kept");
+        write_value(&path, &saved);
+
+        let updated = registry
+            .update(|file| {
+                file.remove_local_source(&plugin_id);
+                Ok(())
+            })
+            .unwrap();
+        assert!(updated.known_local_source(&plugin_id).is_none());
+        assert!(updated.known_local_sources().next().is_none());
+
+        let saved = saved_json(&path);
+        assert!(
+            saved["local_sources"].get("plugin:focus-timer").is_none(),
+            "a removed local source must not return as an unknown field: {saved}"
+        );
+        assert_eq!(saved["local_sources"], json!({}));
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_a_version_one_document_with_an_invalid_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry(&dir);
+        let path = registry_file(&dir);
+        let mut valid = PackagesFile::default();
+        valid.insert(app("app:warp-notes")).unwrap();
+        registry.save(&valid).unwrap();
+
+        let mut invalid = saved_json(&path);
+        invalid["packages"]["app:warp-notes"]["kind"] = json!("plugin");
+        write_value(&path, &invalid);
+        let original = fs::read_to_string(&path).unwrap();
+
+        let err = registry.save(&valid).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("validate package registry"), "{text}");
+        assert!(text.contains("kind"), "{text}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "an invalid existing registry is never overwritten"
+        );
+    }
+
+    #[test]
+    fn the_package_registry_owns_its_fixed_schema_version() {
+        assert_eq!(SCHEMA_VERSION, 1);
+
+        let parsed =
+            parse_versioned_document(r#"{"schema_version": 1, "packages": {}}"#, SCHEMA_VERSION)
+                .expect("current document");
+        assert!(parsed.contains_key("packages"));
+        assert!(
+            !parsed.contains_key(config::VERSION_KEY),
+            "the version key is removed from the body"
+        );
+
+        let newer =
+            parse_versioned_document(r#"{"schema_version": 2, "packages": {}}"#, SCHEMA_VERSION)
+                .expect_err("newer schema");
+        assert!(
+            matches!(
+                newer,
+                config::Error::Newer {
+                    found: 2,
+                    supported: 1
+                }
+            ),
+            "{newer}"
+        );
+
+        // Version 1 is the only current version, so older is exercised against
+        // a later supported version to keep the same older behavior covered.
+        let older = parse_versioned_document(r#"{"schema_version": 1, "packages": {}}"#, 2)
+            .expect_err("older schema");
+        assert!(
+            matches!(
+                older,
+                config::Error::Older {
+                    found: 1,
+                    supported: 2
+                }
+            ),
+            "{older}"
+        );
+
+        let unversioned = parse_versioned_document(r#"{"packages": {}}"#, SCHEMA_VERSION)
+            .expect_err("no version");
+        assert!(
+            matches!(unversioned, config::Error::Unversioned),
+            "{unversioned}"
+        );
+
+        let zero =
+            parse_versioned_document(r#"{"schema_version": 0, "packages": {}}"#, SCHEMA_VERSION)
+                .expect_err("zero version");
+        assert!(matches!(zero, config::Error::Unversioned), "{zero}");
+
+        let text_version =
+            parse_versioned_document(r#"{"schema_version": "1", "packages": {}}"#, SCHEMA_VERSION)
+                .expect_err("non-numeric version");
+        assert!(
+            matches!(text_version, config::Error::Unversioned),
+            "{text_version}"
+        );
+
+        let corrupt = parse_versioned_document("{", SCHEMA_VERSION).expect_err("corrupt json");
+        assert!(matches!(corrupt, config::Error::Json(_)), "{corrupt}");
+
+        let not_an_object =
+            parse_versioned_document("[]", SCHEMA_VERSION).expect_err("not an object");
+        assert!(
+            matches!(not_an_object, config::Error::NotAnObject),
+            "{not_an_object}"
         );
     }
 
