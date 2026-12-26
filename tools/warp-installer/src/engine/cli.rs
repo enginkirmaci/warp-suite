@@ -11,11 +11,12 @@ use super::channel::{self, PublishOptions, UpdateContext, UpdateOptions};
 use super::config::{Standalone, Suite, find_suite_root};
 use super::install;
 use super::package;
+use super::packages::{self, CatalogOptions, CatalogState};
 use super::running::{self, ClosePrompt};
 use super::setup::{self, SetupOptions};
 use super::suite;
 use super::support::{canonicalize, host_platform, write_text};
-use warpui_kit_platform::packages::PackageRegistry;
+use warpui_kit_platform::packages::{PackageKind, PackageRegistry};
 
 pub fn usage() -> &'static str {
     "\
@@ -66,6 +67,9 @@ Install
 Inspect
   status
         show configured channels and managed installs
+  packages list [--installed|--available] [--kind app|plugin] [--channel NAME]
+        list installed and available app and plugin packages from channels,
+        suite bundles, local builds and recorded local plugins
   version | --version
         print the delivery engine's version
 
@@ -81,6 +85,7 @@ Examples:
   warp-installer channel publish team --local  # Publish local builds without syncing or rebuilding.
   warp-installer update --channel team  # Install team artifacts that differ from the installed state.
   warp-installer build --changed --dry-run  # Report which apps would rebuild without starting a build.
+  warp-installer packages list --kind plugin  # Show plugin packages from every known source.
   warp-installer --version  # Print the delivery engine version.
 "
 }
@@ -100,6 +105,7 @@ pub fn run(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
         "install" => install_command(rest, registry_path),
         "uninstall" => uninstall_command(rest, registry_path),
         "status" => status_command(rest),
+        "packages" => packages_command(rest),
         "suite" => suite_command(rest),
         "kit" => kit_command(rest),
         "help" | "--help" | "-h" => {
@@ -986,6 +992,126 @@ fn status_command(args: &[String]) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn packages_command(args: &[String]) -> anyhow::Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print!("{}", usage());
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" => packages_list(rest),
+        "help" | "--help" | "-h" => {
+            println!("{}", usage());
+            Ok(())
+        }
+        other => bail!("unknown packages command `{other}`\n\n{}", usage()),
+    }
+}
+
+fn packages_list(rest: &[String]) -> anyhow::Result<()> {
+    let mut installed = false;
+    let mut available = false;
+    let mut kind = None;
+    let mut channel = None;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--installed" => installed = true,
+            "--available" => available = true,
+            "--kind" => {
+                let name = value(rest, &mut index, "--kind")?;
+                let Some(parsed) = PackageKind::parse(name) else {
+                    bail!("unknown kind `{name}` (expected app or plugin)");
+                };
+                kind = Some(parsed);
+            }
+            "--channel" => channel = Some(value(rest, &mut index, "--channel")?.to_string()),
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for packages list\n\n{}", usage()),
+        }
+        index += 1;
+    }
+    if installed && available {
+        bail!("pick --installed or --available, not both");
+    }
+    let state = if installed {
+        CatalogState::Installed
+    } else if available {
+        CatalogState::Available
+    } else {
+        CatalogState::All
+    };
+    let catalog = packages::catalog(&CatalogOptions {
+        channel,
+        kind,
+        state,
+    })?;
+    print_catalog(&catalog);
+    Ok(())
+}
+
+fn print_catalog(catalog: &packages::PackageCatalog) {
+    if catalog.packages.is_empty() {
+        println!("no packages");
+    }
+    for package in &catalog.packages {
+        let state = if package.installed {
+            "installed"
+        } else {
+            "not installed"
+        };
+        let sources = package
+            .sources
+            .iter()
+            .map(|source| catalog_source_label(source, &package.version))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let requires = if package.requires.is_empty() {
+            "-".to_string()
+        } else {
+            package
+                .requires
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "{state:<13} {}  kind={}  name=\"{}\"  version={}  platform={}  requires={}  sources={}",
+            package.id,
+            package.kind.as_str(),
+            package.name,
+            package.version,
+            package.platform,
+            requires,
+            sources
+        );
+    }
+    for issue in &catalog.issues {
+        println!("unavailable   {}: {}", issue.label(), issue.reason);
+    }
+}
+
+fn catalog_source_label(source: &packages::CatalogSource, entry_version: &str) -> String {
+    let mut label = source.label();
+    if source.version != entry_version {
+        label.push('@');
+        label.push_str(&source.version);
+    }
+    if !source.available {
+        label.push_str(" (unavailable");
+        if let Some(reason) = &source.unavailable_reason {
+            label.push_str(": ");
+            label.push_str(reason);
+        }
+        label.push(')');
+    }
+    label
 }
 
 fn suite_command(args: &[String]) -> anyhow::Result<()> {

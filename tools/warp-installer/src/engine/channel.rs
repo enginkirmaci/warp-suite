@@ -350,6 +350,14 @@ impl ChannelManifest {
     }
 }
 
+/// Read a channel's manifest from its configured branch without writing user
+/// configuration or publishing anything. `None` means the branch carries no
+/// `manifest.json` yet.
+pub fn read_manifest(config: &ChannelConfig) -> anyhow::Result<Option<ChannelManifest>> {
+    let remote = OpenChannel::open(config, true, false)?;
+    Ok(remote.manifest.clone())
+}
+
 /// The tag name for one artifact. The digest makes the tag unreachable from
 /// any other content, and the platform keeps Linux and Windows apart.
 pub fn artifact_tag(app: &str, platform: &str, digest: &str) -> String {

@@ -148,7 +148,7 @@ pub fn run_with_registry(registry_path: &Path, args: Vec<String>) -> anyhow::Res
         }
         "set" => set_from_cli(registry_path, &args[1..]),
         "setup" | "sync" | "build" | "channel" | "update" | "install" | "uninstall" | "status"
-        | "suite" | "kit" => engine::cli::run(&args, registry_path),
+        | "packages" | "suite" | "kit" => engine::cli::run(&args, registry_path),
         other => bail!("unknown command `{other}`\n\n{USAGE}"),
     }
 }
