@@ -30,7 +30,7 @@ use gpui_kit::base::input::{Copy, Cut, Paste, SelectAll};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::panic::Location;
@@ -113,7 +113,7 @@ enum TopMargin {
 pub(crate) type CodeOverlay = Rc<dyn Fn(&CodeBlock) -> Option<AnyElement>>;
 
 /// Extra rows a host appends to the read-only context menu, after the
-/// editor's Copy / Select all.
+/// editor's Copy / Copy as Markdown / Select all.
 pub(crate) type HostMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// The keycaps a read-only host wants printed beside the editor's Copy and
@@ -192,9 +192,9 @@ impl LiveEditor {
     /// rendering and links whose click follows them stay (a web page opens in
     /// the browser, a note target reaches the host). The surface takes no
     /// focus, so clicking it never steals the keyboard from a field; copy
-    /// goes through the context menu and through
-    /// [`read_only_selection_text`](super::read_only_selection_text) on the
-    /// host's Ctrl+C fallback.
+    /// goes through the context menu (plain Copy and Copy as Markdown) and
+    /// through [`read_only_selection_text`](super::read_only_selection_text)
+    /// on the host's Ctrl+C fallback.
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = Some(read_only);
         self
@@ -243,7 +243,8 @@ impl LiveEditor {
     }
 
     /// Append host rows to the read-only surface's context menu, after the
-    /// editor's Copy / Select all. The editor keeps the menu's focus,
+    /// editor's Copy / Copy as Markdown / Select all. The editor keeps the
+    /// menu's focus,
     /// dismissal and click-outside behaviour; the host only adds rows.
     pub fn host_menu(
         mut self,
@@ -330,6 +331,7 @@ impl RenderOnce for LiveEditor {
 
         let menu_focus = focus.clone();
         let menu_state = state.clone();
+        let markdown_state = state.clone();
         let find_bar = editor.find_bar().open.then(|| find_bar(&state, cx));
         let surface = div()
             .id(ElementId::View(state.entity_id()))
@@ -426,6 +428,7 @@ impl RenderOnce for LiveEditor {
                     .action_context(menu_focus.clone())
                     .menu("Cut", Box::new(Cut))
                     .menu("Copy", Box::new(Copy))
+                    .item(copy_as_markdown_item(markdown_state.clone()))
                     .menu("Paste", Box::new(Paste))
                     .separator()
                     .menu("Select all", Box::new(SelectAll))
@@ -508,6 +511,7 @@ impl LiveEditor {
 
         let menu_focus = focus.clone();
         let copy_focus = focus.clone();
+        let markdown_state = state.clone();
         let select_focus = focus.clone();
         let copy_key = menu_keys.copy.clone();
         let select_key = menu_keys.select_all.clone();
@@ -565,36 +569,29 @@ impl LiveEditor {
                 // A host that answers the key itself gets a keycap; the row
                 // dispatches to the same action the old rows did, after
                 // moving focus to the editor's anchor so the handler runs.
-                menu = match copy_key.clone() {
-                    Some(keys) => {
-                        let target = copy_focus.clone();
-                        menu.item(popup_menu_item(
-                            "Copy",
-                            Some(keys),
-                            false,
-                            move |_, window, cx| {
-                                target.focus(window, cx);
-                                window.dispatch_action(Box::new(Copy), cx);
-                            },
-                        ))
-                    }
-                    None => menu.menu("Copy", Box::new(Copy)),
-                };
-                menu = match select_key.clone() {
-                    Some(keys) => {
-                        let target = select_focus.clone();
-                        menu.item(popup_menu_item(
-                            "Select all",
-                            Some(keys),
-                            false,
-                            move |_, window, cx| {
-                                target.focus(window, cx);
-                                window.dispatch_action(Box::new(SelectAll), cx);
-                            },
-                        ))
-                    }
-                    None => menu.menu("Select all", Box::new(SelectAll)),
-                };
+                // Both rows use the shared item so the plain and Markdown
+                // commands look and read the same in either editor mode.
+                let copy_target = copy_focus.clone();
+                menu = menu.item(popup_menu_item(
+                    "Copy",
+                    copy_key.clone(),
+                    false,
+                    move |_, window, cx| {
+                        copy_target.focus(window, cx);
+                        window.dispatch_action(Box::new(Copy), cx);
+                    },
+                ));
+                menu = menu.item(copy_as_markdown_item(markdown_state.clone()));
+                let select_target = select_focus.clone();
+                menu = menu.item(popup_menu_item(
+                    "Select all",
+                    select_key.clone(),
+                    false,
+                    move |_, window, cx| {
+                        select_target.focus(window, cx);
+                        window.dispatch_action(Box::new(SelectAll), cx);
+                    },
+                ));
                 match &host_menu {
                     Some(host) => host(menu, window, cx),
                     None => menu,
@@ -602,6 +599,13 @@ impl LiveEditor {
             })
             .into_any_element()
     }
+}
+
+/// The source-preserving row that sits directly under Copy in both menus.
+fn copy_as_markdown_item(state: Entity<LiveEditorState>) -> PopupMenuItem {
+    popup_menu_item("Copy as Markdown", None, false, move |_, _, cx| {
+        state.update(cx, |editor, cx| editor.copy_as_markdown(cx));
+    })
 }
 
 /// One glyph button of the find bar.

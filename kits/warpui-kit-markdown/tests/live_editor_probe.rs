@@ -641,6 +641,113 @@ fn copy_without_a_selection_takes_the_whole_line(tcx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn copy_takes_plain_text_and_copy_as_markdown_takes_the_source(tcx: &mut TestAppContext) {
+    let source = "**bold** and [docs](https://e.co)";
+    let mut h = Harness::open(tcx, &format!("{source}¦"));
+    h.select(0..source.len());
+    h.cx.simulate_keystrokes("ctrl-c");
+    h.settle();
+    assert_eq!(
+        clipboard_text(&mut h),
+        "bold and docs",
+        "Ctrl+C renders the selection instead of pasting its Markdown"
+    );
+
+    open_context_menu(&mut h, 2);
+    let markdown_row =
+        h.cx.debug_bounds("menu-row-Copy as Markdown")
+            .expect("the Copy as Markdown row draws");
+    let copy_key =
+        h.cx.debug_bounds("kbd:ctrl-c")
+            .expect("the Copy row prints its key");
+    let paste_key =
+        h.cx.debug_bounds("kbd:ctrl-v")
+            .expect("the Paste row prints its key");
+    assert!(
+        markdown_row.center().y > copy_key.center().y,
+        "Copy as Markdown sits under Copy"
+    );
+    assert!(
+        markdown_row.center().y < paste_key.center().y,
+        "Copy as Markdown sits before Paste"
+    );
+    h.cx.simulate_click(markdown_row.center(), Modifiers::default());
+    h.settle();
+    assert!(
+        h.cx.debug_bounds("menu-row-Copy as Markdown").is_none(),
+        "Copy as Markdown dismisses the menu"
+    );
+    assert_eq!(
+        clipboard_text(&mut h),
+        source,
+        "Copy as Markdown keeps the source bytes"
+    );
+}
+
+#[gpui::test]
+fn copy_without_a_selection_takes_the_plain_form_of_the_whole_line(tcx: &mut TestAppContext) {
+    let mut h = Harness::open(tcx, "# Heading¦\n- item");
+    h.act(Copy);
+    assert_eq!(clipboard_text(&mut h), "Heading\n");
+}
+
+#[gpui::test]
+fn the_read_only_menu_copies_plain_text_and_markdown(tcx: &mut TestAppContext) {
+    let source = "# Title\n\n**bold** text";
+    let bold = 9..17;
+    let mut h = Harness::open_read_only(tcx, source);
+    h.select(bold.clone());
+    assert_eq!(
+        h.cx.read(read_only_selection_text).as_deref(),
+        Some("bold"),
+        "the host's Ctrl+C fallback asks for the plain form too"
+    );
+
+    open_context_menu(&mut h, bold.start);
+    let markdown_row =
+        h.cx.debug_bounds("menu-row-Copy as Markdown")
+            .expect("the read-only menu carries Copy as Markdown");
+    let copy_row =
+        h.cx.debug_bounds("menu-row-Copy")
+            .expect("the read-only menu carries Copy");
+    assert!(
+        markdown_row.center().y > copy_row.center().y,
+        "Copy as Markdown sits under Copy"
+    );
+    h.cx.simulate_click(copy_row.center(), Modifiers::default());
+    h.settle();
+    assert_eq!(clipboard_text(&mut h), "bold");
+
+    open_context_menu(&mut h, bold.start);
+    assert!(
+        h.cx.debug_bounds("menu-row-Copy as Markdown").is_some(),
+        "the row is still there"
+    );
+    h.cx.simulate_keystrokes("down");
+    h.cx.simulate_keystrokes("down");
+    h.cx.simulate_keystrokes("enter");
+    h.settle();
+    assert!(
+        h.cx.debug_bounds("menu-row-Copy as Markdown").is_none(),
+        "keyboard activation of Copy as Markdown dismisses the menu"
+    );
+    assert_eq!(clipboard_text(&mut h), "**bold**");
+}
+
+fn open_context_menu(h: &mut Harness, offset: usize) {
+    let at = h.point_of(offset);
+    h.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    h.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    h.settle();
+}
+
+fn clipboard_text(h: &mut Harness) -> String {
+    h.cx.read_from_clipboard()
+        .and_then(|item: ClipboardItem| item.text())
+        .unwrap_or_default()
+}
+
+#[gpui::test]
 fn find_selects_matches_and_replace_all_is_one_undo(tcx: &mut TestAppContext) {
     let mut h = Harness::open(tcx, "¦Foo foo\nFOO bar");
     h.act(Search);

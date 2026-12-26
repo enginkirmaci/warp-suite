@@ -15,6 +15,7 @@ use crate::live::{
     InlineObjectKind, LiveBlock, LiveBlockKind, LiveDocument, LiveLineKind, MarkdownLiveKind,
     Property, is_external_url, parse_document, toggle_task_at,
 };
+use crate::plain::plain_text_range;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter,
@@ -123,17 +124,19 @@ impl gpui::Global for ReadOnlySelection {}
 
 impl ReadOnlySelection {
     /// The selected text of the read-only editor that last held a selection,
-    /// or `None` when no editor does (nothing selected, or it went away).
-    pub fn selected_text(&self, cx: &App) -> Option<String> {
+    /// as a reader sees it with Markdown syntax removed; `None` when no editor
+    /// does (nothing selected, or it went away).
+    pub fn selected_plain_text(&self, cx: &App) -> Option<String> {
         let editor = self.editor.upgrade()?;
-        editor.read(cx).selected_text()
+        editor.read(cx).selected_plain_text()
     }
 }
 
-/// The selected text of the last read-only editor to hold a mouse selection.
+/// The selected text of the last read-only editor to hold a mouse selection,
+/// in the plain form a host's Ctrl+C fallback should put on the clipboard.
 pub fn read_only_selection_text(cx: &App) -> Option<String> {
     cx.try_global::<ReadOnlySelection>()
-        .and_then(|global| global.selected_text(cx))
+        .and_then(|global| global.selected_plain_text(cx))
 }
 
 pub(super) type PasteHandler = Rc<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
@@ -654,10 +657,20 @@ impl LiveEditorState {
         self.bounds.size.height.as_f32()
     }
 
-    /// The selected text, or `None` when the selection is empty.
+    /// The selected source text (Markdown included), or `None` when the
+    /// selection is empty. Copying uses [`Self::selected_plain_text`] instead;
+    /// this is the raw selection a host's Markdown-aware action wants.
     pub fn selected_text(&self) -> Option<String> {
         let range = self.selection.range();
         (!range.is_empty()).then(|| self.text[range].to_string())
+    }
+
+    /// The selected text as a reader sees it: Markdown syntax hidden, the
+    /// rendered text kept. `None` when the selection is empty, so a caller can
+    /// tell "nothing selected" from a selection that was only syntax.
+    pub fn selected_plain_text(&self) -> Option<String> {
+        let range = self.selection.range();
+        (!range.is_empty()).then(|| plain_text_range(&self.text, range))
     }
 
     /// The selected source range; empty when the selection is a bare caret.
@@ -2510,7 +2523,29 @@ impl LiveEditorState {
         (line.range.start..end, copied)
     }
 
+    /// What Copy puts on the clipboard: the selected plain text, or the
+    /// caret's whole line when nothing is selected, as before.
+    fn plain_copy_text(&self) -> String {
+        let selection = self.selection.range();
+        if !selection.is_empty() {
+            return plain_text_range(&self.text, selection);
+        }
+        let (range, _) = self.copy_range();
+        let mut plain = plain_text_range(&self.text, range.clone());
+        if !self.text[range].ends_with('\n') && !plain.ends_with('\n') {
+            plain.push('\n');
+        }
+        plain
+    }
+
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let copied = self.plain_copy_text();
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+    }
+
+    /// Put the selected source (or the caret's whole line) on the clipboard as
+    /// Markdown, the "Copy as Markdown" context-menu row.
+    pub(super) fn copy_as_markdown(&mut self, cx: &mut Context<Self>) {
         let (_, copied) = self.copy_range();
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
     }

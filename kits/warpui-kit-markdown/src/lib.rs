@@ -14,6 +14,9 @@
 //!   multi-byte character
 //! - [`highlighter`] — a highlighter for a kit code editor that maps those
 //!   spans onto text styles, fading source markers on lines the caret is not on
+//! - [`plain`] — what a reader sees without Markdown syntax:
+//!   [`plain_text`] and [`plain_text_range`] feed Copy and the read-only
+//!   host's Ctrl+C fallback, while "Copy as Markdown" keeps the source
 //! - [`editor::format`] — the formatting vocabulary shared by a host's toolbar
 //!   and the editor's keys: [`Format`], [`FormatState`] and
 //!   [`LiveEditorState::apply_format`], with
@@ -30,6 +33,7 @@ pub mod apply;
 pub mod editor;
 pub mod highlighter;
 pub mod live;
+pub mod plain;
 pub mod read_only;
 
 use std::cell::RefCell;
@@ -42,6 +46,7 @@ pub use editor::{
 };
 pub use highlighter::{LIVE_LANGUAGE, live_highlighter_factory};
 pub use live::{MarkdownLiveKind, MarkdownLiveSpan, parse, parse_document, toggle_task_at};
+pub use plain::{plain_text, plain_text_range};
 pub use read_only::{
     read_only_document, render_read_only_document, render_read_only_document_in_card,
 };
