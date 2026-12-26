@@ -2,15 +2,19 @@
 //! operation rebuilds an application.
 
 use anyhow::{Context, bail};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use warpui_kit_platform::packages::PackageId;
 
 use super::config::Suite;
 use super::facts;
 use super::git;
 use super::package;
-use super::support::{copy_file, copy_tree, digest_of_file, write_text};
+use super::support::{
+    copy_file, copy_tree, digest_of_file, relative_slash, walk_files, write_text,
+};
 
 #[derive(Clone, Debug)]
 pub struct AssembleOptions {
@@ -79,6 +83,8 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
 
     let mut linux_seen = false;
     let mut windows_seen = false;
+    let mut linux_packages = Vec::new();
+    let mut windows_packages = Vec::new();
     let tmp = tempfile::tempdir().context("create suite assembly temp directory")?;
     for app in &suite.apps {
         let artifact_dir = options.artifacts.join(&app.name);
@@ -92,6 +98,15 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
             let _ = fs::remove_dir_all(&unpack);
             package::extract_tar_gz(&tarball, &unpack)?;
             let payload = package::payload_root(&unpack)?;
+            let files = linux_payload_files(&payload)?;
+            let executable = linux_executable(app, &files);
+            linux_packages.push(bundle_package(
+                app,
+                "linux-x64",
+                files,
+                executable,
+                &options.version,
+            )?);
             for directory in ["bin", "applications", "icons", "share"] {
                 let source = payload.join(directory);
                 if source.is_dir() {
@@ -105,6 +120,15 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
             let destination = windows_bundle.join("apps").join(&app.name);
             let _ = fs::remove_dir_all(&destination);
             package::extract_zip(&zip, &destination)?;
+            let files = windows_payload_files(&destination, &app.name)?;
+            let executable = windows_executable(&destination, app);
+            windows_packages.push(bundle_package(
+                app,
+                "windows-x64",
+                files,
+                executable,
+                &options.version,
+            )?);
         }
         println!("assembled {} {}", app.name, app.pin.tag);
     }
@@ -137,6 +161,8 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
     }
     write_text(&linux_bundle.join("REVISIONS.txt"), &revisions)?;
 
+    let linux_index = finish_index(linux_packages, &["bin/warp-installer", "bin/warp-suite"])?;
+    package::save_index(&linux_bundle, &linux_index)?;
     let linux_tar = linux_root.join(format!("{bundle_name_linux}.tar.gz"));
     package::create_tar_gz(&linux_bundle, &bundle_name_linux, &linux_tar)?;
 
@@ -164,6 +190,8 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
             &windows_bundle.join("README.txt"),
         )?;
         write_text(&windows_bundle.join("REVISIONS.txt"), &revisions)?;
+        let windows_index = finish_index(windows_packages, &[])?;
+        package::save_index(&windows_bundle, &windows_index)?;
         let zip = windows_root.join(format!("{bundle_name_windows}.zip"));
         let temporary_zip = tmp.path().join("windows-suite.zip");
         // The Windows bundle carries its top-level directory, matching the
@@ -221,6 +249,154 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
         options.out.display()
     );
     Ok(())
+}
+
+fn linux_payload_files(payload: &Path) -> anyhow::Result<Vec<String>> {
+    let mut files = Vec::new();
+    let bin = payload.join("bin");
+    if bin.is_dir() {
+        for entry in fs::read_dir(&bin).with_context(|| format!("read {}", bin.display()))? {
+            let entry = entry?;
+            if entry.path().is_file() {
+                files.push(format!("bin/{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    for directory in ["applications", "icons", "share"] {
+        let source = payload.join(directory);
+        if source.is_dir() {
+            for relative in walk_files(&source, &[])? {
+                let inner = relative_slash(&source, &source.join(relative))?;
+                files.push(format!("{directory}/{inner}"));
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn linux_executable(app: &super::config::App, files: &[String]) -> Option<String> {
+    let bins = files
+        .iter()
+        .filter_map(|file| file.strip_prefix("bin/"))
+        .collect::<BTreeSet<_>>();
+    let candidates = [
+        app.manifest.gui_bin.as_deref(),
+        Some(app.package()),
+        Some(app.name.as_str()),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if bins.contains(candidate) {
+            return Some(format!("bin/{candidate}"));
+        }
+    }
+    // The build picks the first sorted binary when neither gui_bin nor the
+    // package name names one.
+    bins.into_iter().next().map(|bin| format!("bin/{bin}"))
+}
+
+fn windows_payload_files(destination: &Path, app_name: &str) -> anyhow::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for relative in walk_files(destination, &[])? {
+        let inner = relative_slash(destination, &destination.join(relative))?;
+        files.push(format!("apps/{app_name}/{inner}"));
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn windows_executable(destination: &Path, app: &super::config::App) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(gui) = app.manifest.gui_bin.as_deref() {
+        candidates.push(format!("{gui}.exe"));
+    }
+    candidates.push(format!("{}.exe", app.package()));
+    candidates.push(format!("{}.exe", app.name));
+    for candidate in candidates {
+        if destination.join(&candidate).is_file() {
+            return Some(format!("apps/{}/{candidate}", app.name));
+        }
+    }
+    let mut exes = fs::read_dir(destination)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.to_ascii_lowercase().ends_with(".exe").then_some(name)
+        })
+        .collect::<Vec<_>>();
+    exes.sort();
+    let executable = exes.into_iter().next()?;
+    Some(format!("apps/{}/{executable}", app.name))
+}
+
+fn bundle_package(
+    app: &super::config::App,
+    platform: &str,
+    files: Vec<String>,
+    executable: Option<String>,
+    suite_version: &str,
+) -> anyhow::Result<package::BundlePackage> {
+    let id = PackageId::app(app.app_id())
+        .with_context(|| format!("package id for app `{}`", app.name))?;
+    // The release is pinned by tag; a linked checkout may be ahead of it.
+    let tag = app.pin.tag.trim();
+    let tag_version = tag.strip_prefix('v').unwrap_or(tag);
+    let version = if !tag_version.is_empty() {
+        tag_version.to_string()
+    } else if let Some(version) = app
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+    {
+        version.to_string()
+    } else {
+        suite_version.to_string()
+    };
+    Ok(package::BundlePackage {
+        kind: id.kind(),
+        id,
+        name: app.display_name(),
+        version,
+        platform: platform.to_string(),
+        files,
+        requires: Vec::new(),
+        executable,
+    })
+}
+
+fn finish_index(
+    packages: Vec<package::BundlePackage>,
+    shared: &[&str],
+) -> anyhow::Result<package::BundlePackageIndex> {
+    let mut claims: BTreeMap<String, usize> = BTreeMap::new();
+    for package in &packages {
+        for file in &package.files {
+            *claims.entry(file.clone()).or_default() += 1;
+        }
+    }
+    let mut finalized = Vec::with_capacity(packages.len());
+    for mut package in packages {
+        // A file two packages ship, or a bundle file the installer owns, is
+        // shared and stays unowned so no package can remove it on its own.
+        package.files.retain(|file| {
+            !shared.contains(&file.as_str()) && claims.get(file.as_str()).copied() == Some(1)
+        });
+        package.files.sort();
+        if let Some(executable) = &package.executable
+            && !package.files.iter().any(|file| file == executable)
+        {
+            package.executable = None;
+        }
+        finalized.push(package);
+    }
+    finalized.sort_by(|left, right| left.id.cmp(&right.id));
+    let index = package::BundlePackageIndex::new(finalized);
+    index.validate()?;
+    Ok(index)
 }
 
 fn make_executable(path: &Path) -> anyhow::Result<()> {
@@ -399,6 +575,36 @@ mod tests {
         assert!(bundle.join("icons/hicolor/16x16/apps/app1.png").is_file());
         assert!(bundle.join("share/app1/data").is_file());
         assert!(bundle.join("bundle-install.sh").is_file());
+        let index: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(bundle.join("package-index.json")).expect("linux package index"),
+        )
+        .expect("linux package index json");
+        assert_eq!(index["schema_version"], 1);
+        let packages = index["packages"].as_array().expect("linux packages");
+        assert_eq!(packages.len(), 1, "{index}");
+        assert_eq!(packages[0]["id"], "app:app1");
+        assert_eq!(packages[0]["kind"], "app");
+        assert_eq!(packages[0]["name"], "App1");
+        assert_eq!(packages[0]["version"], "0.1.0");
+        assert_eq!(packages[0]["platform"], "linux-x64");
+        assert_eq!(packages[0]["executable"], "bin/app1");
+        assert_eq!(packages[0]["requires"], serde_json::json!([]));
+        let files = packages[0]["files"].as_array().expect("linux files");
+        let mut files: Vec<&str> = files
+            .iter()
+            .map(|file| file.as_str().expect("file string"))
+            .collect();
+        files.sort_unstable();
+        assert_eq!(
+            files,
+            [
+                "applications/app1.desktop",
+                "bin/app1",
+                "icons/hicolor/16x16/apps/app1.png",
+                "share/app1/data",
+            ],
+            "{index}"
+        );
         let revisions = fs::read_to_string(bundle.join("REVISIONS.txt")).expect("revisions");
         assert!(
             revisions.contains("suite 0.1.0 commit unknown channel dev"),
@@ -418,6 +624,27 @@ mod tests {
         assert!(win_bundle.join("apps/app1/app1.exe").is_file());
         assert!(win_bundle.join("install.cmd").is_file());
         assert!(win_bundle.join("README.txt").is_file());
+        let windows_index: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(win_bundle.join("package-index.json"))
+                .expect("windows package index"),
+        )
+        .expect("windows package index json");
+        assert_eq!(windows_index["schema_version"], 1);
+        let packages = windows_index["packages"]
+            .as_array()
+            .expect("windows packages");
+        assert_eq!(packages.len(), 1, "{windows_index}");
+        assert_eq!(packages[0]["id"], "app:app1");
+        assert_eq!(packages[0]["kind"], "app");
+        assert_eq!(packages[0]["name"], "App1");
+        assert_eq!(packages[0]["version"], "0.1.0");
+        assert_eq!(packages[0]["platform"], "windows-x64");
+        assert_eq!(packages[0]["executable"], "apps/app1/app1.exe");
+        assert_eq!(packages[0]["requires"], serde_json::json!([]));
+        assert_eq!(
+            packages[0]["files"],
+            serde_json::json!(["apps/app1/app1.exe"])
+        );
         assert!(
             !unpacked_win
                 .join("warp-suite-0.1.0-windows-x64.zip")
@@ -449,6 +676,79 @@ mod tests {
             sums.contains("helper/warp-installer-0.1.0-windows-x64.exe"),
             "{sums}"
         );
+    }
+
+    #[test]
+    fn assemble_leaves_files_claimed_by_two_apps_unowned() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("suite");
+        fs::create_dir_all(root.join("scripts/deploy")).expect("mkdir");
+        write(
+            &root.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n[kits]\ntag = \"kits-v0.1.0\"\n\
+             [apps.app1]\nrepo = \"example/app1\"\ntag = \"v0.1.0\"\n\
+             [apps.app2]\nrepo = \"example/app2\"\ntag = \"v0.2.0\"\n",
+        );
+        write(&root.join("scripts/deploy/bundle-install.sh"), "install");
+        let artifacts = tmp.path().join("artifacts");
+        for (app, version) in [("app1", "0.1.0"), ("app2", "0.2.0")] {
+            let payload = tmp.path().join(format!("{app}-payload"));
+            write(&payload.join(format!("bin/{app}")), "binary");
+            write(&payload.join("share/common/shared.txt"), "shared");
+            let app_dir = artifacts.join(app);
+            fs::create_dir_all(&app_dir).expect("mkdir");
+            package::create_tar_gz(
+                &payload,
+                &format!("{app}-{version}-linux"),
+                &app_dir.join(format!("{app}-{version}-linux.tar.gz")),
+            )
+            .expect("linux tar");
+        }
+        write(&artifacts.join("helper/warp-installer"), "linux helper");
+        let out = tmp.path().join("dist");
+        assemble(
+            &root,
+            &AssembleOptions {
+                version: "0.1.0".to_string(),
+                artifacts,
+                out: out.clone(),
+                helper_linux: None,
+                helper_windows: None,
+            },
+        )
+        .expect("assemble");
+        let unpacked = tmp.path().join("linux-unpacked");
+        package::extract_tar_gz(&out.join("linux/warp-suite-0.1.0-linux.tar.gz"), &unpacked)
+            .expect("extract");
+        let bundle = package::payload_root(&unpacked).expect("root");
+        assert!(bundle.join("share/common/shared.txt").is_file());
+        let index: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(bundle.join("package-index.json")).expect("package index"),
+        )
+        .expect("package index json");
+        let packages = index["packages"].as_array().expect("packages");
+        assert_eq!(packages.len(), 2, "{index}");
+        for package in packages {
+            let id = package["id"].as_str().expect("id");
+            let files = package["files"]
+                .as_array()
+                .expect("files")
+                .iter()
+                .map(|file| file.as_str().expect("file"))
+                .collect::<Vec<_>>();
+            let binary = format!("bin/{}", id.trim_start_matches("app:"));
+            assert!(files.contains(&binary.as_str()), "{id}: {files:?}");
+            assert!(
+                !files.contains(&"share/common/shared.txt"),
+                "{id}: {files:?}"
+            );
+            assert!(
+                !files.iter().any(|file| file.starts_with("bin/warp-")),
+                "{id}: {files:?}"
+            );
+        }
+        assert_eq!(packages[0]["version"], "0.1.0", "{index}");
+        assert_eq!(packages[1]["version"], "0.2.0", "{index}");
     }
 
     #[test]

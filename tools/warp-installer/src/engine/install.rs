@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{lock_registry, register_at, scan_bundle};
+use warpui_kit_platform::packages::{PackageId, PackageRecord, PackageRegistry, PackageSource};
 use warpui_kit_platform::{paths, registry};
 
 use super::config::{App, Suite};
@@ -100,6 +101,9 @@ pub struct BundleInstallState {
     pub files: Vec<PathBuf>,
     #[serde(default)]
     pub apps: BTreeMap<String, PathBuf>,
+    /// Package records this bundle registered, in canonical id order.
+    #[serde(default)]
+    pub packages: Vec<PackageId>,
 }
 
 fn bundle_schema() -> u32 {
@@ -113,6 +117,7 @@ impl Default for BundleInstallState {
             platform: String::new(),
             files: Vec::new(),
             apps: BTreeMap::new(),
+            packages: Vec::new(),
         }
     }
 }
@@ -954,10 +959,27 @@ pub fn install_bundle(
     bundle: &Path,
     roots: &InstallRoots,
     registry_path: &Path,
+    packages: &PackageRegistry,
     state_path: &Path,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<BundleInstallState> {
     let kind = detect_bundle(bundle)?;
+    let platform = match kind {
+        BundleKind::Linux => "linux-x64",
+        BundleKind::Windows => "windows-x64",
+    };
+    let index = package::load_index(bundle)?;
+    let plans = match &index {
+        Some(index) => {
+            // Refuse a corrupt registry before touching the installed bundle.
+            packages
+                .load()
+                .with_context(|| format!("read package registry {}", packages.path().display()))?;
+            Some(plan_bundle_packages(bundle, platform, index, roots)?)
+        }
+        None => None,
+    };
+    let source = canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
     let previous = if state_path.is_file() {
         Some(load_bundle_state(state_path)?)
     } else {
@@ -966,17 +988,210 @@ pub fn install_bundle(
     let mut targets = bundle_targets(&kind, bundle, roots)?;
     if let Some(previous) = &previous {
         targets.extend(previous.files.iter().cloned());
+        targets.extend(bundle_package_files(packages, &previous.packages)?);
     }
     running::close_running(&targets, close)?;
     if previous.is_some() {
-        uninstall_bundle_files(state_path, registry_path)?;
+        uninstall_bundle_files(state_path, registry_path, packages)?;
     }
-    let state = match kind {
-        BundleKind::Linux => install_linux_bundle(bundle, roots, registry_path)?,
+    let (mut state, shortcuts) = match kind {
+        BundleKind::Linux => (
+            install_linux_bundle(bundle, roots, registry_path)?,
+            BTreeMap::new(),
+        ),
         BundleKind::Windows => install_windows_bundle(bundle, roots, registry_path)?,
     };
+    let records = match plans {
+        Some(plans) => {
+            state.packages = plans.iter().map(|plan| plan.package.id.clone()).collect();
+            Some(
+                plans
+                    .into_iter()
+                    .map(|plan| bundle_package_record(plan, &source, &shortcuts, &state))
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            )
+        }
+        None => None,
+    };
     save_bundle_state(state_path, &state)?;
+    if let Some(records) = records
+        && !records.is_empty()
+    {
+        packages
+            .update(|file| {
+                for record in records {
+                    file.insert(record)?;
+                }
+                Ok(())
+            })
+            .with_context(|| {
+                format!("register bundle packages in {}", packages.path().display())
+            })?;
+    }
     Ok(state)
+}
+
+struct PlannedBundlePackage {
+    package: package::BundlePackage,
+    files: Vec<PathBuf>,
+    executable: Option<PathBuf>,
+}
+
+/// The installed destination of a bundle-relative file owned by a package.
+pub(super) fn bundle_destination(
+    platform: &str,
+    relative: &str,
+    roots: &InstallRoots,
+) -> anyhow::Result<PathBuf> {
+    match platform {
+        "linux-x64" => {
+            let (folder, rest) = relative.split_once('/').ok_or_else(|| {
+                anyhow::anyhow!("bundle path `{relative}` has no top-level folder")
+            })?;
+            match folder {
+                "bin" => Ok(roots.bin_root.join(rest)),
+                "applications" => Ok(roots.data_root.join("applications").join(rest)),
+                "icons" => Ok(roots.data_root.join("icons").join(rest)),
+                "share" => Ok(roots.data_root.join(rest)),
+                other => bail!(
+                    "package file `{relative}` is in unsupported Linux bundle folder `{other}`"
+                ),
+            }
+        }
+        "windows-x64" => {
+            let rest = relative.strip_prefix("apps/").ok_or_else(|| {
+                anyhow::anyhow!("package file `{relative}` is not under apps/ in a Windows bundle")
+            })?;
+            if rest.is_empty() {
+                bail!("package file `{relative}` has no path below apps/");
+            }
+            Ok(roots.windows_prefix.join(rest))
+        }
+        other => bail!("unsupported install platform `{other}`"),
+    }
+}
+
+fn plan_bundle_packages(
+    bundle: &Path,
+    platform: &str,
+    index: &package::BundlePackageIndex,
+    roots: &InstallRoots,
+) -> anyhow::Result<Vec<PlannedBundlePackage>> {
+    let mut plans = Vec::with_capacity(index.packages.len());
+    for package in &index.packages {
+        if package.platform != platform {
+            bail!(
+                "package `{}` in {} is for {}, but the bundle is {platform}",
+                package.id,
+                bundle.display(),
+                package.platform
+            );
+        }
+        let mut files = Vec::with_capacity(package.files.len());
+        for relative in &package.files {
+            let source = bundle.join(relative);
+            if !source.is_file() {
+                bail!(
+                    "package `{}` lists `{relative}`, which is missing from {}",
+                    package.id,
+                    bundle.display()
+                );
+            }
+            files.push(bundle_destination(platform, relative, roots)?);
+        }
+        files.sort();
+        files.dedup();
+        let executable = match &package.executable {
+            Some(relative) => {
+                let source = bundle.join(relative);
+                if !source.is_file() {
+                    bail!(
+                        "package `{}` executable `{relative}` is missing from {}",
+                        package.id,
+                        bundle.display()
+                    );
+                }
+                Some(bundle_destination(platform, relative, roots)?)
+            }
+            None => None,
+        };
+        plans.push(PlannedBundlePackage {
+            package: package.clone(),
+            files,
+            executable,
+        });
+    }
+    Ok(plans)
+}
+
+fn bundle_package_record(
+    plan: PlannedBundlePackage,
+    source: &Path,
+    shortcuts: &BTreeMap<String, PathBuf>,
+    state: &BundleInstallState,
+) -> anyhow::Result<PackageRecord> {
+    let PlannedBundlePackage {
+        package,
+        files,
+        executable,
+    } = plan;
+    let mut record = PackageRecord::new(
+        package.id,
+        package.name,
+        package.version,
+        package.platform,
+        PackageSource::Suite {
+            bundle: source.to_path_buf(),
+        },
+    );
+    record.files = files;
+    if let Some(executable) = executable {
+        for (app, installed) in &state.apps {
+            if installed == &executable
+                && let Some(shortcut) = shortcuts.get(app)
+            {
+                record.files.push(shortcut.clone());
+            }
+        }
+        record.executable = Some(executable);
+    }
+    record.files.sort();
+    record.files.dedup();
+    record.requires = package.requires;
+    for file in &record.files {
+        if !file.is_file() {
+            bail!(
+                "package `{}` file `{}` was not installed",
+                record.id,
+                file.display()
+            );
+        }
+    }
+    record
+        .validate()
+        .with_context(|| format!("package record `{}`", record.id))?;
+    Ok(record)
+}
+
+fn bundle_package_files(
+    packages: &PackageRegistry,
+    ids: &[PackageId],
+) -> anyhow::Result<Vec<PathBuf>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let file = packages
+        .load()
+        .with_context(|| format!("read package registry {}", packages.path().display()))?;
+    let mut files = BTreeSet::new();
+    for id in ids {
+        if let Some(record) = file.record(id)
+            && matches!(&record.source, PackageSource::Suite { .. })
+        {
+            files.extend(record.files.iter().cloned());
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 /// The executables an install of `bundle` is about to write, so a process
@@ -1098,7 +1313,7 @@ fn install_windows_bundle(
     bundle: &Path,
     roots: &InstallRoots,
     registry_path: &Path,
-) -> anyhow::Result<BundleInstallState> {
+) -> anyhow::Result<(BundleInstallState, BTreeMap<String, PathBuf>)> {
     let source_helper = ["warp-installer.exe", "warp-suite.exe"]
         .into_iter()
         .map(|name| bundle.join(name))
@@ -1148,19 +1363,24 @@ fn install_windows_bundle(
     }
     let scanned = scan_bundle(prefix);
     register_at(registry_path, &scanned, false)?;
+    let mut shortcuts = BTreeMap::new();
     for (app, executable) in &apps {
         if let Some(shortcut) =
             create_shortcut(&bundle_display_name(app), executable, &roots.appdata)
         {
+            shortcuts.insert(app.clone(), shortcut.clone());
             files.insert(shortcut);
         }
     }
-    Ok(BundleInstallState {
-        platform: "windows-x64".to_string(),
-        files: files.into_iter().collect(),
-        apps,
-        ..BundleInstallState::default()
-    })
+    Ok((
+        BundleInstallState {
+            platform: "windows-x64".to_string(),
+            files: files.into_iter().collect(),
+            apps,
+            ..BundleInstallState::default()
+        },
+        shortcuts,
+    ))
 }
 
 fn replace_directory(source: &Path, destination: &Path) -> anyhow::Result<()> {
@@ -1236,19 +1456,29 @@ fn bundle_display_name(app: &str) -> String {
 pub fn uninstall_bundle(
     state_path: &Path,
     registry_path: &Path,
+    packages: &PackageRegistry,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
-    running::close_running(&state.files, close)?;
-    uninstall_bundle_files(state_path, registry_path)
+    let mut targets = state.files.clone();
+    targets.extend(bundle_package_files(packages, &state.packages)?);
+    running::close_running(&targets, close)?;
+    uninstall_bundle_files(state_path, registry_path, packages)
 }
 
-fn uninstall_bundle_files(state_path: &Path, registry_path: &Path) -> anyhow::Result<usize> {
+fn uninstall_bundle_files(
+    state_path: &Path,
+    registry_path: &Path,
+    packages: &PackageRegistry,
+) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
+    let mut files = BTreeSet::new();
+    files.extend(state.files.iter().cloned());
+    files.extend(bundle_package_files(packages, &state.packages)?);
     let current = std::env::current_exe().ok();
     let mut removed = 0;
     let mut failures = Vec::new();
-    for path in &state.files {
+    for path in &files {
         if cfg!(windows) && current.as_deref().is_some_and(|exe| same_path(exe, path)) {
             eprintln!(
                 "note: the running helper cannot remove itself ({}); delete it after this command exits",
@@ -1292,6 +1522,22 @@ fn uninstall_bundle_files(state_path: &Path, registry_path: &Path) -> anyhow::Re
     }
     if changed {
         registry::write_at(registry_path, &file)?;
+    }
+    if !state.packages.is_empty() {
+        packages
+            .update(|file| {
+                for id in &state.packages {
+                    if let Some(record) = file.record(id)
+                        && matches!(&record.source, PackageSource::Suite { .. })
+                    {
+                        file.remove(id);
+                    }
+                }
+                Ok(())
+            })
+            .with_context(|| {
+                format!("remove bundle packages from {}", packages.path().display())
+            })?;
     }
     let _ = fs::remove_file(state_path);
     Ok(removed)
@@ -1661,11 +1907,13 @@ mod tests {
             appdata: tmp.path().join("appdata"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
+        let packages = PackageRegistry::at(tmp.path().join("registry/packages.json"));
         let state_path = tmp.path().join("bundle-state.json");
         let state = install_bundle(
             &bundle,
             &roots,
             &registry_path,
+            &packages,
             &state_path,
             &mut ClosePrompt::Yes,
         )
@@ -1683,8 +1931,13 @@ mod tests {
             .expect("desktop");
         assert!(!desktop.contains("__WARP_SUITE_BIN__"), "{desktop}");
         assert!(roots.data_root.join("warp-notes/data").is_file());
-        let removed = uninstall_bundle(&state_path, &registry_path, &mut ClosePrompt::Yes)
-            .expect("uninstall bundle");
+        let removed = uninstall_bundle(
+            &state_path,
+            &registry_path,
+            &packages,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("uninstall bundle");
         assert!(removed > 0);
         assert!(!roots.bin_root.join("warp-notes").exists());
         assert!(!state_path.exists());
@@ -1693,6 +1946,10 @@ mod tests {
                 .expect("registry")
                 .apps
                 .contains_key("warp-notes")
+        );
+        assert!(
+            !packages.path().exists(),
+            "a legacy bundle must not create or touch the package registry"
         );
     }
 
@@ -1731,11 +1988,13 @@ mod tests {
             appdata: tmp.path().join("appdata"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
+        let packages = PackageRegistry::at(tmp.path().join("registry/packages.json"));
         let state_path = tmp.path().join("bundle-state.json");
         let state = install_bundle(
             &bundle,
             &roots,
             &registry_path,
+            &packages,
             &state_path,
             &mut ClosePrompt::Yes,
         )
@@ -1755,12 +2014,18 @@ mod tests {
                 .apps
                 .contains_key("warp-notes")
         );
-        uninstall_bundle(&state_path, &registry_path, &mut ClosePrompt::Yes)
-            .expect("uninstall bundle");
+        uninstall_bundle(
+            &state_path,
+            &registry_path,
+            &packages,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("uninstall bundle");
         assert!(!app_dir.exists());
         assert!(!roots.windows_prefix.join("warp-installer.exe").exists());
         assert!(!roots.windows_prefix.join("warp-suite.exe").exists());
         assert!(!state_path.exists());
+        assert!(!packages.path().exists());
     }
 
     #[cfg(target_os = "linux")]

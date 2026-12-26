@@ -15,6 +15,7 @@ use super::running::{self, ClosePrompt};
 use super::setup::{self, SetupOptions};
 use super::suite;
 use super::support::{canonicalize, host_platform, write_text};
+use warpui_kit_platform::packages::PackageRegistry;
 
 pub fn usage() -> &'static str {
     "\
@@ -766,8 +767,13 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
         if all || !apps.is_empty() {
             bail!("pick --bundle, --all, or --app, not more than one");
         }
-        let removed =
-            install::uninstall_bundle(&install::bundle_state_file(), registry_path, &mut close)?;
+        let packages = PackageRegistry::open();
+        let removed = install::uninstall_bundle(
+            &install::bundle_state_file(),
+            registry_path,
+            &packages,
+            &mut close,
+        )?;
         println!("uninstalled bundle ({removed} files)");
         return Ok(());
     }
@@ -898,10 +904,12 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         );
     }
     let bundle = bundle.unwrap_or(std::env::current_dir().context("read current directory")?);
+    let packages = PackageRegistry::open();
     let state = install::install_bundle(
         &bundle,
         &install::InstallRoots::from_env(),
         registry_path,
+        &packages,
         &install::bundle_state_file(),
         &mut close,
     )?;

@@ -349,6 +349,8 @@ fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path();
+    let seeded_packages = r#"{"schema_version":1,"packages":{"app:warp-pomodoro":{"id":"app:warp-pomodoro","kind":"app","name":"Warp Pomodoro","version":"0.2.50","platform":"linux-x64","source":{"kind":"channel","channel":"stable"},"installed":true,"files":[],"executable":null,"install_dir":null,"requires":[]}},"local_sources":{}}"#;
+    write_file(&home.join(".warp/packages.json"), seeded_packages);
     let bundle = tmp.path().join("bundle");
     fs::create_dir_all(bundle.join("bin")).expect("mkdir");
     fs::create_dir_all(bundle.join("applications")).expect("mkdir");
@@ -392,6 +394,11 @@ fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
     assert!(home.join(".warp/bundle-install.json").is_file());
     let registry = fs::read_to_string(home.join(".warp/apps.json")).expect("registry");
     assert!(registry.contains("\"warp-notes\""), "{registry}");
+    assert_eq!(
+        fs::read_to_string(home.join(".warp/packages.json")).expect("packages registry"),
+        seeded_packages,
+        "a legacy index-less bundle must not require or rewrite the package registry"
+    );
 
     let uninstall = Command::new(binary())
         .args(["uninstall", "--bundle"])
@@ -408,6 +415,218 @@ fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
     assert!(!home.join(".warp/bundle-install.json").exists());
     let registry = fs::read_to_string(home.join(".warp/apps.json")).expect("registry");
     assert!(!registry.contains("\"warp-notes\""), "{registry}");
+    assert_eq!(
+        fs::read_to_string(home.join(".warp/packages.json")).expect("packages registry"),
+        seeded_packages,
+        "a legacy bundle uninstall must leave the package registry alone"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn indexed_bundle_registers_package_ownership_and_uninstall_clears_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(bundle.join("bin")).expect("mkdir");
+    fs::create_dir_all(bundle.join("applications")).expect("mkdir");
+    fs::create_dir_all(bundle.join("icons/hicolor/16x16/apps")).expect("mkdir");
+    fs::create_dir_all(bundle.join("share/warp-notes")).expect("mkdir");
+    fs::create_dir_all(bundle.join("share/shared")).expect("mkdir");
+    write_file(&bundle.join("bin/warp-installer"), "helper");
+    write_file(&bundle.join("bin/warp-notes"), "app");
+    for path in [
+        bundle.join("bin/warp-installer"),
+        bundle.join("bin/warp-notes"),
+    ] {
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod");
+    }
+    write_file(
+        &bundle.join("applications/warp-notes.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+    );
+    write_file(
+        &bundle.join("icons/hicolor/16x16/apps/warpnotes.png"),
+        "png",
+    );
+    write_file(&bundle.join("share/warp-notes/data"), "data");
+    write_file(&bundle.join("share/shared/common.txt"), "shared");
+    write_file(
+        &bundle.join("package-index.json"),
+        r#"{
+  "schema_version": 1,
+  "packages": [
+    {
+      "id": "app:warp-notes",
+      "kind": "app",
+      "name": "Warp Notes",
+      "version": "0.1.71",
+      "platform": "linux-x64",
+      "files": [
+        "applications/warp-notes.desktop",
+        "bin/warp-notes",
+        "icons/hicolor/16x16/apps/warpnotes.png",
+        "share/warp-notes/data"
+      ],
+      "requires": [],
+      "executable": "bin/warp-notes"
+    }
+  ]
+}"#,
+    );
+    let bin_root = home.join("custom-bin");
+    let data_root = home.join("custom-share");
+    write_file(&bin_root.join("user-tool"), "user file");
+    write_file(&data_root.join("user-data.txt"), "user file");
+
+    let install = Command::new(binary())
+        .args(["install", "--bundle"])
+        .arg(&bundle)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("WARP_SUITE_BIN", &bin_root)
+        .env("XDG_BIN_HOME", &bin_root)
+        .env("XDG_DATA_HOME", &data_root)
+        .env_remove("WARP_SUITE_PREFIX")
+        .output()
+        .expect("run install");
+    assert!(install.status.success(), "{}", text(&install));
+
+    let apps_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/apps.json")).expect("apps registry"),
+    )
+    .expect("apps json");
+    assert_eq!(
+        apps_json["apps"]["warp-notes"],
+        serde_json::json!(bin_root.join("warp-notes"))
+    );
+
+    let packages: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages registry"),
+    )
+    .expect("packages json");
+    assert_eq!(packages["schema_version"], 1);
+    let record = &packages["packages"]["app:warp-notes"];
+    assert_eq!(record["id"], "app:warp-notes", "{packages}");
+    assert_eq!(record["kind"], "app");
+    assert_eq!(record["name"], "Warp Notes");
+    assert_eq!(record["version"], "0.1.71");
+    assert_eq!(record["platform"], "linux-x64");
+    assert_eq!(record["installed"], true);
+    assert_eq!(record["requires"], serde_json::json!([]));
+    let canonical_bundle = fs::canonicalize(&bundle).expect("canonical bundle");
+    assert_eq!(record["source"]["kind"], "suite", "{packages}");
+    assert_eq!(
+        record["source"]["bundle"],
+        serde_json::json!(canonical_bundle)
+    );
+    assert_eq!(
+        record["executable"],
+        serde_json::json!(bin_root.join("warp-notes"))
+    );
+    let files = record["files"]
+        .as_array()
+        .expect("package files")
+        .iter()
+        .map(|file| file.as_str().expect("file string").to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected = [
+        bin_root.join("warp-notes"),
+        data_root.join("applications/warp-notes.desktop"),
+        data_root.join("icons/hicolor/16x16/apps/warpnotes.png"),
+        data_root.join("warp-notes/data"),
+    ]
+    .into_iter()
+    .map(|path| path.to_string_lossy().into_owned())
+    .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(files, expected, "{packages}");
+    assert!(
+        !files.contains(
+            &bin_root
+                .join("warp-installer")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "the shared helper must not be package-owned: {packages}"
+    );
+    assert!(
+        !files.contains(
+            &data_root
+                .join("shared/common.txt")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "the shared bundle file must not be package-owned: {packages}"
+    );
+    assert!(bin_root.join("warp-notes").is_file());
+    assert!(data_root.join("applications/warp-notes.desktop").is_file());
+    assert!(data_root.join("shared/common.txt").is_file());
+    let bundle_state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/bundle-install.json")).expect("bundle state"),
+    )
+    .expect("bundle state json");
+    let state_files = bundle_state["files"]
+        .as_array()
+        .expect("state files")
+        .iter()
+        .map(|file| file.as_str().expect("state file").to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        state_files.contains(
+            &data_root
+                .join("shared/common.txt")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "{bundle_state}"
+    );
+    assert!(
+        state_files.contains(
+            &bin_root
+                .join("warp-installer")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "{bundle_state}"
+    );
+
+    let uninstall = Command::new(binary())
+        .args(["uninstall", "--bundle"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("WARP_SUITE_BIN", &bin_root)
+        .env("XDG_BIN_HOME", &bin_root)
+        .env("XDG_DATA_HOME", &data_root)
+        .env_remove("WARP_SUITE_PREFIX")
+        .output()
+        .expect("run uninstall");
+    assert!(uninstall.status.success(), "{}", text(&uninstall));
+    assert!(!bin_root.join("warp-notes").exists());
+    assert!(!bin_root.join("warp-installer").exists());
+    assert!(!data_root.join("applications/warp-notes.desktop").exists());
+    assert!(!data_root.join("shared/common.txt").exists());
+    assert!(bin_root.join("user-tool").is_file(), "user files must stay");
+    assert!(
+        data_root.join("user-data.txt").is_file(),
+        "user files must stay"
+    );
+    assert!(!home.join(".warp/bundle-install.json").exists());
+    let apps_after = fs::read_to_string(home.join(".warp/apps.json")).expect("apps registry");
+    assert!(!apps_after.contains("\"warp-notes\""), "{apps_after}");
+    let packages_after: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages registry"),
+    )
+    .expect("packages json");
+    assert_eq!(
+        packages_after["packages"],
+        serde_json::json!({}),
+        "a bundle uninstall clears the bundle's package records"
+    );
 }
 
 #[test]
