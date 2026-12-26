@@ -119,6 +119,55 @@ The first publish after the kit-versioning migration rebuilds every app once:
 the kit manifests carry new versions. After that, an unchanged second publish
 does zero builds and zero uploads.
 
+## Plugin packages
+
+Plugin packages are configured beside the apps in
+[`suite.toml`](../../suite.toml):
+
+```toml
+[plugins.pomodoro]
+path = "plugins/pomodoro"
+requires = ["app:warp-pomodoro"]
+```
+
+Each `[plugins.<name>]` entry names exactly one source:
+
+- `path` is a package directory containing `plugin.json`, relative to the
+  suite checkout (or an absolute local directory). The first-party
+  `plugin:pomodoro` package is the manifest-only directory
+  `plugins/pomodoro`: it is app-backed, declares no executable, and relies on
+  Station's built-in Pomodoro adapter with `app:warp-pomodoro` as its package
+  dependency.
+- `repo` with `tag` pins a plugin repository whose checkout lives at
+  `plugins/<name>` in the suite checkout, mirroring an app pin's `apps/<name>`
+  checkout. Builds read that checkout; no clone happens during a build.
+
+`requires` repeats the canonical package ids in the package's `plugin.json`
+(order aside); the build refuses a missing, self-referential, duplicated or
+mismatched requirement, a duplicate plugin id, and any manifest or executable
+that fails the Station plugin-manifest rules.
+
+```sh
+warp-installer build                      # all apps and all configured plugins
+warp-installer build --plugin pomodoro    # one plugin, leaving apps alone
+warp-installer build --changed --dry-run  # report app and plugin rebuilds
+```
+
+Plugin packaging writes `dist/<platform>/plugins/<id>/`:
+
+- `<id>-<version>-linux.tar.gz` (top-level payload directory) or
+  `<id>-<version>-windows-x64.zip` (flat payload), with `plugin.json` at the
+  package root plus any assets and, for a standalone plugin, its executables;
+- the staged payload directory of the same base name beside the archive.
+
+`build --changed` records plugin fingerprints (keyed by suite entry name) in
+`.build/warp-suite-build.json`'s `plugins` map. A plugin fingerprint is a hash
+of the package contents and manifest metadata, the host platform and the
+plugin packaging version; unlike an app fingerprint it is not tied to a
+repository commit, so a commit elsewhere in the suite does not repackage an
+unchanged plugin. Reference builds still refuse a dirty package checkout
+unless `--allow-dirty` is passed.
+
 ## Version lines and who moves them
 
 `version.toml` holds three independent lines; `scripts/meta/version.py` is the

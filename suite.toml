@@ -43,3 +43,19 @@ tag = "v0.1.24"
 [apps.warp-scribe]
 repo = "enginkirmaci/warp-scribe"
 tag = "v0.1.72"
+
+# Plugin packages are built and packaged beside the apps.
+#
+# Each `[plugins.<name>]` entry names exactly one source and repeats the
+# package's dependency declaration:
+#   - `path` is a package directory containing plugin.json, relative to this
+#     suite checkout (or an absolute local directory);
+#   - `repo` + `tag` pins a plugin repository whose checkout lives at
+#     `plugins/<name>`, mirroring the `apps/<name>` checkout model.
+# `requires` must match the `requires` in the package's plugin.json. The
+# first-party Pomodoro plugin is app-backed: it ships only its manifest and
+# relies on Station's built-in adapter, with the `app:warp-pomodoro` package
+# installed as its dependency.
+[plugins.pomodoro]
+path = "plugins/pomodoro"
+requires = ["app:warp-pomodoro"]

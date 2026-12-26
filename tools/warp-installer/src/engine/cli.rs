@@ -12,6 +12,7 @@ use super::config::{Standalone, Suite, find_suite_root};
 use super::install;
 use super::package;
 use super::packages::{self, CatalogOptions, CatalogState};
+use super::plugins;
 use super::running::{self, ClosePrompt};
 use super::setup::{self, SetupOptions};
 use super::suite;
@@ -27,9 +28,10 @@ Develop
         clone missing app repositories, link them into apps/, and repair target and kit links
   sync [--root DIR] [--app NAME]... [--check] [--dry-run]
         fast-forward the suite checkout and linked app checkouts; --app narrows the run to apps
-  build [--root DIR] [--app NAME]... [--changed] [--dry-run] [--allow-dirty]
-        build apps and write their canonical payloads and platform packages;
-        --changed builds only apps whose fingerprint changed, --dry-run only reports
+  build [--root DIR] [--app NAME]... [--plugin NAME]... [--changed] [--dry-run] [--allow-dirty]
+        build apps and plugin packages and write their canonical payloads and platform packages;
+        --app/--plugin narrow the scope to those entries; --changed builds only packages whose
+        fingerprint changed, --dry-run only reports
 
 Release
   build --standalone [--root APP_DIR] [--allow-dirty]
@@ -250,6 +252,8 @@ struct BuildRecord {
     schema_version: u32,
     #[serde(default)]
     apps: BTreeMap<String, String>,
+    #[serde(default)]
+    plugins: BTreeMap<String, String>,
 }
 
 fn record_schema() -> u32 {
@@ -276,6 +280,7 @@ fn save_record(path: &Path, record: &BuildRecord) -> anyhow::Result<()> {
 fn build_command(args: &[String]) -> anyhow::Result<()> {
     let mut root = None;
     let mut apps = Vec::new();
+    let mut plugin_names = Vec::new();
     let mut standalone = false;
     let mut allow_dirty = false;
     let mut changed = false;
@@ -285,6 +290,7 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
         match args[index].as_str() {
             "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
             "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--plugin" => plugin_names.push(value(args, &mut index, "--plugin")?.to_string()),
             "--standalone" => standalone = true,
             "--allow-dirty" => allow_dirty = true,
             "--changed" => changed = true,
@@ -307,6 +313,9 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     if standalone {
         if !apps.is_empty() {
             bail!("--app cannot be combined with --standalone");
+        }
+        if !plugin_names.is_empty() {
+            bail!("--plugin cannot be combined with --standalone");
         }
         let root = root.unwrap_or(std::env::current_dir().context("read current directory")?);
         let app = Standalone::load(&root)?;
@@ -350,15 +359,35 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
 
     let root = suite_root(root.as_deref())?;
     let suite = Suite::load(&root)?;
-    let selected = suite.select(&apps)?;
+    // Without selectors every configured app and plugin is built. `--app`
+    // keeps the existing app-only scope; `--plugin` selects plugins alone
+    // (and rejects an unknown entry before any work starts). Both may be
+    // combined to build a chosen subset of each kind.
+    let build_apps = !apps.is_empty() || plugin_names.is_empty();
+    let build_plugins = !plugin_names.is_empty() || apps.is_empty();
+    let selected_apps = if build_apps {
+        suite.select(&apps)?
+    } else {
+        Vec::new()
+    };
+    let all_plugins = if build_plugins {
+        plugins::suite_plugins(&suite)?
+    } else {
+        Vec::new()
+    };
+    let selected_plugins = if plugin_names.is_empty() {
+        all_plugins.iter().collect::<Vec<_>>()
+    } else {
+        plugins::select_plugins(&all_plugins, &plugin_names)?
+    };
     let record_path = root.join(".build").join("warp-suite-build.json");
     let mut record = if changed {
         load_record(&record_path)
     } else {
         BuildRecord::default()
     };
-    let mut failed = Vec::new();
-    for app in selected {
+    let mut failed_apps = Vec::new();
+    for app in selected_apps {
         if !app.supports(platform) {
             println!("skip         {}: not built on {platform}", app.name);
             continue;
@@ -368,7 +397,7 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
                 Ok(fingerprint) => fingerprint,
                 Err(error) => {
                     println!("error        {}: {error:#}", app.name);
-                    failed.push(app.name.clone());
+                    failed_apps.push(app.name.clone());
                     continue;
                 }
             };
@@ -397,7 +426,55 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
             }
             Err(error) => {
                 println!("error        {}: {error:#}", app.name);
-                failed.push(app.name.clone());
+                failed_apps.push(app.name.clone());
+            }
+        }
+    }
+    let mut failed_plugins = Vec::new();
+    for plugin in selected_plugins {
+        if changed {
+            let fingerprint = match build::fingerprint_plugin(plugin) {
+                Ok(fingerprint) => fingerprint,
+                Err(error) => {
+                    println!("error        {}: {error:#}", plugin.id);
+                    failed_plugins.push(plugin.entry.clone());
+                    continue;
+                }
+            };
+            let archive = match build::plugin_archive_path(&root, plugin, platform) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    println!("error        {}: {error:#}", plugin.id);
+                    failed_plugins.push(plugin.entry.clone());
+                    continue;
+                }
+            };
+            if !fingerprint.dirty
+                && record.plugins.get(&plugin.entry) == Some(&fingerprint.value)
+                && archive.is_file()
+            {
+                println!("unchanged    {}", plugin.id);
+                continue;
+            }
+            if dry_run {
+                println!(
+                    "would build  {}: {}",
+                    plugin.id,
+                    short_commit(&fingerprint.commit)
+                );
+                continue;
+            }
+        }
+        match build::build_suite_plugin(&suite, plugin, &options) {
+            Ok(info) => {
+                print_plugin_package(&info);
+                record
+                    .plugins
+                    .insert(plugin.entry.clone(), info.fingerprint.clone());
+            }
+            Err(error) => {
+                println!("error        {}: {error:#}", plugin.id);
+                failed_plugins.push(plugin.entry.clone());
             }
         }
     }
@@ -405,12 +482,23 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
         record.schema_version = 1;
         save_record(&record_path, &record)?;
     }
-    if !failed.is_empty() {
-        bail!(
+    let mut failures = Vec::new();
+    if !failed_apps.is_empty() {
+        failures.push(format!(
             "{} app build(s) failed: {}",
-            failed.len(),
-            failed.join(", ")
-        );
+            failed_apps.len(),
+            failed_apps.join(", ")
+        ));
+    }
+    if !failed_plugins.is_empty() {
+        failures.push(format!(
+            "{} plugin build(s) failed: {}",
+            failed_plugins.len(),
+            failed_plugins.join(", ")
+        ));
+    }
+    if !failures.is_empty() {
+        bail!("{}", failures.join("; "));
     }
     Ok(())
 }
@@ -430,6 +518,27 @@ fn print_package(info: &build::PackageInfo) {
         "built        {}: {} [{}]",
         info.app_id, info.version, info.platform
     );
+    println!("  archive    {} ({})", info.archive.display(), info.digest);
+}
+
+fn print_plugin_package(info: &build::PluginPackageInfo) {
+    println!(
+        "built        {}: {} [{}]",
+        info.id, info.version, info.platform
+    );
+    let requires = if info.requires.is_empty() {
+        "-".to_string()
+    } else {
+        info.requires
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("  requires   {requires}");
+    if let Some(executable) = &info.executable {
+        println!("  executable {executable}");
+    }
     println!("  archive    {} ({})", info.archive.display(), info.digest);
 }
 

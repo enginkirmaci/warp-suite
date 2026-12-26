@@ -1,5 +1,6 @@
 //! The suite's configuration model: the pin table in warp-suite, the facts
-//! each app carries in its own repository, and the app checkout layout.
+//! each app carries in its own repository, and the app and plugin package
+//! source layout.
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::facts;
 use super::support::{canonicalize, host_platform};
+use warpui_kit_platform::packages::PackageId;
 
 pub const SUITE_FILE: &str = "suite.toml";
 
@@ -18,6 +20,10 @@ pub struct SuiteFile {
     pub kits: KitsSection,
     #[serde(default)]
     pub apps: BTreeMap<String, AppPin>,
+    /// Plugin packages configured beside the apps, keyed by the suite entry
+    /// name used by `build --plugin`.
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginPin>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -36,6 +42,34 @@ pub struct AppPin {
     pub repo: String,
     #[serde(default)]
     pub tag: String,
+}
+
+/// One first-party or suite-added plugin package entry (`[plugins.<name>]`).
+///
+/// A plugin entry names exactly one source:
+///
+/// - `path` is a package directory containing `plugin.json` and the package
+///   contents. A relative path resolves against the suite checkout (so
+///   `path = "plugins/pomodoro"` is the first-party package kept in this
+///   repository); an absolute path names a local package directory.
+/// - `repo` with `tag` pins a plugin package repository. Like an app pin, its
+///   checkout lives at `plugins/<entry name>` inside the suite checkout; the
+///   build reads the package from there. The tag is carried by the pin and the
+///   checkout provides the bytes (no clone happens during a build).
+///
+/// `requires` is the entry's dependency declaration and must match the
+/// canonical `requires` list in the package's `plugin.json`; build rejects a
+/// missing, self-referential, duplicated or mismatched requirement.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PluginPin {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub tag: String,
+    /// Canonical package ids the plugin requires, as declared for the suite.
+    pub requires: Vec<PackageId>,
 }
 
 /// The per-app facts read from the app checkout's `app.toml`.

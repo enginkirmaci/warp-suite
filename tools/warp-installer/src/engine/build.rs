@@ -14,10 +14,12 @@ use super::config::{App, AppConfig, Standalone, Suite};
 use super::facts::{self, BuildFacts};
 use super::git;
 use super::package;
+use super::plugins::{self, PluginManifest, SuitePlugin};
 use super::support::{
     self, copy_file, copy_tree, digest_of_file, host_platform, run_streaming, text_of, walk_files,
     write_text,
 };
+use warpui_kit_platform::packages::PackageId;
 
 /// Bump when the payload or package layout changes; it is part of every app
 /// fingerprint and forces a rebuild after a packaging change.
@@ -32,6 +34,11 @@ pub const FINGERPRINT_VERSION: &str = "warp-suite-packages-v2";
 /// payload that was built, not by the source tree that happens to be checked
 /// out now, so this identity cannot collide with a source-build fingerprint.
 pub const LOCAL_PUBLISH_FINGERPRINT: &str = "warp-suite-local-publish-v1";
+
+/// Bump when the plugin package layout or fingerprint inputs change. Plugins
+/// are content-addressed separately from app builds: an app commit or kit
+/// change must not make an unchanged plugin package look different.
+pub const PLUGIN_FINGERPRINT_VERSION: &str = "warp-suite-plugin-packages-v1";
 
 #[derive(Clone, Debug)]
 pub struct SourceFingerprint {
@@ -64,6 +71,51 @@ pub struct PackageInfo {
     pub gui_bin: String,
     pub fingerprint: String,
     pub kit: Option<String>,
+}
+
+/// One packaged plugin package: its identity and metadata, its platform
+/// archive and the fingerprint that produced it.
+///
+/// This is the build output Tasks 8 and 9 consume for channel publication and
+/// suite assembly. The archive itself is self-describing (`plugin.json` sits
+/// at the package root), while `requires`, `executable` and `window` are
+/// already parsed and validated here.
+#[derive(Clone, Debug)]
+pub struct PluginPackageInfo {
+    /// Canonical `plugin:<id>` identity.
+    pub id: PackageId,
+    /// The `[plugins.<name>]` suite entry that produced this package.
+    pub entry: String,
+    /// Display name from `plugin.json`.
+    pub name: String,
+    /// Package version from `plugin.json`.
+    pub version: String,
+    /// Platform this artifact was packaged for, e.g. `linux-x64`.
+    pub platform: String,
+    /// Archive format: `tar.gz` on Linux, `zip` on Windows.
+    pub format: String,
+    /// File name of the platform archive.
+    pub archive_name: String,
+    /// Absolute or suite-relative path of the archive.
+    pub archive: PathBuf,
+    /// Staged payload directory the archive was built from.
+    pub payload_dir: PathBuf,
+    /// Archive size in bytes.
+    pub size: u64,
+    /// `sha256:<hex>` digest of the archive.
+    pub digest: String,
+    /// Canonical package ids this plugin requires.
+    pub requires: Vec<PackageId>,
+    /// The current platform's executable path relative to the package, when
+    /// the plugin is standalone; `None` for an app-backed plugin.
+    pub executable: Option<String>,
+    /// Whether the plugin presents a window.
+    pub window: bool,
+    /// Content fingerprint recorded by changed-only builds.
+    pub fingerprint: String,
+    /// Commit of the package checkout, or `unknown` for an untracked
+    /// directory.
+    pub commit: String,
 }
 
 /// A staged payload that has not been archived. Local development installs use
@@ -763,6 +815,233 @@ fn build_app(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<PackageI
         fingerprint,
         kit,
     })
+}
+
+/// The directory a plugin package's platform payload and archive are written
+/// to: `dist/<platform>/plugins/<plugin-id>/`.
+pub fn plugin_dist_dir(root: &Path, plugin_id: &str, platform: &str) -> PathBuf {
+    root.join("dist")
+        .join(platform)
+        .join("plugins")
+        .join(plugin_id)
+}
+
+/// The archive path a build of `plugin` writes for `platform`.
+pub fn plugin_archive_path(
+    root: &Path,
+    plugin: &SuitePlugin,
+    platform: &str,
+) -> anyhow::Result<PathBuf> {
+    let archive_name = package::archive_name(plugin.id.name(), &plugin.manifest.version, platform)?;
+    Ok(plugin_dist_dir(root, plugin.id.name(), platform).join(archive_name))
+}
+
+/// The fingerprint used to decide whether a plugin package needs a new
+/// archive. Unlike an app build it is a hash of the package contents and
+/// manifest metadata, not of the repository commit: packaging copies files, so
+/// the bytes being packaged are exactly what can change. The platform and the
+/// plugin packaging version are inputs too, matching app fingerprints.
+pub fn fingerprint_plugin(plugin: &SuitePlugin) -> anyhow::Result<SourceFingerprint> {
+    let dir = support::canonicalize(plugin.dir()).unwrap_or_else(|_| plugin.dir().to_path_buf());
+    let commit = git::head(&dir).unwrap_or_else(|| "unknown".to_string());
+    let dirty = if git::is_repo(&dir) {
+        // Scope the status to the package directory so unrelated changes in a
+        // parent suite checkout do not mark every plugin dirty.
+        git::git_text_opt(
+            &dir,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                ".",
+            ],
+        )
+        .is_some()
+    } else {
+        false
+    };
+
+    let mut hasher = Sha256::new();
+    hash_text(&mut hasher, "version", PLUGIN_FINGERPRINT_VERSION);
+    hash_text(&mut hasher, "platform", host_platform());
+    hash_text(&mut hasher, "plugin-id", &plugin.id.to_string());
+    hash_text(&mut hasher, "plugin-version", &plugin.manifest.version);
+    hash_text(&mut hasher, "plugin-name", &plugin.manifest.name);
+    hash_text(
+        &mut hasher,
+        "plugin-description",
+        &plugin.manifest.description,
+    );
+    hash_text(
+        &mut hasher,
+        "plugin-window",
+        if plugin.manifest.window {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    let requires = plugin
+        .requires
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    hash_text(&mut hasher, "plugin-requires", &requires);
+    for (platform, path) in &plugin.manifest.executable {
+        hash_text(&mut hasher, &format!("plugin-executable-{platform}"), path);
+    }
+
+    let files = plugins::package_files(plugin.dir())?;
+    let listing = files
+        .iter()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    hash_text(&mut hasher, "plugin-files", &listing);
+    for relative in &files {
+        let path = plugin.dir().join(relative);
+        let label = format!(
+            "plugin-file:{}",
+            relative.to_string_lossy().replace('\\', "/")
+        );
+        hash_text(&mut hasher, &label, "");
+        hash_text(
+            &mut hasher,
+            "mode",
+            &format!("{:o}", plugin_file_mode(&path)),
+        );
+        hash_file(&mut hasher, &label, &path)?;
+    }
+
+    Ok(SourceFingerprint {
+        value: hex(hasher.finalize()),
+        commit,
+        dirty,
+    })
+}
+
+/// Package one configured plugin for the host platform.
+///
+/// The payload directory receives the package contents (`plugin.json`, assets
+/// and, for a standalone plugin, its executables), and the platform archive is
+/// written beside it under `dist/<platform>/plugins/<id>/`. An app-backed
+/// plugin is packaged as a manifest-only directory with no binary.
+pub fn build_suite_plugin(
+    suite: &Suite,
+    plugin: &SuitePlugin,
+    options: &BuildOptions,
+) -> anyhow::Result<PluginPackageInfo> {
+    let platform = host_platform();
+    // Re-read the package so a build never archives a directory whose manifest
+    // or executable changed after the suite was loaded.
+    let manifest = PluginManifest::from_package(plugin.dir())
+        .with_context(|| format!("plugin `{}` package {}", plugin.id, plugin.dir().display()))?;
+    if manifest != plugin.manifest {
+        bail!(
+            "plugin `{plugin_id}` changed after it was loaded; load the suite again before building",
+            plugin_id = plugin.id
+        );
+    }
+    validate_artifact_version(&plugin.id, &manifest.version)?;
+    let fingerprint = fingerprint_plugin(plugin)?;
+    if options.require_clean && fingerprint.dirty {
+        bail!(
+            "plugin `{}` has uncommitted or untracked files; commit or clean it before building a reference artifact",
+            plugin.id
+        );
+    }
+
+    let out_dir = plugin_dist_dir(&suite.root, plugin.id.name(), platform);
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+    let archive_name = package::archive_name(plugin.id.name(), &manifest.version, platform)?;
+    let payload_name = archive_name
+        .strip_suffix(".zip")
+        .or_else(|| archive_name.strip_suffix(".tar.gz"))
+        .unwrap_or(&archive_name)
+        .to_string();
+    let payload_dir = out_dir.join(&payload_name);
+    copy_plugin_package(plugin.dir(), &payload_dir)?;
+
+    let archive = out_dir.join(&archive_name);
+    if platform == "windows-x64" {
+        package::create_zip(&payload_dir, &archive)?;
+    } else {
+        package::create_tar_gz(&payload_dir, &payload_name, &archive)?;
+    }
+    let digest = digest_of_file(&archive)?;
+    let size = fs::metadata(&archive)
+        .with_context(|| format!("stat {}", archive.display()))?
+        .len();
+    let format = package::archive_format(platform)?.to_string();
+    let executable = manifest
+        .executable_for(executable_platform_key(platform))
+        .map(str::to_string);
+
+    Ok(PluginPackageInfo {
+        id: plugin.id.clone(),
+        entry: plugin.entry.clone(),
+        name: manifest.name,
+        version: manifest.version,
+        platform: platform.to_string(),
+        format,
+        archive_name,
+        archive,
+        payload_dir,
+        size,
+        digest,
+        requires: manifest.requires,
+        executable,
+        window: manifest.window,
+        fingerprint: fingerprint.value,
+        commit: fingerprint.commit,
+    })
+}
+
+fn copy_plugin_package(source_dir: &Path, payload_dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(payload_dir).with_context(|| format!("create {}", payload_dir.display()))?;
+    for relative in plugins::package_files(source_dir)? {
+        let source = source_dir.join(&relative);
+        let destination = payload_dir.join(&relative);
+        copy_file(&source, &destination)?;
+    }
+    Ok(())
+}
+
+fn plugin_file_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path)
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+            .unwrap_or(0o644)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0o644
+    }
+}
+
+fn executable_platform_key(platform: &str) -> &'static str {
+    if platform == "windows-x64" {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn validate_artifact_version(id: &PackageId, version: &str) -> anyhow::Result<()> {
+    if version.is_empty()
+        || version == "."
+        || version == ".."
+        || version.contains(['/', '\\', ':', '\0'])
+    {
+        bail!("plugin `{id}` version {version:?} cannot be used in an artifact name");
+    }
+    Ok(())
 }
 
 fn make_executable(path: &Path) -> anyhow::Result<()> {

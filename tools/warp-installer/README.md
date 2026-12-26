@@ -32,20 +32,24 @@ trees alone.
 
 ```sh
 warp-installer build --app warp-notes  # One app: payload and archive under dist/<platform>/<app>/.
+warp-installer build --plugin pomodoro  # One plugin package under dist/<platform>/plugins/<id>/.
 warp-installer build --changed --dry-run  # Report what would rebuild; build nothing.
-warp-installer build --changed  # Build only apps whose fingerprint changed.
+warp-installer build --changed  # Build only apps and plugins whose fingerprint changed.
 warp-installer build --standalone --root ../warp-notes  # One app's release asset, in its own repository.
 ```
 
-`build --changed` keeps one fingerprint per app in
-`.build/warp-suite-build.json` and skips an app whose fingerprint and archive
-already agree. The fingerprint covers the app commit and dirty state, the
+`build --changed` keeps one fingerprint per app and plugin in
+`.build/warp-suite-build.json` and skips a package whose fingerprint and
+archive already agree. An app fingerprint covers the app commit and dirty state, the
 workspace config with the suite version normalized out, the kit crates that app
 compiles (manifest versions included), the toolchain, `app.toml`, the platform
 and the engine's `FINGERPRINT_VERSION`. The suite's version line and
 `Cargo.lock` are deliberately not inputs, so a docs-only commit rebuilds
 nothing. `--dry-run` prints `would build` or `unchanged` without starting
-cargo.
+cargo. A plugin fingerprint covers the package contents and `plugin.json`
+metadata, the platform and the plugin packaging version instead of a
+repository commit; configured plugin sources live in `[plugins.<name>]` in
+`suite.toml` (see `docs/agents/delivery.md`).
 
 ## Local build and install
 
