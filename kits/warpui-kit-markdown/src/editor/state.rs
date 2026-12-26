@@ -389,6 +389,9 @@ pub struct LiveEditorState {
     top_margin_em: f32,
     placeholder: SharedString,
     base_dir: Option<PathBuf>,
+    /// The host's note store root: embeds named by file alone may live here
+    /// (for example an Obsidian vault's root attachments folder).
+    asset_root: Option<PathBuf>,
     paste_handler: Option<PasteHandler>,
     /// The host's replacement for the default browser hand-off on a web
     /// link click; `None` opens the URL through the platform.
@@ -490,6 +493,7 @@ impl LiveEditorState {
             top_margin_em: frame::DEFAULT_TOP_MARGIN_EM,
             placeholder: SharedString::default(),
             base_dir: None,
+            asset_root: None,
             paste_handler: None,
             open_url: None,
             notes: None,
@@ -562,6 +566,20 @@ impl LiveEditorState {
     pub fn set_base_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.base_dir != dir {
             self.base_dir = dir;
+            self.images.clear();
+            self.images_revision = u64::MAX;
+            self.frame_key = None;
+            cx.notify();
+        }
+    }
+
+    /// The host's note store root, an extra place embeds resolve under. A
+    /// `![[attachment.jpg]]` imported from a vault often lives at its root
+    /// rather than beside the note; the note's own folder and its `assets`
+    /// still win when both name the file.
+    pub fn set_asset_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.asset_root != root {
+            self.asset_root = root;
             self.images.clear();
             self.images_revision = u64::MAX;
             self.frame_key = None;
@@ -1201,7 +1219,11 @@ impl LiveEditorState {
         self.bounds = bounds;
         if self.images_revision != self.revision || self.images.pending() {
             let base_dir = self.base_dir.as_deref();
-            if self.images.refresh(&self.doc, base_dir, window, cx) {
+            let asset_root = self.asset_root.as_deref();
+            if self
+                .images
+                .refresh(&self.doc, base_dir, asset_root, window, cx)
+            {
                 self.views_revision = u64::MAX;
                 self.frame_key = None;
             }

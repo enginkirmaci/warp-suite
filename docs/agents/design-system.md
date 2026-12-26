@@ -598,9 +598,10 @@ Use the core helper for new code rather than adding another copy.
   is drawn by GPUI, so it matches the family on every platform. `copy_keys` is
   the key the host answers for the selection ("Ctrl C"), shown at the row's
   right edge — or `None` when the host binds none, so the row prints nothing.
-- **The markdown editor** (`warpui-kit-markdown`) owns its own menu (Cut / Copy
-  / Paste / Select all, then Bold / Italic / Link / Task / Delete line while
-  editing; Copy / Select all read-only). The editable rows are the editor's
+- **The markdown editor** (`warpui-kit-markdown`) owns its own menu (Cut /
+  Copy as text / Copy as Markdown / Paste / Select all, then Bold / Italic /
+  Link / Task / Delete line while editing; Copy as text / Copy as Markdown /
+  Select all read-only). The editable rows are the editor's
   own actions, so their keycaps come from its keybindings; a read-only host
   passes the copy keys it answers for through `LiveEditor::menu_keys`, since
   that surface takes no focus. Do not wrap a `LiveEditor` in `text_menu`; it
@@ -648,7 +649,8 @@ Two kinds of text. The line is what the surface *is*, not how long it is.
   The transcript's other content surfaces — assistant text, the user message,
   reasoning, and a question's text and resolution — use the read-only
   `LiveEditor`. The kit's `host_menu` hook appends an item's own actions after
-  Copy / Select all (the user message's Edit in input / Re-prompt / Fork), and
+  Copy as text / Copy as Markdown / Select all (the user message's Edit in
+  input / Re-prompt / Fork), and
   `LiveEditorState::apply_streamed` feeds a streaming surface while keeping
   the reader's selection and scroll (reasoning). The per-surface decisions
   live beside `text_view` in warp-agent's `src/ui/markdown.rs`.
@@ -667,14 +669,16 @@ Rules that follow:
   note's Copy menu, the user message's host menu and a streamed reasoning
   selection). "It was easier" is not a reason.
 - **The context menu belongs to the surface.** A `LiveEditor` owns its menu
-  (Cut/Copy/Paste/Select all while editing, Copy/Select all read-only); do not
-  wrap it in `text_menu`. A host appends its own rows to a read-only editor's
+  (Cut/Copy as text/Copy as Markdown/Paste/Select all while editing, Copy as
+  text/Copy as Markdown/Select all read-only); do not wrap it in `text_menu`.
+  A host appends its own rows to a read-only editor's
   menu through `LiveEditor::host_menu`. A `TextView` or diff body takes
   `text_menu::attach(…, text_menu::focus(cx), copy_keys)`. A label takes the
   row's action menu (pin, rename, delete), not a Copy menu.
 - **An item's own actions extend the text menu, they do not replace it.** A
-  chat bubble may add Edit/Reprompt/Fork, but Copy and Select all stay for a
-  selection inside it, and Ctrl/Cmd+C copies the selection.
+  chat bubble may add Edit/Reprompt/Fork, but Copy as text, Copy as Markdown
+  and Select all stay for a selection inside it, and Ctrl/Cmd+C copies the
+  selection as text.
 - **A one-line clamp is still content.** `max_lines(1)` is layout; a tool's
   output is content even when it is clamped. A tool's *title* is a label and
   stays plain text.

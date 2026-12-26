@@ -659,13 +659,13 @@ fn copy_takes_plain_text_and_copy_as_markdown_takes_the_source(tcx: &mut TestApp
             .expect("the Copy as Markdown row draws");
     let copy_key =
         h.cx.debug_bounds("kbd:ctrl-c")
-            .expect("the Copy row prints its key");
+            .expect("the Copy as text row prints its key");
     let paste_key =
         h.cx.debug_bounds("kbd:ctrl-v")
             .expect("the Paste row prints its key");
     assert!(
         markdown_row.center().y > copy_key.center().y,
-        "Copy as Markdown sits under Copy"
+        "Copy as Markdown sits under Copy as text"
     );
     assert!(
         markdown_row.center().y < paste_key.center().y,
@@ -708,11 +708,11 @@ fn the_read_only_menu_copies_plain_text_and_markdown(tcx: &mut TestAppContext) {
         h.cx.debug_bounds("menu-row-Copy as Markdown")
             .expect("the read-only menu carries Copy as Markdown");
     let copy_row =
-        h.cx.debug_bounds("menu-row-Copy")
-            .expect("the read-only menu carries Copy");
+        h.cx.debug_bounds("menu-row-Copy as text")
+            .expect("the read-only menu carries Copy as text");
     assert!(
         markdown_row.center().y > copy_row.center().y,
-        "Copy as Markdown sits under Copy"
+        "Copy as Markdown sits under Copy as text"
     );
     h.cx.simulate_click(copy_row.center(), Modifiers::default());
     h.settle();
@@ -1556,15 +1556,18 @@ fn the_read_only_menu_prints_only_the_hosts_keys(tcx: &mut TestAppContext) {
     );
     // the keyed row still dispatches the editor's own Copy action
     let copy =
-        h.cx.debug_bounds("menu-row-Copy")
-            .expect("the Copy row draws");
+        h.cx.debug_bounds("menu-row-Copy as text")
+            .expect("the Copy as text row draws");
     h.cx.simulate_click(copy.center(), Modifiers::default());
     h.settle();
     let copied =
         h.cx.read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default();
-    assert_eq!(copied, "alpha", "the keyed Copy row copies the selection");
+    assert_eq!(
+        copied, "alpha",
+        "the keyed Copy as text row copies the selection"
+    );
 }
 
 /// The find bar's own fields own the keyboard while it is open, and their

@@ -90,6 +90,7 @@ impl ImageStore {
         &mut self,
         doc: &LiveDocument,
         base_dir: Option<&Path>,
+        asset_root: Option<&Path>,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
@@ -103,7 +104,7 @@ impl ImageStore {
             if entries.contains_key(src) {
                 continue;
             }
-            let entry = self.load(src, base_dir, window, cx);
+            let entry = self.load(src, base_dir, asset_root, window, cx);
             changed |= self
                 .entries
                 .get(src)
@@ -118,13 +119,14 @@ impl ImageStore {
         &mut self,
         src: &str,
         base_dir: Option<&Path>,
+        asset_root: Option<&Path>,
         window: &mut Window,
         cx: &mut App,
     ) -> Entry {
         let resource: Resource = if src.starts_with("http://") || src.starts_with("https://") {
             Resource::Uri(src.to_string().into())
         } else {
-            match self.resolve(src, base_dir) {
+            match self.resolve(src, base_dir, asset_root) {
                 Some(path) => Resource::Path(Arc::from(path)),
                 None => return Entry::Missing,
             }
@@ -136,9 +138,15 @@ impl ImageStore {
         }
     }
 
-    /// `src` next to the note, or in its `assets` folder, the way embeds name
-    /// an attachment by file alone. Percent escapes are spaces and friends.
-    fn resolve(&mut self, src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+    /// `src` next to the note, in its `assets` folder, or under the host's
+    /// asset root, the way embeds name an attachment by file alone. Percent
+    /// escapes are spaces and friends.
+    fn resolve(
+        &mut self,
+        src: &str,
+        base_dir: Option<&Path>,
+        asset_root: Option<&Path>,
+    ) -> Option<PathBuf> {
         if let Some(found) = self.paths.get(src) {
             return found.clone();
         }
@@ -147,10 +155,15 @@ impl ImageStore {
         let candidates: Vec<PathBuf> = if plain.is_absolute() {
             vec![plain.to_path_buf()]
         } else {
-            match base_dir {
-                Some(base) => vec![base.join(plain), base.join("assets").join(plain)],
-                None => Vec::new(),
+            let mut candidates = Vec::new();
+            for root in [base_dir, asset_root].into_iter().flatten() {
+                for path in [root.join(plain), root.join("assets").join(plain)] {
+                    if !candidates.contains(&path) {
+                        candidates.push(path);
+                    }
+                }
             }
+            candidates
         };
         let found = candidates.into_iter().find(|path| path.is_file());
         self.paths.insert(src.to_string(), found.clone());
@@ -232,5 +245,41 @@ mod tests {
         assert_eq!(percent_decode("my%20file.png"), "my file.png");
         assert_eq!(percent_decode("100%.png"), "100%.png");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn an_embed_falls_back_to_the_hosts_asset_root() {
+        let scratch = std::env::temp_dir().join(format!(
+            "warpui-kit-markdown-images-{}-root",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let vault = scratch.join("vault");
+        let note_dir = vault.join("projects").join("warp-station");
+        std::fs::create_dir_all(note_dir.join("assets")).unwrap();
+        let root_image = vault.join("Pasted image 20261222145909.jpg");
+        std::fs::write(&root_image, b"not decoded here").unwrap();
+
+        let mut store = ImageStore::default();
+        assert_eq!(
+            store.resolve(
+                "Pasted image 20261222145909.jpg",
+                Some(&note_dir),
+                Some(&vault)
+            ),
+            Some(root_image),
+            "a bare embed at the vault root resolves when the host names the vault"
+        );
+
+        let beside_note = note_dir.join("beside.png");
+        std::fs::write(&beside_note, b"x").unwrap();
+        let mut store = ImageStore::default();
+        assert_eq!(
+            store.resolve("beside.png", Some(&note_dir), Some(&vault)),
+            Some(beside_note),
+            "the note's own folder still wins over the vault root"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

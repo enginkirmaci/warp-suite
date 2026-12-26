@@ -2636,6 +2636,15 @@ mod tests {
                 height: Some(50)
             }
         );
+        assert_eq!(
+            parse_document("![[Pasted image 20261222145909.jpg]]").lines[0].objects[0].kind,
+            InlineObjectKind::Image {
+                src: "Pasted image 20261222145909.jpg".into(),
+                width: None,
+                height: None
+            },
+            "an embed may name an attachment with spaces in it"
+        );
 
         assert_eq!(kind_at("a #tag b", 3), MarkdownLiveKind::Tag);
         assert_eq!(kind_at("#tag/sub-1", 9), MarkdownLiveKind::Tag);

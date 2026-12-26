@@ -113,10 +113,10 @@ enum TopMargin {
 pub(crate) type CodeOverlay = Rc<dyn Fn(&CodeBlock) -> Option<AnyElement>>;
 
 /// Extra rows a host appends to the read-only context menu, after the
-/// editor's Copy / Copy as Markdown / Select all.
+/// editor's Copy as text / Copy as Markdown / Select all.
 pub(crate) type HostMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
-/// The keycaps a read-only host wants printed beside the editor's Copy and
+/// The keycaps a read-only host wants printed beside the editor's Copy as text and
 /// Select all rows.
 ///
 /// The read-only surface takes no focus, so those keys belong to the host: it
@@ -192,7 +192,7 @@ impl LiveEditor {
     /// rendering and links whose click follows them stay (a web page opens in
     /// the browser, a note target reaches the host). The surface takes no
     /// focus, so clicking it never steals the keyboard from a field; copy
-    /// goes through the context menu (plain Copy and Copy as Markdown) and
+    /// goes through the context menu (Copy as text and Copy as Markdown) and
     /// through [`read_only_selection_text`](super::read_only_selection_text)
     /// on the host's Ctrl+C fallback.
     pub fn read_only(mut self, read_only: bool) -> Self {
@@ -243,7 +243,7 @@ impl LiveEditor {
     }
 
     /// Append host rows to the read-only surface's context menu, after the
-    /// editor's Copy / Copy as Markdown / Select all. The editor keeps the
+    /// editor's Copy as text / Copy as Markdown / Select all. The editor keeps the
     /// menu's focus,
     /// dismissal and click-outside behaviour; the host only adds rows.
     pub fn host_menu(
@@ -254,7 +254,7 @@ impl LiveEditor {
         self
     }
 
-    /// Print the host's keys beside the read-only menu's Copy and Select all
+    /// Print the host's keys beside the read-only menu's Copy as text and Select all
     /// rows. See [`MenuKeys`].
     pub fn menu_keys(mut self, keys: MenuKeys) -> Self {
         self.menu_keys = keys;
@@ -427,7 +427,7 @@ impl RenderOnce for LiveEditor {
                 let menu = menu
                     .action_context(menu_focus.clone())
                     .menu("Cut", Box::new(Cut))
-                    .menu("Copy", Box::new(Copy))
+                    .menu("Copy as text", Box::new(Copy))
                     .item(copy_as_markdown_item(markdown_state.clone()))
                     .menu("Paste", Box::new(Paste))
                     .separator()
@@ -573,7 +573,7 @@ impl LiveEditor {
                 // commands look and read the same in either editor mode.
                 let copy_target = copy_focus.clone();
                 menu = menu.item(popup_menu_item(
-                    "Copy",
+                    "Copy as text",
                     copy_key.clone(),
                     false,
                     move |_, window, cx| {
