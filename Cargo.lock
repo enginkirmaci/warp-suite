@@ -8404,7 +8404,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.154"
+version = "0.1.164"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8439,7 +8439,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent-core"
-version = "0.1.154"
+version = "0.1.164"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8460,12 +8460,13 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.189"
+version = "0.1.217"
 dependencies = [
  "anyhow",
  "gpui",
  "gpui-kit",
  "gpui_platform",
+ "libc",
  "rust-embed",
  "serde",
  "serde_json",
@@ -8482,7 +8483,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.189"
+version = "0.1.217"
 dependencies = [
  "serde",
  "serde_json",
@@ -8494,7 +8495,7 @@ dependencies = [
 
 [[package]]
 name = "warp-installer"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "dunce",
@@ -8625,7 +8626,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station"
-version = "0.1.180"
+version = "0.1.187"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8652,7 +8653,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.180"
+version = "0.1.187"
 dependencies = [
  "anyhow",
  "async-channel",
