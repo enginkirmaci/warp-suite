@@ -19,6 +19,7 @@ pub mod door;
 pub mod io;
 pub mod logging;
 pub mod notes;
+pub mod packages;
 pub mod paths;
 pub mod prompt_template;
 pub mod registry;
