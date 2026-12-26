@@ -15,6 +15,7 @@ use warpui_kit_platform::{paths, registry};
 use super::config::{App, Suite};
 use super::git::{remove_file_if_exists, short_head};
 use super::package;
+use super::running::{self, ClosePrompt};
 use super::support::{
     canonicalize, copy_file, copy_tree, host_platform, sha256_hex, walk_files, write_text,
 };
@@ -281,6 +282,21 @@ pub struct LocalInstallSummary {
     pub skipped: Vec<String>,
 }
 
+/// One local app that passed the skip and dry-run checks and will be installed
+/// after the running-process preflight.
+struct PlannedLocal {
+    app_name: String,
+    version: String,
+    payload_dir: PathBuf,
+    bins: Vec<String>,
+    gui_bin: String,
+    digest: String,
+    commit: String,
+    display_name: String,
+    previous: Option<InstalledApp>,
+    updating: bool,
+}
+
 pub(super) fn payload_bins(payload: &Path, platform: &str) -> anyhow::Result<Vec<String>> {
     let directory = if platform == "windows-x64" {
         payload.to_path_buf()
@@ -360,6 +376,9 @@ pub(super) fn payload_gui_bin(
 /// The local builds share the per-user installation and state with channel
 /// installs; their state entries carry `channel = "local"` so they are visible
 /// to `status` and removable with `uninstall --app`.
+///
+/// Running suite apps and their CLI companions are closed (after asking,
+/// unless `close` already approves) before any file is replaced.
 pub fn install_local(
     root: &Path,
     apps: &[String],
@@ -367,6 +386,7 @@ pub fn install_local(
     registry_path: &Path,
     roots: &InstallRoots,
     state_path: &Path,
+    close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<LocalInstallSummary> {
     let suite = Suite::load(root)?;
     let platform = host_platform();
@@ -376,6 +396,9 @@ pub fn install_local(
     let mut state = load_state(state_path)?;
     let mut summary = LocalInstallSummary::default();
     let mut available = 0usize;
+    let mut planned: Vec<PlannedLocal> = Vec::new();
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut refreshed: Vec<(String, InstalledApp)> = Vec::new();
 
     for app in selected {
         if !app.supports(platform) {
@@ -446,10 +469,9 @@ pub fn install_local(
                 && existing.commit != commit
                 && !dry_run
             {
-                let mut refreshed = existing.clone();
-                refreshed.commit = commit.clone();
-                state.apps.insert(app.name.clone(), refreshed);
-                save_state(state_path, &state)?;
+                let mut entry = existing.clone();
+                entry.commit = commit.clone();
+                refreshed.push((app.name.clone(), entry));
             }
             println!(
                 "skip         {}: already up to date at {} [local]",
@@ -470,36 +492,29 @@ pub fn install_local(
             continue;
         }
         let display_name = app.display_name();
-        let payload = PayloadInfo {
-            app_id: &app.name,
-            platform,
-            version: &version,
-            commit: &commit,
-            digest: &digest,
-            format,
-            bins: &bins,
-            gui_bin: &gui_bin,
-            display_name: &display_name,
-            channel: "local",
-        };
-        let mut installed = install_payload_dir(
-            &payload_dir,
-            &payload,
-            previous.as_ref(),
-            registry_path,
-            roots,
-        )
-        .with_context(|| format!("install {} from {}", app.name, payload_dir.display()))?;
-        installed.mode = "local".to_string();
-        state.apps.insert(app.name.clone(), installed);
-        save_state(state_path, &state)?;
-        if updating {
-            summary.updated.push(app.name.clone());
-            println!("updated      {}: {} [local]", app.name, version);
+        let target_dir = if platform == "windows-x64" {
+            roots.windows_prefix.join(&app.name)
         } else {
-            summary.installed.push(app.name.clone());
-            println!("installed    {}: {} [local]", app.name, version);
+            roots.bin_root.clone()
+        };
+        for bin in &bins {
+            targets.push(target_dir.join(bin));
         }
+        if let Some(previous) = &previous {
+            targets.extend(previous.files.iter().cloned());
+        }
+        planned.push(PlannedLocal {
+            app_name: app.name.clone(),
+            version: version.clone(),
+            payload_dir,
+            bins,
+            gui_bin,
+            digest,
+            commit,
+            display_name,
+            previous,
+            updating,
+        });
     }
 
     if available == 0 {
@@ -508,6 +523,55 @@ pub fn install_local(
              `warp-installer install --local --build` first",
             dist_root.display()
         );
+    }
+    if !planned.is_empty() {
+        running::close_running(&targets, close)?;
+    }
+    let mut state_changed = false;
+    for (name, installed) in refreshed {
+        state.apps.insert(name, installed);
+        state_changed = true;
+    }
+    if state_changed {
+        save_state(state_path, &state)?;
+    }
+    for step in planned {
+        let payload = PayloadInfo {
+            app_id: &step.app_name,
+            platform,
+            version: &step.version,
+            commit: &step.commit,
+            digest: &step.digest,
+            format: "dir",
+            bins: &step.bins,
+            gui_bin: &step.gui_bin,
+            display_name: &step.display_name,
+            channel: "local",
+        };
+        let mut installed = install_payload_dir(
+            &step.payload_dir,
+            &payload,
+            step.previous.as_ref(),
+            registry_path,
+            roots,
+        )
+        .with_context(|| {
+            format!(
+                "install {} from {}",
+                step.app_name,
+                step.payload_dir.display()
+            )
+        })?;
+        installed.mode = "local".to_string();
+        state.apps.insert(step.app_name.clone(), installed);
+        save_state(state_path, &state)?;
+        if step.updating {
+            summary.updated.push(step.app_name.clone());
+            println!("updated      {}: {} [local]", step.app_name, step.version);
+        } else {
+            summary.installed.push(step.app_name.clone());
+            println!("installed    {}: {} [local]", step.app_name, step.version);
+        }
     }
     Ok(summary)
 }
@@ -815,11 +879,15 @@ if (Test-Path $key) { \
 
 /// Remove one managed app and its recorded files. A registry entry is removed
 /// only when it still points at the executable this helper installed.
+/// Running processes from those files are closed after asking, unless `close`
+/// already approves.
 pub fn uninstall(
     app_id: &str,
     installed: &InstalledApp,
     registry_path: &Path,
+    close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<usize> {
+    running::close_running(&installed.files, close)?;
     let mut removed = 0;
     let mut failures = Vec::new();
     for path in &installed.files {
@@ -880,15 +948,28 @@ fn detect_bundle(bundle: &Path) -> anyhow::Result<BundleKind> {
 
 /// Install an extracted combined bundle. A previous combined install is
 /// removed first so that upgrades do not leave files behind.
+/// Running suite apps and CLIs from the old install or the new bundle are
+/// closed after asking, unless `close` already approves.
 pub fn install_bundle(
     bundle: &Path,
     roots: &InstallRoots,
     registry_path: &Path,
     state_path: &Path,
+    close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<BundleInstallState> {
     let kind = detect_bundle(bundle)?;
-    if state_path.is_file() {
-        uninstall_bundle(state_path, registry_path)?;
+    let previous = if state_path.is_file() {
+        Some(load_bundle_state(state_path)?)
+    } else {
+        None
+    };
+    let mut targets = bundle_targets(&kind, bundle, roots)?;
+    if let Some(previous) = &previous {
+        targets.extend(previous.files.iter().cloned());
+    }
+    running::close_running(&targets, close)?;
+    if previous.is_some() {
+        uninstall_bundle_files(state_path, registry_path)?;
     }
     let state = match kind {
         BundleKind::Linux => install_linux_bundle(bundle, roots, registry_path)?,
@@ -896,6 +977,41 @@ pub fn install_bundle(
     };
     save_bundle_state(state_path, &state)?;
     Ok(state)
+}
+
+/// The executables an install of `bundle` is about to write, so a process
+/// running from them can be closed first.
+fn bundle_targets(
+    kind: &BundleKind,
+    bundle: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    match kind {
+        BundleKind::Linux => {
+            let source_bin = bundle.join("bin");
+            for entry in fs::read_dir(&source_bin)
+                .with_context(|| format!("read {}", source_bin.display()))?
+            {
+                let entry = entry?;
+                if entry.path().is_file() {
+                    targets.push(roots.bin_root.join(entry.file_name()));
+                }
+            }
+        }
+        BundleKind::Windows => {
+            for relative in walk_files(&bundle.join("apps"), &[])? {
+                if relative
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                {
+                    targets.push(roots.windows_prefix.join(relative));
+                }
+            }
+        }
+    }
+    Ok(targets)
 }
 
 fn install_linux_bundle(
@@ -1115,7 +1231,19 @@ fn bundle_display_name(app: &str) -> String {
 /// Remove what `install_bundle` wrote. The helper executable currently running
 /// is left behind when it is one of the recorded files (Windows cannot unlink
 /// a running image).
-pub fn uninstall_bundle(state_path: &Path, registry_path: &Path) -> anyhow::Result<usize> {
+/// Running processes from the recorded files are closed after asking, unless
+/// `close` already approves.
+pub fn uninstall_bundle(
+    state_path: &Path,
+    registry_path: &Path,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<usize> {
+    let state = load_bundle_state(state_path)?;
+    running::close_running(&state.files, close)?;
+    uninstall_bundle_files(state_path, registry_path)
+}
+
+fn uninstall_bundle_files(state_path: &Path, registry_path: &Path) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
     let current = std::env::current_exe().ok();
     let mut removed = 0;
@@ -1241,7 +1369,13 @@ mod tests {
         save_state(&state_path, &applied).expect("save state");
         let reloaded = load_state(&state_path).expect("load state");
         assert_eq!(reloaded.apps.len(), 1);
-        let removed = uninstall("warp-demo", &installed, &registry_path).expect("uninstall");
+        let removed = uninstall(
+            "warp-demo",
+            &installed,
+            &registry_path,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("uninstall");
         assert!(removed > 0);
         assert!(!roots.bin_root.join("demo").exists());
         assert!(!roots.data_root.join("applications/demo.desktop").exists());
@@ -1298,6 +1432,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &mut ClosePrompt::Yes,
         )
         .expect("install local");
         assert_eq!(summary.installed, vec!["warp-demo"]);
@@ -1363,6 +1498,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &mut ClosePrompt::Yes,
         )
         .expect("install local payload");
         assert_eq!(summary.installed, vec!["warp-demo"]);
@@ -1386,6 +1522,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &mut ClosePrompt::Yes,
         )
         .expect("repeat local install");
         assert!(repeat.installed.is_empty(), "{repeat:?}");
@@ -1401,6 +1538,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &mut ClosePrompt::Yes,
         )
         .expect("changed local install");
         assert!(changed.installed.is_empty(), "{changed:?}");
@@ -1484,7 +1622,8 @@ mod tests {
             fs::read_to_string(app_dir.join("settings/seed")).expect("read"),
             "new seed"
         );
-        let _ = uninstall("warp-demo", &updated, &registry_path).expect("uninstall");
+        let _ = uninstall("warp-demo", &updated, &registry_path, &mut ClosePrompt::Yes)
+            .expect("uninstall");
         assert!(!app_dir.exists());
         assert!(
             !registry::read_at(&registry_path)
@@ -1523,8 +1662,14 @@ mod tests {
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let state_path = tmp.path().join("bundle-state.json");
-        let state =
-            install_bundle(&bundle, &roots, &registry_path, &state_path).expect("install bundle");
+        let state = install_bundle(
+            &bundle,
+            &roots,
+            &registry_path,
+            &state_path,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("install bundle");
         assert_eq!(state.platform, "linux-x64");
         assert_eq!(
             state.apps.get("warp-notes"),
@@ -1538,7 +1683,8 @@ mod tests {
             .expect("desktop");
         assert!(!desktop.contains("__WARP_SUITE_BIN__"), "{desktop}");
         assert!(roots.data_root.join("warp-notes/data").is_file());
-        let removed = uninstall_bundle(&state_path, &registry_path).expect("uninstall bundle");
+        let removed = uninstall_bundle(&state_path, &registry_path, &mut ClosePrompt::Yes)
+            .expect("uninstall bundle");
         assert!(removed > 0);
         assert!(!roots.bin_root.join("warp-notes").exists());
         assert!(!state_path.exists());
@@ -1586,8 +1732,14 @@ mod tests {
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let state_path = tmp.path().join("bundle-state.json");
-        let state =
-            install_bundle(&bundle, &roots, &registry_path, &state_path).expect("install bundle");
+        let state = install_bundle(
+            &bundle,
+            &roots,
+            &registry_path,
+            &state_path,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("install bundle");
         assert_eq!(state.platform, "windows-x64");
         let app_dir = roots.windows_prefix.join("warp-notes");
         assert_eq!(
@@ -1603,10 +1755,137 @@ mod tests {
                 .apps
                 .contains_key("warp-notes")
         );
-        uninstall_bundle(&state_path, &registry_path).expect("uninstall bundle");
+        uninstall_bundle(&state_path, &registry_path, &mut ClosePrompt::Yes)
+            .expect("uninstall bundle");
         assert!(!app_dir.exists());
         assert!(!roots.windows_prefix.join("warp-installer.exe").exists());
         assert!(!roots.windows_prefix.join("warp-suite.exe").exists());
         assert!(!state_path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_sleep(path: &Path) -> std::process::Child {
+        use std::process::{Command, Stdio};
+
+        for _ in 0..100 {
+            match Command::new(path)
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => return child,
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("spawn sleep: {error}"),
+            }
+        }
+        panic!("spawn sleep: executable stayed busy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_install_asks_before_closing_a_running_app() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("suite");
+        let app_dir = root.join("apps/warp-demo-running");
+        fs::create_dir_all(&app_dir).expect("mkdir app");
+        fs::write(
+            root.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n\
+             [apps.warp-demo-running]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
+        )
+        .expect("suite");
+        fs::write(
+            app_dir.join("app.toml"),
+            "[app]\npackage = \"warp-demo-running\"\ndisplay_name = \"Warp Demo Running\"\n",
+        )
+        .expect("app");
+        fs::write(app_dir.join("version.toml"), "version = \"0.1.0\"\n").expect("version");
+
+        let out_dir = root.join("dist/linux-x64/warp-demo-running");
+        let payload = out_dir.join("warp-demo-running-0.1.0-linux");
+        fs::create_dir_all(payload.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(payload.join("applications")).expect("mkdir applications");
+        fs::write(
+            payload.join("bin/warp-demo-running"),
+            "#!/bin/sh\necho demo\n",
+        )
+        .expect("binary");
+        fs::write(
+            payload.join("applications/warp-demo-running.desktop"),
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-demo-running\n",
+        )
+        .expect("desktop");
+        fs::write(payload.join("LICENSE"), "license").expect("license");
+
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let state_path = tmp.path().join("state.json");
+        let target = roots.bin_root.join("warp-demo-running");
+        fs::create_dir_all(&roots.bin_root).expect("mkdir bin root");
+        fs::copy("/bin/sleep", &target).expect("copy sleep");
+        let mut permissions = fs::metadata(&target).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&target, permissions).expect("chmod");
+        let before = fs::read(&target).expect("read running binary");
+        let mut child = spawn_sleep(&target);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running::find(std::slice::from_ref(&target)).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut decline = |_: &str| Ok(false);
+        let error = install_local(
+            &root,
+            &["warp-demo-running".to_string()],
+            false,
+            &registry_path,
+            &roots,
+            &state_path,
+            &mut ClosePrompt::Ask(&mut decline),
+        )
+        .expect_err("declined install");
+        assert!(error.to_string().contains("left running"), "{error}");
+        assert!(
+            !state_path.exists(),
+            "a declined install must not write state"
+        );
+        assert_eq!(
+            fs::read(&target).expect("read binary after decline"),
+            before,
+            "a declined install must not replace the running binary"
+        );
+
+        let mut approve = |_: &str| Ok(true);
+        let summary = install_local(
+            &root,
+            &["warp-demo-running".to_string()],
+            false,
+            &registry_path,
+            &roots,
+            &state_path,
+            &mut ClosePrompt::Ask(&mut approve),
+        )
+        .expect("approved install");
+        assert_eq!(summary.installed, vec!["warp-demo-running"]);
+        assert!(
+            !running::find(std::slice::from_ref(&target))
+                .iter()
+                .any(|process| process.pid == child.id()),
+            "the approved install must close the running process"
+        );
+        let _ = child.wait();
+        assert!(roots.bin_root.join("warp-demo-running").is_file());
     }
 }

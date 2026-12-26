@@ -11,6 +11,7 @@ use super::channel::{self, PublishOptions, UpdateContext, UpdateOptions};
 use super::config::{Standalone, Suite, find_suite_root};
 use super::install;
 use super::package;
+use super::running::{self, ClosePrompt};
 use super::setup::{self, SetupOptions};
 use super::suite;
 use super::support::{canonicalize, host_platform, write_text};
@@ -47,16 +48,19 @@ Publish
         --local publishes the payloads that local builds already produced under dist/
 
 Install
-  install [--bundle DIR]
+  install [--bundle DIR] [--yes]
         install an extracted combined suite bundle for the current user
-  install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run]
+  install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run] [--yes]
         install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
-  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run]
+  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run] [--yes]
         fetch only artifacts whose digest differs from the installed state and install them
-  uninstall [--app NAME]... | --all
+  uninstall [--app NAME]... | --all | --bundle [--yes]
         remove channel- or locally-installed apps and their recorded files
-  uninstall --bundle
-        remove the combined suite bundle installed by `install --bundle`
+
+  install, update and uninstall check for running suite apps and their CLI
+  companions before replacing or removing files. They list them and ask before
+  closing; --yes approves closing without asking. Without an interactive
+  terminal they refuse to continue while such processes run.
 
 Inspect
   status
@@ -134,6 +138,23 @@ fn prompt_stdin(question: &str) -> anyhow::Result<String> {
         .read_line(&mut line)
         .context("read channel repository")?;
     Ok(line.trim().to_string())
+}
+
+fn confirm_stdin(question: &str) -> anyhow::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "running suite apps or CLIs must be closed first, but stdin is not interactive; \
+             close them and retry, or pass --yes to let warp-installer close them"
+        );
+    }
+    print!("{question}");
+    std::io::stdout().flush().context("flush prompt")?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("read answer")?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
 }
 
 fn setup_command(args: &[String]) -> anyhow::Result<()> {
@@ -654,6 +675,7 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
     let mut only_missing = false;
     let mut adopt = false;
     let mut dry_run = false;
+    let mut yes = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -662,6 +684,7 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
             "--only-missing" => only_missing = true,
             "--adopt" => adopt = true,
             "--dry-run" => dry_run = true,
+            "--yes" | "-y" => yes = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -678,6 +701,12 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
     )?;
     let mut context = UpdateContext::from_env();
     context.registry_path = registry_path.to_path_buf();
+    let mut ask = |question: &str| confirm_stdin(question);
+    let mut close = if yes {
+        ClosePrompt::Yes
+    } else {
+        ClosePrompt::Ask(&mut ask)
+    };
     let summary = channel::update(
         &config,
         &name,
@@ -688,6 +717,7 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
             dry_run,
         },
         &context,
+        &mut close,
     )?;
     println!(
         "channel {name}: {} installed, {} updated, {} skipped, {} failed",
@@ -710,12 +740,14 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
     let mut apps = Vec::new();
     let mut all = false;
     let mut bundle = false;
+    let mut yes = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
             "--all" => all = true,
             "--bundle" => bundle = true,
+            "--yes" | "-y" => yes = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -724,11 +756,18 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
         }
         index += 1;
     }
+    let mut ask = |question: &str| confirm_stdin(question);
+    let mut close = if yes {
+        ClosePrompt::Yes
+    } else {
+        ClosePrompt::Ask(&mut ask)
+    };
     if bundle {
         if all || !apps.is_empty() {
             bail!("pick --bundle, --all, or --app, not more than one");
         }
-        let removed = install::uninstall_bundle(&install::bundle_state_file(), registry_path)?;
+        let removed =
+            install::uninstall_bundle(&install::bundle_state_file(), registry_path, &mut close)?;
         println!("uninstalled bundle ({removed} files)");
         return Ok(());
     }
@@ -750,11 +789,18 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
         }
         apps
     };
+    let mut targets = Vec::new();
+    for name in &names {
+        if let Some(installed) = state.apps.get(name) {
+            targets.extend(installed.files.iter().cloned());
+        }
+    }
+    running::close_running(&targets, &mut close)?;
     for name in names {
         let Some(installed) = state.apps.get(&name).cloned() else {
             continue;
         };
-        let removed = install::uninstall(&name, &installed, registry_path)?;
+        let removed = install::uninstall(&name, &installed, registry_path, &mut close)?;
         state.apps.remove(&name);
         install::save_state(&state_path, &state)?;
         println!("uninstalled  {name} ({removed} files)");
@@ -770,6 +816,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     let mut dry_run = false;
     let mut build_local = false;
     let mut allow_dirty = false;
+    let mut yes = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -782,6 +829,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             "--dry-run" => dry_run = true,
             "--build" => build_local = true,
             "--allow-dirty" => allow_dirty = true,
+            "--yes" | "-y" => yes = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(());
@@ -790,6 +838,12 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         }
         index += 1;
     }
+    let mut ask = |question: &str| confirm_stdin(question);
+    let mut close = if yes {
+        ClosePrompt::Yes
+    } else {
+        ClosePrompt::Ask(&mut ask)
+    };
     if local {
         if bundle.is_some() {
             bail!("pick --bundle or --local, not both");
@@ -820,6 +874,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             registry_path,
             &install::InstallRoots::from_env(),
             &install::state_file(),
+            &mut close,
         )?;
         println!(
             "local install: {} installed, {} updated, {} skipped",
@@ -848,6 +903,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         &install::InstallRoots::from_env(),
         registry_path,
         &install::bundle_state_file(),
+        &mut close,
     )?;
     println!(
         "installed bundle: {} files, {} app(s)",

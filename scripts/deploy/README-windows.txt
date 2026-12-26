@@ -43,6 +43,13 @@ folder and registers the installed apps in
 %USERPROFILE%\.warp\apps.json. The installed file list is kept in
 %USERPROFILE%\.warp\bundle-install.json. No administrator rights are needed.
 
+If suite apps or their console clients (`warp-agent-cli.exe`,
+`warp-flow-cli.exe`, `warp-scribe-cli.exe`, ...) are running from the files
+being replaced or removed, install, update and uninstall list them and ask
+before closing them. Answering no stops before anything is changed. Run the
+engine with `--yes` to let it close them without asking, which is also
+required when it runs without a console.
+
 Warp Scribe creates its own settings and history under
 %USERPROFILE%\.warp\scribe on first run. It never imports old omarchy-scribe
 data. The fcitx5 addon and Hyprland Right Alt snippet are Linux-only and are

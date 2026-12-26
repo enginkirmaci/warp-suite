@@ -1,7 +1,8 @@
 //! warpui-kit-platform: the platform plumbing the suite apps had each re-grown
 //! by hand — atomic file replace, file logging, the per-user layout, the
-//! notes store's shared read side, the warp-agent door's wire contract — plus,
-//! under the `assets` feature, the rust-embed-over-gpui-kit `AssetSource`.
+//! notes store's shared read side, the prompt-template registry/IO, the
+//! warp-agent door's wire contract — plus, under the `assets` feature, the
+//! rust-embed-over-gpui-kit `AssetSource`.
 //!
 //! Unlike the rest of the family this crate carries no design system; it
 //! exists so the per-app copies (which had already drifted in their error
@@ -19,6 +20,7 @@ pub mod io;
 pub mod logging;
 pub mod notes;
 pub mod paths;
+pub mod prompt_template;
 pub mod registry;
 pub mod sibling;
 

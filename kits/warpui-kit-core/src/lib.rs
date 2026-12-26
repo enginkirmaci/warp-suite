@@ -30,6 +30,9 @@
 //! - [`controls`] — the one button look, menu row, popover card and fold body
 //! - [`scroll`] — the wheel rule for a scroller nested in another one
 //! - [`field`] — the one text box: `.field`, `.area` and the `.kbd` chip
+//! - [`prompt_template`] — the shared prompt-template manager: rows, badges,
+//!   placeholder chips, the embedded editor and its Edit/Open/Reset/Save/Cancel
+//!   actions
 //! - [`media`] — attachment mime guesses and inline images from bytes
 //! - [`tooltip`] and [`tooltip_overlay`] — the two tooltip mechanisms
 //! - [`text_menu`] — the right-click Copy menu for selectable read-only text
@@ -54,6 +57,7 @@ pub mod media;
 pub mod motion;
 pub mod palette;
 pub mod pane_nav;
+pub mod prompt_template;
 pub mod pump;
 pub mod scale;
 pub mod scroll;

@@ -51,6 +51,26 @@ fn write_file(path: &Path, body: &str) {
     fs::write(path, body).expect("write");
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_sleep(path: &Path) -> std::process::Child {
+    for _ in 0..100 {
+        match Command::new(path)
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return child,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("spawn sleep: {error}"),
+        }
+    }
+    panic!("spawn sleep: executable stayed busy");
+}
+
 struct RepoFixture {
     seed: PathBuf,
     checkout: PathBuf,
@@ -418,6 +438,160 @@ fn install_local_build_flags_are_validated() {
         "{}",
         text(&outside)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_local_asks_before_closing_a_running_app() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("warp-suite");
+    let app = root.join("apps/warp-demo-cli");
+    write_file(
+        &root.join("suite.toml"),
+        "[suite]\nversion = \"0.1.0\"\n\n[apps.warp-demo-cli]\nrepo = \"https://invalid.invalid/demo.git\"\ntag = \"v0.1.0\"\n",
+    );
+    write_file(
+        &app.join("app.toml"),
+        "[app]\npackage = \"warp-demo-cli\"\ndisplay_name = \"Warp Demo CLI\"\n",
+    );
+    write_file(&app.join("version.toml"), "version = \"0.1.0\"\n");
+    let payload = root.join("dist/linux-x64/warp-demo-cli/warp-demo-cli-0.1.0-linux");
+    write_file(&payload.join("bin/warp-demo-cli"), "#!/bin/sh\necho demo\n");
+    write_file(
+        &payload.join("applications/warp-demo-cli.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-demo-cli\n",
+    );
+    write_file(&payload.join("LICENSE"), "license");
+
+    let bin_root = home.join("custom-bin");
+    let data_root = home.join("custom-share");
+    let running_dir = tmp.path().join("running");
+    fs::create_dir_all(&running_dir).expect("mkdir running");
+    let running = running_dir.join("warp-demo-cli");
+    fs::copy("/bin/sleep", &running).expect("copy sleep");
+    let mut permissions = fs::metadata(&running).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&running, permissions).expect("chmod");
+    let mut child = spawn_sleep(&running);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fs::read_link(format!("/proc/{}/exe", child.id())).is_err()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let install = |extra: &[&str]| {
+        let mut command = Command::new(binary());
+        command
+            .args(["install", "--local", "--root"])
+            .arg(&root)
+            .arg("--app")
+            .arg("warp-demo-cli")
+            .args(extra)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("WARP_SUITE_BIN", &bin_root)
+            .env("XDG_BIN_HOME", &bin_root)
+            .env("XDG_DATA_HOME", &data_root)
+            .env_remove("WARP_SUITE_PREFIX")
+            .output()
+            .expect("run install")
+    };
+
+    let declined = install(&[]);
+    let rendered = text(&declined);
+    assert!(!declined.status.success(), "{rendered}");
+    assert!(rendered.contains("running"), "{rendered}");
+    assert!(rendered.contains("--yes"), "{rendered}");
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "a declined install must not write state"
+    );
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_ok(),
+        "a declined install must leave the app running"
+    );
+
+    let approved = install(&["--yes"]);
+    let rendered = text(&approved);
+    assert!(approved.status.success(), "{rendered}");
+    assert!(bin_root.join("warp-demo-cli").is_file());
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_err(),
+        "the approved install must close the app"
+    );
+    let _ = child.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uninstall_asks_before_closing_a_running_cli() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let bin_root = home.join("custom-bin");
+    fs::create_dir_all(&bin_root).expect("mkdir bin root");
+    let target = bin_root.join("warp-demo-cli");
+    fs::copy("/bin/sleep", &target).expect("copy sleep");
+    let mut permissions = fs::metadata(&target).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&target, permissions).expect("chmod");
+    write_file(
+        &home.join(".warp/channel-state.json"),
+        &format!(
+            "{{\n  \"schema_version\": 1,\n  \"apps\": {{\n    \"warp-demo-cli\": {{\n      \"channel\": \"local\",\n      \"platform\": \"linux-x64\",\n      \"version\": \"0.1.0\",\n      \"commit\": \"abc\",\n      \"digest\": \"sha256:00\",\n      \"format\": \"dir\",\n      \"mode\": \"local\",\n      \"executable\": \"{}\",\n      \"files\": [\"{}\"]\n    }}\n  }}\n}}\n",
+            target.display(),
+            target.display()
+        ),
+    );
+    let mut child = spawn_sleep(&target);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fs::read_link(format!("/proc/{}/exe", child.id())).is_err()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let uninstall = |extra: &[&str]| {
+        let mut command = Command::new(binary());
+        command
+            .args(["uninstall", "--app", "warp-demo-cli"])
+            .args(extra)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("WARP_SUITE_BIN", &bin_root)
+            .env("XDG_BIN_HOME", &bin_root)
+            .env("XDG_DATA_HOME", home.join("custom-share"))
+            .env_remove("WARP_SUITE_PREFIX")
+            .output()
+            .expect("run uninstall")
+    };
+
+    let declined = uninstall(&[]);
+    let rendered = text(&declined);
+    assert!(!declined.status.success(), "{rendered}");
+    assert!(rendered.contains("running"), "{rendered}");
+    assert!(rendered.contains("--yes"), "{rendered}");
+    assert!(target.is_file(), "a declined uninstall must keep the files");
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_ok(),
+        "a declined uninstall must leave the CLI running"
+    );
+
+    let approved = uninstall(&["--yes"]);
+    let rendered = text(&approved);
+    assert!(approved.status.success(), "{rendered}");
+    assert!(!target.exists());
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_err(),
+        "the approved uninstall must close the CLI"
+    );
+    let _ = child.wait();
 }
 
 #[test]

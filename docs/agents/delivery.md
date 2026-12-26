@@ -157,6 +157,12 @@ version that crept back into the root `Cargo.toml`.
 - **One install mode at a time.** A combined bundle and `install --local`
   cannot coexist; uninstall the bundle (`uninstall --bundle`) or the local app
   first.
+- **Running suite apps are closed only with approval.** Before `install`,
+  `update` or `uninstall` replaces or removes files, it lists any suite apps
+  and CLI companions (`warp-agent-cli`, `warp-flow-cli`, `warp-scribe-cli`, …)
+  running from them and asks before closing them. `--yes` approves closing
+  without the question; without an interactive terminal the command refuses to
+  continue while they run. `--dry-run` never closes anything.
 - **Do not replace `sync` with `git pull`.** `sync` is the only checkout
   update that refuses to lose local work, and `setup` is the only command that
   clones a missing app.
@@ -175,6 +181,7 @@ version that crept back into the root `Cargo.toml`.
 | `channel … only accepts …` | `warp-installer channel set <name> <repo> --platform <host>` on a matching host, or run it there |
 | `artifact digest mismatch` | do not install; the manifest and the tag disagree, report it |
 | `no channel configured` | `warp-installer channel set <name> <repo> --default` once |
+| `left running: …` or `stdin is not interactive` | close the listed apps/CLIs and retry, or pass `--yes` so the engine closes them |
 | `channel publish` fails with `unable to access 'https://github.com/...'` | it synced app checkouts first; use `--local` to publish existing dist payloads, or `--no-sync` to build the current clean checkouts without fetching |
 
 ## Where the rest lives

@@ -14,6 +14,7 @@ use super::config::{App, Suite};
 use super::git;
 use super::install::{self, InstallRoots};
 use super::package;
+use super::running::{self, ClosePrompt};
 use super::support::{self, host_platform, sha256_hex, write_text};
 use warpui_kit_platform::{paths, registry};
 
@@ -1120,13 +1121,25 @@ fn digest_matches(actual: &str, expected: &str) -> bool {
     actual == expected || actual.strip_prefix("sha256:") == Some(expected)
 }
 
+/// One app that passed the skip and dry-run checks and will be fetched and
+/// installed after the running-process preflight.
+struct PendingUpdate {
+    app: String,
+    entry: ChannelEntry,
+    installed: bool,
+    managed: Option<install::InstalledApp>,
+}
+
 /// Fetch only the artifacts whose digest differs from the installed state and
 /// install or update those apps.
+/// Running suite apps and their CLI companions are closed after asking, unless
+/// `close` already approves, before any file is replaced.
 pub fn update(
     channel: &ChannelConfig,
     channel_name: &str,
     options: &UpdateOptions,
     context: &UpdateContext,
+    close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<UpdateSummary> {
     let platform = host_platform();
     ensure_channel_platform(channel, channel_name, platform)?;
@@ -1160,6 +1173,8 @@ pub fn update(
         .with_context(|| format!("read {}", context.registry_path.display()))?;
     let scratch = tempfile::tempdir().context("create artifact scratch directory")?;
     let mut summary = UpdateSummary::default();
+    let mut pending: Vec<PendingUpdate> = Vec::new();
+    let mut targets: Vec<PathBuf> = Vec::new();
 
     for (app, entry) in entries {
         let managed = state.apps.get(&app).cloned();
@@ -1205,6 +1220,32 @@ pub fn update(
             }
             continue;
         }
+        if let Some(managed) = &managed {
+            targets.extend(managed.files.iter().cloned());
+        }
+        let target_dir = if platform == "windows-x64" {
+            context.roots.windows_prefix.join(&app)
+        } else {
+            context.roots.bin_root.clone()
+        };
+        for bin in &entry.bins {
+            targets.push(target_dir.join(bin));
+        }
+        pending.push(PendingUpdate {
+            app,
+            entry,
+            installed,
+            managed,
+        });
+    }
+    running::close_running(&targets, close)?;
+    for PendingUpdate {
+        app,
+        entry,
+        installed,
+        managed,
+    } in pending
+    {
         let bytes = match remote.fetch_artifact(&entry) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1289,6 +1330,26 @@ pub fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn spawn_sleep(path: &Path) -> std::process::Child {
+        for _ in 0..100 {
+            match Command::new(path)
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => return child,
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("spawn sleep: {error}"),
+            }
+        }
+        panic!("spawn sleep: executable stayed busy");
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let output = git_command(dir, args).output().expect("git");
@@ -1596,7 +1657,14 @@ mod tests {
         let mut registry_file = registry::AppsFile::default();
         registry_file.set("demo", context.roots.bin_root.join("demo"));
         registry::write_at(&context.registry_path, &registry_file).expect("registry");
-        let unmanaged = update(&config, "test", &update_options, &context).expect("update skip");
+        let unmanaged = update(
+            &config,
+            "test",
+            &update_options,
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("update skip");
         assert_eq!(unmanaged.skipped, vec!["demo".to_string()]);
         assert!(
             install::load_state(&context.state_path)
@@ -1612,6 +1680,7 @@ mod tests {
                 ..UpdateOptions::default()
             },
             &context,
+            &mut ClosePrompt::Yes,
         )
         .expect("adopt");
         assert_eq!(adopted.installed, vec!["demo".to_string()]);
@@ -1628,7 +1697,14 @@ mod tests {
                 .is_file()
         );
 
-        let repeat = update(&config, "test", &update_options, &context).expect("update 2");
+        let repeat = update(
+            &config,
+            "test",
+            &update_options,
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("update 2");
         assert_eq!(repeat.skipped, vec!["demo".to_string()]);
         assert!(repeat.installed.is_empty() && repeat.updated.is_empty());
 
@@ -1653,6 +1729,7 @@ mod tests {
                 ..UpdateOptions::default()
             },
             &context,
+            &mut ClosePrompt::Yes,
         )
         .expect("only missing");
         assert_eq!(only_missing.skipped, vec!["demo".to_string()]);
@@ -1670,6 +1747,7 @@ mod tests {
                 ..UpdateOptions::default()
             },
             &context,
+            &mut ClosePrompt::Yes,
         )
         .expect("dry update");
         assert_eq!(dry_update.updated, vec!["demo".to_string()]);
@@ -1683,8 +1761,69 @@ mod tests {
             installed.digest
         );
 
-        let updated = update(&config, "test", &update_options, &context).expect("update final");
+        #[cfg(target_os = "linux")]
+        let mut running_demo = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = fixture._tmp.path().join("running-demo");
+            fs::create_dir_all(&dir).expect("mkdir running demo");
+            let path = dir.join("demo");
+            fs::copy("/bin/sleep", &path).expect("copy sleep");
+            let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("chmod");
+            spawn_sleep(&path)
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let target = context.roots.bin_root.join("demo");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while running::find(std::slice::from_ref(&target)).is_empty()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let mut decline = |_: &str| Ok(false);
+            let error = update(
+                &config,
+                "test",
+                &update_options,
+                &context,
+                &mut ClosePrompt::Ask(&mut decline),
+            )
+            .expect_err("declined update");
+            assert!(error.to_string().contains("left running"), "{error}");
+            assert_eq!(
+                install::load_state(&context.state_path)
+                    .expect("state")
+                    .apps
+                    .get("demo")
+                    .expect("demo")
+                    .digest,
+                installed.digest,
+                "a declined update must leave the installed digest alone"
+            );
+        }
+        let mut approve = |_: &str| Ok(true);
+        let updated = update(
+            &config,
+            "test",
+            &update_options,
+            &context,
+            &mut ClosePrompt::Ask(&mut approve),
+        )
+        .expect("update final");
         assert_eq!(updated.updated, vec!["demo".to_string()]);
+        #[cfg(target_os = "linux")]
+        {
+            let target = context.roots.bin_root.join("demo");
+            assert!(
+                !running::find(std::slice::from_ref(&target))
+                    .iter()
+                    .any(|process| process.pid == running_demo.id()),
+                "the approved update must close the running app"
+            );
+            let _ = running_demo.wait();
+        }
         let new_state = install::load_state(&context.state_path).expect("state");
         assert_ne!(
             new_state.apps.get("demo").expect("demo").digest,

@@ -13,6 +13,7 @@ pub mod facts;
 pub mod git;
 pub mod install;
 pub mod package;
+pub mod running;
 pub mod setup;
 pub mod suite;
 pub mod support;

@@ -351,6 +351,13 @@ dev trees by default, and skips the `.tar.gz`/`.zip` archive step. Plain
 requires a clean tree unless `--allow-dirty` is passed. `--build` and `--dry-run`
 are mutually exclusive.
 
+Before `install`, `update` or `uninstall` replaces or removes installed files,
+it lists any suite apps and CLI companions (`warp-agent-cli`, `warp-flow-cli`,
+`warp-scribe-cli`, …) running from them and asks before closing them. Answering
+no aborts before anything changes. `--yes` approves closing without the
+question and is required when the command has no interactive terminal;
+`--dry-run` never closes anything.
+
 Local installs are separate from the combined bundle. Uninstall a combined
 bundle (`warp-installer uninstall --bundle`) before using `install --local`; an
 app already managed by a channel must be uninstalled before its local build is
