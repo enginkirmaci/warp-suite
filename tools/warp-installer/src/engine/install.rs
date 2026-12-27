@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{lock_registry, register_at, scan_bundle};
-use warpui_kit_platform::packages::{PackageId, PackageRecord, PackageRegistry, PackageSource};
+use warpui_kit_platform::packages::{
+    PackageId, PackageRecord, PackageRegistry, PackageSource, PackagesFile,
+};
 use warpui_kit_platform::{paths, registry};
 
 use super::config::{App, Suite};
@@ -176,6 +178,57 @@ pub fn package_registry_for(channel_state_path: &Path) -> PackageRegistry {
 /// The bundle install state beside a channel-state file.
 pub fn bundle_state_for(channel_state_path: &Path) -> PathBuf {
     channel_state_path.with_file_name("bundle-install.json")
+}
+
+/// A copy of one file captured before a multi-file install operation so a
+/// failed operation can restore it exactly. Restoring skips a file that still
+/// has its captured contents, so read-only failure-injection directories are
+/// not touched unnecessarily.
+#[derive(Clone, Debug)]
+pub(super) struct FileSnapshot {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl FileSnapshot {
+    pub(super) fn capture(path: &Path) -> anyhow::Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", path.display()));
+            }
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            bytes,
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn restore(&self) -> anyhow::Result<()> {
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", self.path.display()));
+            }
+        };
+        if current == self.bytes {
+            return Ok(());
+        }
+        match &self.bytes {
+            Some(bytes) => super::support::write_bytes_atomic(&self.path, bytes)
+                .with_context(|| format!("restore {}", self.path.display())),
+            None => {
+                let _ = remove_file_if_exists(&self.path)?;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Where an install puts its files. The command uses environment defaults;
@@ -935,7 +988,7 @@ fn create_shortcut(display_name: &str, executable: &Path, appdata: &Path) -> Opt
     }
 }
 
-fn refresh_desktop_caches(data_root: &Path) {
+pub(super) fn refresh_desktop_caches(data_root: &Path) {
     let applications = data_root.join("applications");
     if applications.is_dir()
         && Command::new("update-desktop-database")
@@ -1155,7 +1208,7 @@ pub fn install_bundle(
     let mut previous_package_files = Vec::new();
     if let Some(previous) = &previous {
         targets.extend(previous.files.iter().cloned());
-        previous_package_files = bundle_package_files(packages, &previous.packages)?;
+        previous_package_files = bundle_package_files_for_state(packages, previous)?;
         targets.extend(previous_package_files.iter().cloned());
     }
     running::close_running(&targets, close)?;
@@ -1184,30 +1237,72 @@ pub fn install_bundle(
         }
         None => None,
     };
-    save_bundle_state(state_path, &state)?;
-    let previous_packages: Vec<PackageId> = previous
-        .as_ref()
-        .map(|state| state.packages.clone())
-        .unwrap_or_default();
     let records = records.unwrap_or_default();
-    if !previous_packages.is_empty() || !records.is_empty() {
+    // Write the registry before the new bundle state so a failed registry write
+    // leaves the previous state and registry membership consistent. If the
+    // state write then fails, compensate by restoring the touched records.
+    let existing = if previous.is_some() || !records.is_empty() {
+        let file = packages
+            .load()
+            .with_context(|| format!("read package registry {}", packages.path().display()))?;
+        Some(file)
+    } else {
+        None
+    };
+    let old_ids: BTreeSet<PackageId> = match (&existing, &previous) {
+        (Some(file), Some(previous)) => bundle_package_ids_for_state(file, previous),
+        _ => BTreeSet::new(),
+    };
+    let new_ids: BTreeSet<PackageId> = records.iter().map(|record| record.id.clone()).collect();
+    let previous_records: Vec<PackageRecord> = match &existing {
+        Some(file) => file
+            .packages
+            .values()
+            .filter(|record| old_ids.contains(&record.id) || new_ids.contains(&record.id))
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    };
+    if !old_ids.is_empty() || !records.is_empty() {
         packages
             .update(|file| {
-                for id in &previous_packages {
-                    if let Some(record) = file.record(id)
-                        && matches!(record.source, PackageSource::Suite { .. })
-                    {
-                        file.remove(id);
-                    }
+                for id in &old_ids {
+                    file.remove(id);
                 }
-                for record in records {
-                    file.insert(record)?;
+                for record in &records {
+                    file.insert(record.clone())?;
                 }
                 Ok(())
             })
             .with_context(|| {
                 format!("register bundle packages in {}", packages.path().display())
             })?;
+    }
+    if let Err(error) = save_bundle_state(state_path, &state) {
+        if !old_ids.is_empty() || !records.is_empty() {
+            let rollback = packages
+                .update(|file| {
+                    for id in &new_ids {
+                        file.remove(id);
+                    }
+                    for record in &previous_records {
+                        file.insert(record.clone())?;
+                    }
+                    Ok(())
+                })
+                .with_context(|| {
+                    format!(
+                        "restore package registry after a failed bundle state write in {}",
+                        packages.path().display()
+                    )
+                });
+            if let Err(rollback) = rollback {
+                return Err(error.context(format!(
+                    "the previous package registry could not be restored: {rollback:#}"
+                )));
+            }
+        }
+        return Err(error);
     }
     Ok(state)
 }
@@ -1505,25 +1600,97 @@ fn bundle_package_record(
     Ok(record)
 }
 
-fn bundle_package_files(
+fn bundle_source_present(state: &BundleInstallState) -> bool {
+    state
+        .bundle
+        .as_ref()
+        .is_some_and(|bundle| !bundle.as_os_str().is_empty())
+}
+
+fn suite_record_matches_state_bundle(record: &PackageRecord, state: &BundleInstallState) -> bool {
+    let PackageSource::Suite { bundle } = &record.source else {
+        return false;
+    };
+    state
+        .bundle
+        .as_ref()
+        .filter(|bundle| !bundle.as_os_str().is_empty())
+        .is_some_and(|installed| same_path(installed, bundle))
+}
+
+/// Every Suite record that belongs to `state`: its listed membership plus any
+/// matching Suite record left behind by an interrupted removal. Legacy bundles
+/// without a recorded source still match by membership only.
+fn bundle_package_ids_for_state(
+    file: &PackagesFile,
+    state: &BundleInstallState,
+) -> BTreeSet<PackageId> {
+    file.packages
+        .iter()
+        .filter_map(|(id, record)| {
+            if !matches!(record.source, PackageSource::Suite { .. }) {
+                return None;
+            }
+            (state.packages.contains(id) || suite_record_matches_state_bundle(record, state))
+                .then(|| id.clone())
+        })
+        .collect()
+}
+
+fn bundle_package_records_for_state(
     packages: &PackageRegistry,
-    ids: &[PackageId],
-) -> anyhow::Result<Vec<PathBuf>> {
-    if ids.is_empty() {
+    state: &BundleInstallState,
+) -> anyhow::Result<Vec<PackageRecord>> {
+    if state.packages.is_empty() && !bundle_source_present(state) {
         return Ok(Vec::new());
     }
     let file = packages
         .load()
         .with_context(|| format!("read package registry {}", packages.path().display()))?;
+    let ids = bundle_package_ids_for_state(&file, state);
+    Ok(ids
+        .iter()
+        .filter_map(|id| file.record(id).cloned())
+        .collect())
+}
+
+fn bundle_package_files_for_state(
+    packages: &PackageRegistry,
+    state: &BundleInstallState,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let records = bundle_package_records_for_state(packages, state)?;
     let mut files = BTreeSet::new();
-    for id in ids {
-        if let Some(record) = file.record(id)
-            && matches!(&record.source, PackageSource::Suite { .. })
-        {
-            files.extend(record.files.iter().cloned());
-        }
+    for record in records {
+        files.extend(record.files);
     }
     Ok(files.into_iter().collect())
+}
+
+fn remove_bundle_package_records(file: &mut PackagesFile, state: &BundleInstallState) {
+    let ids = bundle_package_ids_for_state(file, state);
+    for id in ids {
+        file.remove(&id);
+    }
+}
+
+/// Remove app-registry entries whose path is one of the swept package
+/// executables, including entries the bundle state no longer lists.
+fn remove_app_registry_executables(
+    registry_path: &Path,
+    executables: &[PathBuf],
+) -> anyhow::Result<()> {
+    if executables.is_empty() {
+        return Ok(());
+    }
+    let _lock = lock_registry(registry_path)?;
+    let mut file = registry::read_at(registry_path)?;
+    let before = file.apps.len();
+    file.apps
+        .retain(|_, path| !executables.iter().any(|executable| executable == path));
+    if file.apps.len() != before {
+        registry::write_at(registry_path, &file)?;
+    }
+    Ok(())
 }
 
 /// The executables an install of `bundle` is about to write, so a process
@@ -1793,7 +1960,7 @@ pub fn uninstall_bundle(
 ) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
     let mut targets = state.files.clone();
-    targets.extend(bundle_package_files(packages, &state.packages)?);
+    targets.extend(bundle_package_files_for_state(packages, &state)?);
     running::close_running(&targets, close)?;
     uninstall_bundle_files(state_path, registry_path, packages)
 }
@@ -1863,18 +2030,22 @@ fn uninstall_bundle_files(
     packages: &PackageRegistry,
 ) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
-    let package_files = bundle_package_files(packages, &state.packages)?;
+    let records = bundle_package_records_for_state(packages, &state)?;
+    let mut package_files = BTreeSet::new();
+    let mut executables = Vec::new();
+    for record in &records {
+        package_files.extend(record.files.iter().cloned());
+        if let Some(executable) = &record.executable {
+            executables.push(executable.clone());
+        }
+    }
+    let package_files: Vec<PathBuf> = package_files.into_iter().collect();
     let removed = remove_bundle_state_files(&state, &package_files, registry_path)?;
-    if !state.packages.is_empty() {
+    remove_app_registry_executables(registry_path, &executables)?;
+    if !state.packages.is_empty() || bundle_source_present(&state) {
         packages
             .update(|file| {
-                for id in &state.packages {
-                    if let Some(record) = file.record(id)
-                        && matches!(&record.source, PackageSource::Suite { .. })
-                    {
-                        file.remove(id);
-                    }
-                }
+                remove_bundle_package_records(file, &state);
                 Ok(())
             })
             .with_context(|| {
@@ -2494,5 +2665,103 @@ mod tests {
         );
         let _ = child.wait();
         assert!(roots.bin_root.join("warp-demo-running").is_file());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn install_bundle_does_not_save_state_when_the_registry_write_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(bundle.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(bundle.join("applications")).expect("mkdir applications");
+        fs::write(bundle.join("bin/warp-installer"), "helper").expect("write helper");
+        fs::write(bundle.join("bin/warp-notes"), "app").expect("write app");
+        make_executable(&bundle.join("bin/warp-installer")).expect("chmod helper");
+        make_executable(&bundle.join("bin/warp-notes")).expect("chmod app");
+        fs::write(
+            bundle.join("applications/warp-notes.desktop"),
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+        )
+        .expect("write desktop");
+        let index = package::BundlePackageIndex::new(vec![package::BundlePackage {
+            id: "app:warp-notes".parse().expect("app id"),
+            kind: warpui_kit_platform::packages::PackageKind::App,
+            name: "Warp Notes".to_string(),
+            version: "0.1.71".to_string(),
+            platform: "linux-x64".to_string(),
+            files: vec![
+                "applications/warp-notes.desktop".to_string(),
+                "bin/warp-notes".to_string(),
+            ],
+            requires: Vec::new(),
+            executable: Some("bin/warp-notes".to_string()),
+        }]);
+        package::save_index(&bundle, &index).expect("save index");
+
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let registry_dir = tmp.path().join("readonly-registry");
+        fs::create_dir_all(&registry_dir).expect("mkdir registry dir");
+        let packages = PackageRegistry::at(registry_dir.join("packages.json"));
+        let state_path = tmp.path().join("bundle-state.json");
+
+        fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o555))
+            .expect("make registry read-only");
+        let failed = install_bundle(
+            &bundle,
+            &roots,
+            &registry_path,
+            &packages,
+            &state_path,
+            &mut ClosePrompt::Yes,
+        );
+        fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore registry permissions");
+        let error = failed.expect_err("the registry write must fail");
+        assert!(
+            format!("{error:#}").contains("package registry"),
+            "{error:#}"
+        );
+        assert!(
+            !state_path.exists(),
+            "bundle state must not claim packages when the registry write failed"
+        );
+        assert!(
+            !packages.path().exists(),
+            "the failed registry write must not create a package registry"
+        );
+        assert!(
+            roots.bin_root.join("warp-notes").is_file(),
+            "the bundle files were installed before the registry failure"
+        );
+
+        let state = install_bundle(
+            &bundle,
+            &roots,
+            &registry_path,
+            &packages,
+            &state_path,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("retry after the registry becomes writable");
+        assert_eq!(
+            state.bundle,
+            Some(canonicalize(&bundle).expect("canonical bundle"))
+        );
+        assert_eq!(
+            state.packages,
+            vec![PackageId::app("warp-notes").expect("app id")]
+        );
+        let file = packages.load().expect("package registry");
+        assert!(
+            file.installed(&PackageId::app("warp-notes").expect("app id"))
+                .is_some()
+        );
     }
 }

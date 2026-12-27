@@ -3247,3 +3247,286 @@ fn packages_suite_off_keeps_a_file_shared_with_an_unowned_bundle_destination() {
         "the package's other files must still be removed: {off_text}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn packages_on_rolls_back_dependency_files_and_registries_when_a_later_install_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel(
+        tmp.path(),
+        "team",
+        &[
+            ChannelApp {
+                id: "dep-app",
+                name: "Dependency App",
+                version: "0.1.0",
+                requires: &[],
+            },
+            ChannelApp {
+                id: "main-app",
+                name: "Main App",
+                version: "0.2.0",
+                requires: &["app:dep-app"],
+            },
+        ],
+    );
+    // The manifest lists a binary the artifact does not contain. Preparation
+    // succeeds; the install loop installs the dependency first and must roll
+    // everything back when the package itself fails.
+    let seed = tmp.path().join("team-seed");
+    let mut manifest = read_json(&seed.join("manifest.json"));
+    manifest["apps"]["main-app"][host_platform()]["bins"] = json!(["main-app", "missing-bin"]);
+    write_json(&seed.join("manifest.json"), &manifest);
+    git(&seed, &["add", "-A"]);
+    git(
+        &seed,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "list a missing binary in the package payload",
+        ],
+    );
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    fs::create_dir_all(home.join(".warp")).expect("mkdir warp");
+    write_apps_registry(&home, json!({"keep": home.join(".local/bin/keep")}));
+    write_channel_state(&home, json!({}));
+    write_json(
+        &home.join(".warp/packages.json"),
+        &json!({
+            "schema_version": 1,
+            "packages": {},
+            "local_sources": {},
+        }),
+    );
+    let apps_path = home.join(".warp/apps.json");
+    let state_path = home.join(".warp/channel-state.json");
+    let packages_path = home.join(".warp/packages.json");
+    let apps_before = fs::read(&apps_path).expect("apps before");
+    let state_before = fs::read(&state_path).expect("state before");
+    let packages_before = fs::read(&packages_path).expect("packages before");
+
+    let output = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:main-app", "--source", "channel"],
+    );
+    let rendered = text(&output);
+    assert!(!output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("missing-bin"),
+        "the install failure must name the missing payload binary: {rendered}"
+    );
+    for file in [
+        home.join(".local/bin/dep-app"),
+        home.join(".local/bin/main-app"),
+        home.join(".local/share/applications/dep-app.desktop"),
+        home.join(".local/share/applications/main-app.desktop"),
+    ] {
+        assert!(
+            !file.exists(),
+            "a rolled-back install must not leave {}: {rendered}",
+            file.display()
+        );
+    }
+    assert_eq!(
+        fs::read(&apps_path).expect("apps after"),
+        apps_before,
+        "the app registry must be restored to its previous bytes: {rendered}"
+    );
+    assert_eq!(
+        fs::read(&state_path).expect("state after"),
+        state_before,
+        "the channel state must not change on a failed install: {rendered}"
+    );
+    assert_eq!(
+        fs::read(&packages_path).expect("packages after"),
+        packages_before,
+        "the package registry must not change on a failed install: {rendered}"
+    );
+    assert!(
+        !home.join(".warp/bundle-install.json").exists(),
+        "a channel install failure must not create bundle state: {rendered}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_off_and_uninstall_repair_stale_suite_membership_after_a_failed_registry_write() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    let canonical_bundle = canonical(&bundle);
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+
+    // Simulate a failed off that saved the new bundle state (membership and
+    // apps cleared) before the registry write failed: the registry record and
+    // installed files are still there.
+    let state_path = home.join(".warp/bundle-install.json");
+    let mut state = read_json(&state_path);
+    state["packages"] = json!([]);
+    state["apps"] = json!({});
+    write_json(&state_path, &state);
+
+    let repaired = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let repaired_text = text(&repaired);
+    assert!(repaired.status.success(), "{repaired_text}");
+    assert!(
+        !home.join(".local/bin/warp-notes").exists(),
+        "{repaired_text}"
+    );
+    assert!(
+        !home
+            .join(".local/share/applications/warp-notes.desktop")
+            .exists(),
+        "{repaired_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_none(),
+        "{repaired_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/apps.json"))["apps"]
+            .get("warp-notes")
+            .is_none(),
+        "{repaired_text}"
+    );
+    assert_eq!(
+        read_json(&state_path)["bundle"],
+        json!(canonical_bundle),
+        "the bundle source must stay recorded after a repaired off"
+    );
+
+    // Reinstall and leave a stale Suite record while the state has lost its
+    // membership again; whole-bundle uninstall must sweep matching records.
+    let reinstall = install_bundle(&home, &bundle);
+    assert!(reinstall.status.success(), "{}", text(&reinstall));
+    let mut stale = read_json(&state_path);
+    stale["packages"] = json!([]);
+    stale["apps"] = json!({});
+    write_json(&state_path, &stale);
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
+    assert!(!state_path.exists(), "{uninstall_text}");
+    assert!(
+        !home.join(".local/bin/warp-notes").exists(),
+        "{uninstall_text}"
+    );
+    assert!(
+        !home.join(".local/bin/warp-installer").exists(),
+        "{uninstall_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_none(),
+        "uninstall --bundle must sweep stale matching Suite records: {uninstall_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/apps.json"))["apps"]
+            .get("warp-notes")
+            .is_none(),
+        "uninstall --bundle must remove stale app registry entries: {uninstall_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_suite_dependencies_must_come_from_the_installed_bundle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let platform = host_platform();
+    let bundle_a = write_bundle(
+        &tmp.path().join("bundle-a"),
+        vec![json!({
+            "id": "app:suite-target",
+            "kind": "app",
+            "name": "Suite Target",
+            "version": "0.1.0",
+            "platform": platform,
+            "files": [],
+            "requires": ["app:suite-dep"],
+        })],
+    );
+    let bundle_b = write_bundle(
+        &tmp.path().join("bundle-b"),
+        vec![json!({
+            "id": "app:suite-dep",
+            "kind": "app",
+            "name": "Suite Dependency",
+            "version": "0.1.0",
+            "platform": platform,
+            "files": [],
+            "requires": [],
+        })],
+    );
+    write_json(
+        &home.join(".warp/bundle-install.json"),
+        &json!({
+            "schema_version": 1,
+            "platform": platform,
+            "files": [],
+            "apps": {},
+            "packages": [],
+            "bundle": canonical(&bundle_a),
+        }),
+    );
+    let mut dep = package_record(
+        "app:suite-dep",
+        "Suite Dependency",
+        "0.1.0",
+        source_suite(&bundle_b),
+        &[],
+    );
+    dep["installed"] = json!(false);
+    write_registry(&home, [("app:suite-dep".to_string(), dep)], []);
+    let state_path = home.join(".warp/bundle-install.json");
+    let packages_path = home.join(".warp/packages.json");
+    let state_before = fs::read(&state_path).expect("state before");
+    let packages_before = fs::read(&packages_path).expect("packages before");
+
+    let output = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:suite-target", "--source", "suite"],
+    );
+    let rendered = text(&output);
+    assert!(!output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("app:suite-dep") && rendered.contains("not the installed bundle"),
+        "a dependency from another bundle must be refused: {rendered}"
+    );
+    assert_eq!(
+        fs::read(&state_path).expect("state after"),
+        state_before,
+        "the refused suite install must not change bundle state: {rendered}"
+    );
+    assert_eq!(
+        fs::read(&packages_path).expect("packages after"),
+        packages_before,
+        "the refused suite install must not change the package registry: {rendered}"
+    );
+    assert!(
+        !home.join(".local/bin/suite-target").exists()
+            && !home.join(".local/bin/suite-dep").exists(),
+        "the refused suite install must not write files: {rendered}"
+    );
+}

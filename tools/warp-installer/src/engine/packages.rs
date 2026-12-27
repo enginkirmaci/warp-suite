@@ -226,19 +226,34 @@ pub fn catalog(options: &CatalogOptions) -> anyhow::Result<PackageCatalog> {
     let channel_state = install::load_state(&install::state_file())?;
     let mut registry_file = raw;
     migrate_legacy_records(&mut registry_file, &channel_state)?;
-    catalog_from_registry(options, &platform, &registry_file)
+    let bundle_state = match install::load_bundle_state(&install::bundle_state_file()) {
+        Ok(state) => Ok(state),
+        Err(error) => Err(format!("{error:#}")),
+    };
+    let bundle_state = match &bundle_state {
+        Ok(state) => Ok(state),
+        Err(reason) => Err(reason.as_str()),
+    };
+    catalog_from_registry(options, &platform, &registry_file, bundle_state)
 }
 
 fn catalog_from_registry(
     options: &CatalogOptions,
     platform: &str,
     registry_file: &PackagesFile,
+    bundle_state: Result<&BundleInstallState, &str>,
 ) -> anyhow::Result<PackageCatalog> {
     let mut issues = Vec::new();
     let mut offers: Offers = BTreeMap::new();
 
     let channel_state = read_channel_source(options, platform, &mut issues, &mut offers)?;
-    let suite_attempts = read_suite_bundles(registry_file, platform, &mut issues, &mut offers);
+    let suite_attempts = read_suite_bundles(
+        registry_file,
+        platform,
+        bundle_state,
+        &mut issues,
+        &mut offers,
+    );
     read_local_builds(platform, &mut issues, &mut offers);
     read_known_local_sources(platform, registry_file, &mut offers);
     ensure_record_sources(
@@ -611,6 +626,7 @@ struct PlanBuilder<'a> {
     catalog: &'a PackageCatalog,
     effective: &'a PackagesFile,
     target_mode: SourceKind,
+    target_bundle: Option<PathBuf>,
     nodes: BTreeMap<PackageId, ResolvedNode>,
     order: Vec<PackageId>,
     stack: Vec<PackageId>,
@@ -664,6 +680,23 @@ impl PlanBuilder<'_> {
                     "`{id}` requires `{requirement}` from {} but this install cannot mix the combined suite bundle with channel/local app packages",
                     dependency_source.label()
                 );
+            }
+            if target_suite {
+                let matches_target_bundle = self
+                    .target_bundle
+                    .as_deref()
+                    .zip(dependency_source.path.as_deref())
+                    .is_some_and(|(target, dependency)| same_normalized_path(target, dependency));
+                if !matches_target_bundle {
+                    bail!(
+                        "`{id}` requires `{requirement}` from suite {}, which is not the installed bundle {}",
+                        dependency_source.label(),
+                        self.target_bundle
+                            .as_deref()
+                            .map(|bundle| normalize_path(bundle).display().to_string())
+                            .unwrap_or_else(|| "?".to_string())
+                    );
+                }
             }
             self.add(requirement, dependency_source, Some(id.clone()))?;
         }
@@ -970,12 +1003,113 @@ fn channel_target_paths(
     bins.iter().map(|bin| target_dir.join(bin)).collect()
 }
 
+struct ToggleEnv {
+    package_registry: PackageRegistry,
+    channel_state_path: PathBuf,
+    bundle_state_path: PathBuf,
+    apps_registry_path: PathBuf,
+    roots: InstallRoots,
+}
+
+impl ToggleEnv {
+    fn from_env(apps_registry_path: &Path) -> Self {
+        Self {
+            package_registry: PackageRegistry::open(),
+            channel_state_path: install::state_file(),
+            bundle_state_path: install::bundle_state_file(),
+            apps_registry_path: apps_registry_path.to_path_buf(),
+            roots: InstallRoots::from_env(),
+        }
+    }
+}
+
+struct RollbackInstall {
+    app_id: String,
+    platform: String,
+    executable: Option<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+fn capture_toggle_snapshots(env: &ToggleEnv) -> anyhow::Result<Vec<install::FileSnapshot>> {
+    [
+        env.apps_registry_path.as_path(),
+        env.channel_state_path.as_path(),
+        env.bundle_state_path.as_path(),
+        env.package_registry.path(),
+    ]
+    .into_iter()
+    .map(install::FileSnapshot::capture)
+    .collect()
+}
+
+fn restore_snapshots(snapshots: &[install::FileSnapshot]) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for snapshot in snapshots {
+        if let Err(error) = snapshot.restore() {
+            failures.push(format!("{}: {error:#}", snapshot.path().display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("restore failed: {}", failures.join("; "))
+    }
+}
+
+fn rollback_committed_installs(
+    committed: &[RollbackInstall],
+    snapshots: &[install::FileSnapshot],
+) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for item in committed.iter().rev() {
+        let mut files: BTreeSet<PathBuf> = item.files.iter().cloned().collect();
+        if let Some(executable) = &item.executable {
+            files.insert(executable.clone());
+        }
+        let files: Vec<PathBuf> = files.into_iter().collect();
+        if let Err(error) = install::uninstall_files(
+            item.executable.as_deref().unwrap_or_else(|| Path::new("")),
+            &item.platform,
+            &files,
+            &item.app_id,
+        ) {
+            failures.push(format!("{}: {error:#}", item.app_id));
+        }
+    }
+    for snapshot in snapshots {
+        if let Err(error) = snapshot.restore() {
+            failures.push(format!("{}: {error:#}", snapshot.path().display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("rollback failed: {}", failures.join("; "))
+    }
+}
+
+fn rollback_error(error: anyhow::Error, rollback: anyhow::Result<()>) -> anyhow::Error {
+    match rollback {
+        Ok(()) => error,
+        Err(rollback) => error.context(format!("rollback also failed: {rollback:#}")),
+    }
+}
+
 /// Install an app package and its missing dependencies, then record them in the
 /// shared registry. Does not touch Station activation.
 pub fn on(
     id: &PackageId,
     options: &OnOptions,
     registry_path: &Path,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<()> {
+    on_with(id, options, &ToggleEnv::from_env(registry_path), close)
+}
+
+fn on_with(
+    id: &PackageId,
+    options: &OnOptions,
+    env: &ToggleEnv,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<()> {
     if id.kind() != PackageKind::App {
@@ -992,16 +1126,16 @@ pub fn on(
     {
         bail!("`--channel` only applies to the `channel` source");
     }
-    let package_registry = PackageRegistry::open();
+    let package_registry = &env.package_registry;
     let raw = package_registry.load()?;
-    let mut channel_state = install::load_state(&install::state_file())?;
+    let mut channel_state = install::load_state(&env.channel_state_path)?;
     let before_channel_state = channel_state.clone();
     let mut effective = raw.clone();
     migrate_legacy_records(&mut effective, &channel_state)?;
-    let mut bundle_state = install::load_bundle_state(&install::bundle_state_file())?;
+    let mut bundle_state = install::load_bundle_state(&env.bundle_state_path)?;
     if let Some(record) = effective.installed(id) {
         if !options.dry_run {
-            write_registry_transition(&package_registry, &raw, &before_channel_state, &[], &[])?;
+            write_registry_transition(package_registry, &raw, &before_channel_state, &[], &[])?;
         }
         println!(
             "already installed  {id}: {} [{}]",
@@ -1019,6 +1153,7 @@ pub fn on(
         },
         &platform,
         &effective,
+        Ok(&bundle_state),
     )?;
     let Some(package) = catalog.package(id) else {
         if options.source == Some(SourceKind::Suite) {
@@ -1075,10 +1210,16 @@ pub fn on(
     };
     let target_source = resolve_source_for(package, options.source, None)?;
     ensure_target_mode(id, &target_source, &effective, &bundle_state)?;
+    let target_bundle = if target_source.kind == SourceKind::Suite {
+        target_source.path.clone()
+    } else {
+        None
+    };
     let mut builder = PlanBuilder {
         catalog: &catalog,
         effective: &effective,
         target_mode: target_source.kind,
+        target_bundle,
         nodes: BTreeMap::new(),
         order: Vec::new(),
         stack: Vec::new(),
@@ -1086,7 +1227,8 @@ pub fn on(
     builder.add(id.clone(), target_source, None)?;
     let resolved = builder.finish();
 
-    let roots = InstallRoots::from_env();
+    let roots = env.roots.clone();
+    let registry_path = env.apps_registry_path.as_path();
     let scratch = if options.dry_run {
         None
     } else {
@@ -1179,153 +1321,186 @@ pub fn on(
             PreparedInstall::ChannelDeferred => {}
         }
     }
+    let snapshots = capture_toggle_snapshots(env)?;
     running::close_running(&targets, close)?;
 
     let planned_lines: Vec<String> = prepared
         .iter()
         .map(|node| plan_line(&node.node, "installed"))
         .collect();
-    let mut new_records = Vec::new();
-    let mut channel_state_changed = false;
-    let mut bundle_state_changed = false;
-    for prepared_node in prepared {
-        let PreparedNode { node, install } = prepared_node;
-        let id = node.id.clone();
-        let source = node.source;
-        match install {
-            PreparedInstall::Channel { entry, archive } => {
-                let app = id.name().to_string();
-                let channel_name = source.channel.clone().ok_or_else(|| {
-                    anyhow::anyhow!("channel source for `{id}` has no channel name")
-                })?;
-                let previous = channel_state.apps.get(&app).cloned();
-                let payload = install::PayloadInfo {
-                    app_id: &app,
-                    platform: &platform,
-                    version: &entry.version,
-                    commit: &entry.commit,
-                    digest: &entry.digest,
-                    format: &entry.format,
-                    bins: &entry.bins,
-                    gui_bin: &entry.gui_bin,
-                    display_name: &entry.display_name,
-                    channel: &channel_name,
-                };
-                let installed = install::install_archive(
-                    &archive,
-                    &payload,
-                    previous.as_ref(),
-                    registry_path,
-                    &roots,
-                )
-                .with_context(|| format!("install `{id}` from channel `{channel_name}`"))?;
-                let name = if entry.display_name.trim().is_empty() {
-                    app.clone()
-                } else {
-                    entry.display_name.clone()
-                };
-                let mut record = PackageRecord::new(
-                    id.clone(),
-                    name,
-                    entry.version.clone(),
-                    platform.clone(),
-                    PackageSource::Channel {
-                        channel: channel_name,
-                    },
-                );
-                record.files = installed.files.clone();
-                record.executable = Some(installed.executable.clone());
-                record.requires = entry.requires.clone();
-                record
-                    .validate()
-                    .with_context(|| format!("package record `{id}`"))?;
-                new_records.push(record);
-                channel_state.apps.insert(app, installed);
-                channel_state_changed = true;
-            }
-            PreparedInstall::Local(spec) => {
-                let previous = channel_state.apps.get(&spec.channel_key).cloned();
-                let payload = install::PayloadInfo {
-                    app_id: &spec.channel_key,
-                    platform: &spec.platform,
-                    version: &spec.version,
-                    commit: &spec.commit,
-                    digest: &spec.digest,
-                    format: "dir",
-                    bins: &spec.bins,
-                    gui_bin: &spec.gui_bin,
-                    display_name: &spec.display_name,
-                    channel: "local",
-                };
-                let mut installed = install::install_payload_dir(
-                    &spec.payload_root,
-                    &payload,
-                    previous.as_ref(),
-                    registry_path,
-                    &roots,
-                )
-                .with_context(|| format!("install `{id}` from {}", spec.payload_root.display()))?;
-                installed.mode = "local".to_string();
-                let mut record = PackageRecord::new(
-                    id.clone(),
-                    spec.display_name.clone(),
-                    installed.version.clone(),
-                    spec.platform.clone(),
-                    PackageSource::LocalBuild {
-                        payload_root: spec.payload_root.clone(),
-                    },
-                );
-                record.files = installed.files.clone();
-                record.executable = Some(installed.executable.clone());
-                record.requires = spec.requires;
-                record
-                    .validate()
-                    .with_context(|| format!("package record `{id}`"))?;
-                new_records.push(record);
-                channel_state
-                    .apps
-                    .insert(spec.channel_key.clone(), installed);
-                channel_state_changed = true;
-            }
-            PreparedInstall::Suite { plan } => {
-                let bundle = source
-                    .path
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("suite source for `{id}` has no bundle path"))?;
-                let bundle = normalize_path(&bundle);
-                if bundle_state.bundle.is_none() {
-                    bundle_state.bundle =
-                        Some(canonicalize(&bundle).unwrap_or_else(|_| bundle.clone()));
+    let mut committed: Vec<RollbackInstall> = Vec::new();
+    let outcome = (|| -> anyhow::Result<()> {
+        let mut new_records = Vec::new();
+        let mut channel_state_changed = false;
+        let mut bundle_state_changed = false;
+        for prepared_node in prepared {
+            let PreparedNode { node, install } = prepared_node;
+            let id = node.id.clone();
+            let source = node.source;
+            match install {
+                PreparedInstall::Channel { entry, archive } => {
+                    let app = id.name().to_string();
+                    let channel_name = source.channel.clone().ok_or_else(|| {
+                        anyhow::anyhow!("channel source for `{id}` has no channel name")
+                    })?;
+                    let previous = channel_state.apps.get(&app).cloned();
+                    let payload = install::PayloadInfo {
+                        app_id: &app,
+                        platform: &platform,
+                        version: &entry.version,
+                        commit: &entry.commit,
+                        digest: &entry.digest,
+                        format: &entry.format,
+                        bins: &entry.bins,
+                        gui_bin: &entry.gui_bin,
+                        display_name: &entry.display_name,
+                        channel: &channel_name,
+                    };
+                    let installed = install::install_archive(
+                        &archive,
+                        &payload,
+                        previous.as_ref(),
+                        registry_path,
+                        &roots,
+                    )
+                    .with_context(|| format!("install `{id}` from channel `{channel_name}`"))?;
+                    committed.push(RollbackInstall {
+                        app_id: app.clone(),
+                        platform: platform.clone(),
+                        executable: Some(installed.executable.clone()),
+                        files: installed.files.clone(),
+                    });
+                    let name = if entry.display_name.trim().is_empty() {
+                        app.clone()
+                    } else {
+                        entry.display_name.clone()
+                    };
+                    let mut record = PackageRecord::new(
+                        id.clone(),
+                        name,
+                        entry.version.clone(),
+                        platform.clone(),
+                        PackageSource::Channel {
+                            channel: channel_name,
+                        },
+                    );
+                    record.files = installed.files.clone();
+                    record.executable = Some(installed.executable.clone());
+                    record.requires = entry.requires.clone();
+                    record
+                        .validate()
+                        .with_context(|| format!("package record `{id}`"))?;
+                    new_records.push(record);
+                    channel_state.apps.insert(app, installed);
+                    channel_state_changed = true;
                 }
-                let record = install::install_bundle_package(
-                    &bundle,
-                    &source.platform,
-                    &plan,
-                    &mut bundle_state,
-                    registry_path,
-                    &roots,
-                )?;
-                new_records.push(record);
-                bundle_state_changed = true;
-            }
-            PreparedInstall::ChannelDeferred => {
-                bail!("internal error: channel install was not prepared");
+                PreparedInstall::Local(spec) => {
+                    let previous = channel_state.apps.get(&spec.channel_key).cloned();
+                    let payload = install::PayloadInfo {
+                        app_id: &spec.channel_key,
+                        platform: &spec.platform,
+                        version: &spec.version,
+                        commit: &spec.commit,
+                        digest: &spec.digest,
+                        format: "dir",
+                        bins: &spec.bins,
+                        gui_bin: &spec.gui_bin,
+                        display_name: &spec.display_name,
+                        channel: "local",
+                    };
+                    let mut installed = install::install_payload_dir(
+                        &spec.payload_root,
+                        &payload,
+                        previous.as_ref(),
+                        registry_path,
+                        &roots,
+                    )
+                    .with_context(|| {
+                        format!("install `{id}` from {}", spec.payload_root.display())
+                    })?;
+                    installed.mode = "local".to_string();
+                    committed.push(RollbackInstall {
+                        app_id: spec.channel_key.clone(),
+                        platform: spec.platform.clone(),
+                        executable: Some(installed.executable.clone()),
+                        files: installed.files.clone(),
+                    });
+                    let mut record = PackageRecord::new(
+                        id.clone(),
+                        spec.display_name.clone(),
+                        installed.version.clone(),
+                        spec.platform.clone(),
+                        PackageSource::LocalBuild {
+                            payload_root: spec.payload_root.clone(),
+                        },
+                    );
+                    record.files = installed.files.clone();
+                    record.executable = Some(installed.executable.clone());
+                    record.requires = spec.requires;
+                    record
+                        .validate()
+                        .with_context(|| format!("package record `{id}`"))?;
+                    new_records.push(record);
+                    channel_state
+                        .apps
+                        .insert(spec.channel_key.clone(), installed);
+                    channel_state_changed = true;
+                }
+                PreparedInstall::Suite { plan } => {
+                    let bundle = source.path.clone().ok_or_else(|| {
+                        anyhow::anyhow!("suite source for `{id}` has no bundle path")
+                    })?;
+                    let bundle = normalize_path(&bundle);
+                    if bundle_state.bundle.is_none() {
+                        bundle_state.bundle =
+                            Some(canonicalize(&bundle).unwrap_or_else(|_| bundle.clone()));
+                    }
+                    committed.push(RollbackInstall {
+                        app_id: id.name().to_string(),
+                        platform: source.platform.clone(),
+                        executable: plan.executable.clone(),
+                        files: plan.files.clone(),
+                    });
+                    let record = install::install_bundle_package(
+                        &bundle,
+                        &source.platform,
+                        &plan,
+                        &mut bundle_state,
+                        registry_path,
+                        &roots,
+                    )?;
+                    if let Some(last) = committed.last_mut() {
+                        last.executable = record.executable.clone();
+                        last.files = record.files.clone();
+                    }
+                    install::refresh_desktop_caches(&roots.data_root);
+                    new_records.push(record);
+                    bundle_state_changed = true;
+                }
+                PreparedInstall::ChannelDeferred => {
+                    bail!("internal error: channel install was not prepared");
+                }
             }
         }
+        write_registry_transition(
+            package_registry,
+            &raw,
+            &before_channel_state,
+            &new_records,
+            &[],
+        )?;
+        if channel_state_changed {
+            install::save_state(&env.channel_state_path, &channel_state)?;
+        }
+        if bundle_state_changed {
+            install::save_bundle_state(&env.bundle_state_path, &bundle_state)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        let rollback = rollback_committed_installs(&committed, &snapshots);
+        return Err(rollback_error(error, rollback));
     }
-    if channel_state_changed {
-        install::save_state(&install::state_file(), &channel_state)?;
-    }
-    if bundle_state_changed {
-        install::save_bundle_state(&install::bundle_state_file(), &bundle_state)?;
-    }
-    write_registry_transition(
-        &package_registry,
-        &raw,
-        &before_channel_state,
-        &new_records,
-        &[],
-    )?;
     for line in planned_lines {
         println!("{line}");
     }
@@ -1513,7 +1688,12 @@ fn validate_removal(
                     );
                 }
             }
-            if !bundle_state.packages.contains(id) {
+            let belongs_to_recorded_bundle = bundle_state
+                .bundle
+                .as_ref()
+                .filter(|bundle| !bundle.as_os_str().is_empty())
+                .is_some_and(|bundle| same_normalized_path(bundle, &recorded_bundle));
+            if !bundle_state.packages.contains(id) && !belongs_to_recorded_bundle {
                 bail!(
                     "package `{id}` is not registered in the installed suite bundle; refusing to remove it"
                 );
@@ -1642,18 +1822,27 @@ pub fn off(
     registry_path: &Path,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<()> {
+    off_with(id, dry_run, &ToggleEnv::from_env(registry_path), close)
+}
+
+fn off_with(
+    id: &PackageId,
+    dry_run: bool,
+    env: &ToggleEnv,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<()> {
     if id.kind() != PackageKind::App {
         bail!(
             "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
         );
     }
-    let package_registry = PackageRegistry::open();
+    let package_registry = &env.package_registry;
     let raw = package_registry.load()?;
-    let mut channel_state = install::load_state(&install::state_file())?;
+    let mut channel_state = install::load_state(&env.channel_state_path)?;
     let before_channel_state = channel_state.clone();
     let mut effective = raw.clone();
     migrate_legacy_records(&mut effective, &channel_state)?;
-    let mut bundle_state = install::load_bundle_state(&install::bundle_state_file())?;
+    let mut bundle_state = install::load_bundle_state(&env.bundle_state_path)?;
     let Some(record) = effective.installed(id).cloned() else {
         if legacy_bundle_contains(&bundle_state, id) {
             bail!(
@@ -1683,7 +1872,8 @@ pub fn off(
             "cannot remove `{id}`: required by {list}; turn them off first with `warp-installer packages off <id>`"
         );
     }
-    let roots = InstallRoots::from_env();
+    let roots = env.roots.clone();
+    let registry_path = env.apps_registry_path.as_path();
     let source_label = package_source_label(&record.source);
     let removal = validate_removal(
         id,
@@ -1703,47 +1893,61 @@ pub fn off(
         println!("dry run: no files or settings were changed");
         return Ok(());
     }
+    let snapshots = capture_toggle_snapshots(env)?;
     running::close_running(&removal.delete_files, close)?;
-    let executable = record.executable.clone().unwrap_or_default();
-    let removed = install::uninstall_files(
-        &executable,
-        &record.platform,
-        &removal.delete_files,
-        id.name(),
-    )?;
-    if let Some(executable) = &record.executable {
-        for key in &removal.app_registry_keys {
-            install::remove_app_registry_entry(registry_path, key, executable)?;
+    let outcome = (|| -> anyhow::Result<usize> {
+        let executable = record.executable.clone().unwrap_or_default();
+        let removed = install::uninstall_files(
+            &executable,
+            &record.platform,
+            &removal.delete_files,
+            id.name(),
+        )?;
+        if removal.bundle_membership {
+            install::refresh_desktop_caches(&roots.data_root);
         }
-    }
-    if !removal.channel_state_keys.is_empty() {
-        let mut changed = false;
-        for key in &removal.channel_state_keys {
-            changed |= channel_state.apps.remove(key).is_some();
+        if let Some(executable) = &record.executable {
+            for key in &removal.app_registry_keys {
+                install::remove_app_registry_entry(registry_path, key, executable)?;
+            }
         }
-        if changed {
-            install::save_state(&install::state_file(), &channel_state)?;
+        if !removal.channel_state_keys.is_empty() {
+            let mut changed = false;
+            for key in &removal.channel_state_keys {
+                changed |= channel_state.apps.remove(key).is_some();
+            }
+            if changed {
+                install::save_state(&env.channel_state_path, &channel_state)?;
+            }
         }
-    }
-    if removal.bundle_membership {
-        bundle_state.packages.retain(|package| package != id);
-        for key in &removal.bundle_app_keys {
-            bundle_state.apps.remove(key);
+        if removal.bundle_membership {
+            bundle_state.packages.retain(|package| package != id);
+            for key in &removal.bundle_app_keys {
+                bundle_state.apps.remove(key);
+            }
+            if bundle_state.bundle.is_none()
+                && let PackageSource::Suite { bundle } = &record.source
+            {
+                bundle_state.bundle = Some(normalize_path(bundle));
+            }
+            install::save_bundle_state(&env.bundle_state_path, &bundle_state)?;
         }
-        if bundle_state.bundle.is_none()
-            && let PackageSource::Suite { bundle } = &record.source
-        {
-            bundle_state.bundle = Some(normalize_path(bundle));
+        write_registry_transition(
+            package_registry,
+            &raw,
+            &before_channel_state,
+            &[],
+            std::slice::from_ref(id),
+        )?;
+        Ok(removed)
+    })();
+    let removed = match outcome {
+        Ok(removed) => removed,
+        Err(error) => {
+            let rollback = restore_snapshots(&snapshots);
+            return Err(rollback_error(error, rollback));
         }
-        install::save_bundle_state(&install::bundle_state_file(), &bundle_state)?;
-    }
-    write_registry_transition(
-        &package_registry,
-        &raw,
-        &before_channel_state,
-        &[],
-        std::slice::from_ref(id),
-    )?;
+    };
     println!("uninstalled  {id} ({removed} files removed) [{source_label}]");
     Ok(())
 }
@@ -2108,17 +2312,18 @@ fn read_channel_source(
 fn read_suite_bundles(
     registry: &PackagesFile,
     platform: &str,
+    bundle_state: Result<&BundleInstallState, &str>,
     issues: &mut Vec<SourceIssue>,
     offers: &mut Offers,
 ) -> BTreeMap<PathBuf, Result<(), String>> {
     let mut attempts = BTreeMap::new();
-    let bundle_state = match install::load_bundle_state(&install::bundle_state_file()) {
+    let bundle_state = match bundle_state {
         Ok(state) => Some(state),
-        Err(error) => {
+        Err(reason) => {
             issues.push(SourceIssue {
                 kind: SourceKind::Suite,
                 detail: None,
-                reason: format!("could not read the bundle install state: {error:#}"),
+                reason: format!("could not read the bundle install state: {reason}"),
             });
             None
         }
@@ -2132,7 +2337,6 @@ fn read_suite_bundles(
         })
         .collect();
     if let Some(bundle) = bundle_state
-        .as_ref()
         .and_then(|state| state.bundle.as_ref())
         .filter(|bundle| !bundle.as_os_str().is_empty())
     {
@@ -2140,7 +2344,7 @@ fn read_suite_bundles(
     }
 
     if bundles.is_empty() {
-        let issue = match bundle_state.as_ref() {
+        let issue = match bundle_state {
             Some(state)
                 if state.apps.is_empty() && state.files.is_empty() && state.packages.is_empty() =>
             {
@@ -2591,4 +2795,150 @@ fn read_local_plugin_manifest(folder: &Path) -> anyhow::Result<LocalPluginManife
     let path = folder.join("plugin.json");
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use warpui_kit_platform::registry;
+
+    fn write(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, body).expect("write");
+    }
+
+    #[test]
+    fn off_rolls_back_membership_on_registry_failure_and_retry_succeeds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let platform = host_platform();
+        let bundle = base.join("bundle");
+        let bin_relative = "bin/warp-notes";
+        let desktop_relative = "applications/warp-notes.desktop";
+        write(&bundle.join(bin_relative), "app");
+        write(
+            &bundle.join(desktop_relative),
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+        );
+        let id = PackageId::app("warp-notes").expect("app id");
+        let index = package::BundlePackageIndex::new(vec![package::BundlePackage {
+            id: id.clone(),
+            kind: PackageKind::App,
+            name: "Warp Notes".to_string(),
+            version: "0.1.71".to_string(),
+            platform: platform.to_string(),
+            files: vec![desktop_relative.to_string(), bin_relative.to_string()],
+            requires: Vec::new(),
+            executable: Some(bin_relative.to_string()),
+        }]);
+        package::save_index(&bundle, &index).expect("save index");
+        let canonical_bundle = canonicalize(&bundle).expect("canonical bundle");
+
+        let roots = InstallRoots {
+            windows_prefix: base.join("prefix"),
+            bin_root: base.join("bin"),
+            data_root: base.join("share"),
+            appdata: base.join("appdata"),
+        };
+        let installed_bin = roots.bin_root.join("warp-notes");
+        let installed_desktop = roots.data_root.join("applications/warp-notes.desktop");
+        write(&installed_bin, "app");
+        write(
+            &installed_desktop,
+            "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+        );
+
+        let bundle_state_path = base.join("bundle-install.json");
+        let state = BundleInstallState {
+            platform: platform.to_string(),
+            files: vec![installed_bin.clone(), installed_desktop.clone()],
+            apps: BTreeMap::from([("warp-notes".to_string(), installed_bin.clone())]),
+            packages: vec![id.clone()],
+            bundle: Some(canonical_bundle.clone()),
+            ..BundleInstallState::default()
+        };
+        install::save_bundle_state(&bundle_state_path, &state).expect("save bundle state");
+
+        let apps_registry_path = base.join("apps.json");
+        let mut apps = registry::AppsFile::default();
+        apps.set("warp-notes", installed_bin.clone());
+        registry::write_at(&apps_registry_path, &apps).expect("write app registry");
+
+        let registry_dir = base.join("readonly");
+        fs::create_dir_all(&registry_dir).expect("mkdir registry dir");
+        let registry_path = registry_dir.join("packages.json");
+        let package_registry = PackageRegistry::at(&registry_path);
+        let mut record = PackageRecord::new(
+            id.clone(),
+            "Warp Notes",
+            "0.1.71",
+            platform,
+            PackageSource::Suite {
+                bundle: canonical_bundle.clone(),
+            },
+        );
+        record.files = vec![installed_desktop.clone(), installed_bin.clone()];
+        record.executable = Some(installed_bin.clone());
+        package_registry
+            .update(|file| {
+                file.insert(record.clone())?;
+                Ok(())
+            })
+            .expect("seed package registry");
+
+        let registry_before = fs::read(&registry_path).expect("registry before");
+        let state_before = fs::read(&bundle_state_path).expect("state before");
+        let apps_before = fs::read(&apps_registry_path).expect("apps before");
+
+        fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o555))
+            .expect("make registry read-only");
+        let env = ToggleEnv {
+            package_registry: package_registry.clone(),
+            channel_state_path: base.join("channel-state.json"),
+            bundle_state_path: bundle_state_path.clone(),
+            apps_registry_path: apps_registry_path.clone(),
+            roots: roots.clone(),
+        };
+        let first = off_with(&id, false, &env, &mut ClosePrompt::Yes);
+        fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore registry permissions");
+
+        let error = first.expect_err("the registry write must fail");
+        assert!(
+            format!("{error:#}").contains("package registry"),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read(&registry_path).expect("registry after failure"),
+            registry_before,
+            "the registry write failure must leave the registry record intact"
+        );
+        assert_eq!(
+            fs::read(&bundle_state_path).expect("state after failure"),
+            state_before,
+            "the bundle membership must be restored when the registry write fails"
+        );
+        assert_eq!(
+            fs::read(&apps_registry_path).expect("apps after failure"),
+            apps_before,
+            "the app registry must be restored when the registry write fails"
+        );
+        assert!(
+            !installed_bin.exists() && !installed_desktop.exists(),
+            "files removed before the failed registry write stay removed; retry must tolerate them"
+        );
+
+        off_with(&id, false, &env, &mut ClosePrompt::Yes).expect("retry off after failure");
+        let file = package_registry.load().expect("registry after retry");
+        assert!(file.installed(&id).is_none(), "{file:?}");
+        let state = install::load_bundle_state(&bundle_state_path).expect("state after retry");
+        assert!(!state.packages.contains(&id), "{state:?}");
+        assert_eq!(state.bundle, Some(canonical_bundle));
+        let apps = registry::read_at(&apps_registry_path).expect("apps after retry");
+        assert!(!apps.apps.contains_key("warp-notes"), "{apps:?}");
+        assert!(!installed_bin.exists() && !installed_desktop.exists());
+    }
 }
