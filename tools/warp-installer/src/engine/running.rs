@@ -125,7 +125,7 @@ pub fn close_running(
             process.executable.display()
         );
     }
-    if !prompt.approve("Close these running suite apps/CLIs and continue? [y/N] ")? {
+    if !prompt.approve("Close these running suite apps/CLIs and continue? [Y/n] ")? {
         bail!(
             "left running: {}; close them and retry",
             running

@@ -246,9 +246,8 @@ anything, they look for suite apps and their CLI companions (`warp-agent-cli`,
 `warp-flow-cli`, `warp-scribe-cli`, …) and plugin executables that are running
 from those files, or from a dev build of the same binary.
 Each process is printed and the engine asks
-`Close these running suite apps/CLIs and continue? [y/N]`. Answering no (or
-Enter) aborts before any file or state is changed. Answering yes closes the
-processes — SIGTERM then SIGKILL on Linux, `taskkill` then `taskkill /F` on
+`Close these running suite apps/CLIs and continue? [Y/n]`. Answering no aborts
+before any file or state is changed; Enter or yes closes the processes — SIGTERM then SIGKILL on Linux, `taskkill` then `taskkill /F` on
 Windows — waits for them to exit and then continues. `--yes` (`-y`) approves
 closing without asking, which is also the only way to proceed from a
 non-interactive session (a script or an agent) while such processes run.

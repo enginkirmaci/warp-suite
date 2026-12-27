@@ -70,8 +70,9 @@ Install
 
   install, update and uninstall check for running suite apps and their CLI
   companions before replacing or removing files. They list them and ask before
-  closing; --yes approves closing without asking. Without an interactive
-  terminal they refuse to continue while such processes run.
+  closing; Enter or yes approves closing, no aborts, and --yes approves closing
+  without asking. Without an interactive terminal they refuse to continue while
+  such processes run.
 
 Inspect
   status
@@ -177,8 +178,13 @@ fn confirm_stdin(question: &str) -> anyhow::Result<bool> {
     std::io::stdin()
         .read_line(&mut line)
         .context("read answer")?;
+    Ok(confirm_answer(&line))
+}
+
+/// An empty answer (Enter) confirms, matching the prompt's `[Y/n]` default.
+fn confirm_answer(line: &str) -> bool {
     let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+    answer.is_empty() || answer == "y" || answer == "yes"
 }
 
 fn setup_command(args: &[String]) -> anyhow::Result<()> {
@@ -1491,4 +1497,26 @@ fn kit_command(args: &[String]) -> anyhow::Result<()> {
     let archive = suite::kit_build(&root)?;
     println!("kits -> {}", archive.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirm_answer;
+
+    #[test]
+    fn enter_confirms_because_yes_is_the_default() {
+        assert!(confirm_answer(""));
+        assert!(confirm_answer("\n"));
+        assert!(confirm_answer("  \r\n"));
+    }
+
+    #[test]
+    fn explicit_yes_confirms_and_no_aborts() {
+        assert!(confirm_answer("y"));
+        assert!(confirm_answer("yes"));
+        assert!(confirm_answer("YES\n"));
+        assert!(!confirm_answer("n"));
+        assert!(!confirm_answer("no"));
+        assert!(!confirm_answer("anything else"));
+    }
 }

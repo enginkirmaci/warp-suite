@@ -450,7 +450,7 @@ Before `install`, `update`, `uninstall`, `packages on` or `packages off`
 replaces or removes installed files, it lists any suite apps, CLI companions
 (`warp-agent-cli`, `warp-flow-cli`, `warp-scribe-cli`, …) and plugin
 executables running from them and asks before closing them. Answering no aborts
-before anything changes. `--yes` approves closing without the question and is
+before anything changes; Enter or yes closes them. `--yes` approves closing without the question and is
 required when the command has no interactive terminal; `--dry-run` never
 closes anything.
 
