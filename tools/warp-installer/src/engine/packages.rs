@@ -8,7 +8,6 @@
 //! the channel configuration or any other user file.
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +18,7 @@ use super::install::{
     self, BundleInstallState, ChannelState as InstalledChannelState, InstallRoots,
 };
 use super::package;
+use super::plugins;
 use super::running::{self, ClosePrompt};
 use super::support::{canonicalize, host_platform};
 use warpui_kit_platform::packages::{
@@ -47,6 +47,16 @@ pub struct CatalogOptions {
     pub kind: Option<PackageKind>,
     /// Restrict the result by install state.
     pub state: CatalogState,
+}
+
+/// A channel configuration and manifest a caller already read (`channel
+/// update`), so package operations use that same channel without re-reading
+/// `~/.warp/channels.json` or opening the remote again.
+#[derive(Clone, Debug)]
+pub(super) struct ChannelSnapshot {
+    pub name: String,
+    pub config: channel::ChannelConfig,
+    pub manifest: channel::ChannelManifest,
 }
 
 /// One source that offers a package.
@@ -235,7 +245,7 @@ pub fn catalog(options: &CatalogOptions) -> anyhow::Result<PackageCatalog> {
         Ok(state) => Ok(state),
         Err(reason) => Err(reason.as_str()),
     };
-    catalog_from_registry(options, &platform, &registry_file, bundle_state)
+    catalog_from_registry(options, &platform, &registry_file, bundle_state, None)
 }
 
 fn catalog_from_registry(
@@ -243,11 +253,18 @@ fn catalog_from_registry(
     platform: &str,
     registry_file: &PackagesFile,
     bundle_state: Result<&BundleInstallState, &str>,
+    channel_snapshot: Option<&ChannelSnapshot>,
 ) -> anyhow::Result<PackageCatalog> {
     let mut issues = Vec::new();
     let mut offers: Offers = BTreeMap::new();
 
-    let channel_state = read_channel_source(options, platform, &mut issues, &mut offers)?;
+    let channel_state = read_channel_source(
+        options,
+        platform,
+        &mut issues,
+        &mut offers,
+        channel_snapshot,
+    )?;
     let suite_attempts = read_suite_bundles(
         registry_file,
         platform,
@@ -339,7 +356,7 @@ pub struct OnOptions {
     pub dry_run: bool,
 }
 
-fn package_source_label(source: &PackageSource) -> String {
+pub(super) fn package_source_label(source: &PackageSource) -> String {
     match source {
         PackageSource::Channel { channel } => format!("channel:{channel}"),
         PackageSource::Suite { bundle } => {
@@ -419,7 +436,7 @@ fn ambiguity_error<'a>(
         .collect::<Vec<_>>()
         .join(", ");
     anyhow::anyhow!(
-        "package `{id}` is available from multiple sources: {labels}; pass --source channel|suite|local-build"
+        "package `{id}` is available from multiple sources: {labels}; pass --source channel|suite|local-build|local-plugin"
     )
 }
 
@@ -438,7 +455,10 @@ fn ensure_source_available(source: &CatalogSource) -> anyhow::Result<()> {
         SourceKind::LocalBuild => {
             " (build the payload first with `warp-installer build --app <app>` or `warp-installer install --local --build`)"
         }
-        SourceKind::Channel | SourceKind::LocalPlugin => "",
+        SourceKind::LocalPlugin => {
+            " (restore the source folder or re-add the plugin in Warp Station)"
+        }
+        SourceKind::Channel => "",
     };
     bail!(
         "source `{}` is unavailable: {reason}{guidance}",
@@ -616,6 +636,44 @@ fn ensure_target_mode(
     Ok(())
 }
 
+/// A suite-sourced plugin only needs the recorded bundle to be the installed
+/// bundle; plugin packages do not participate in the app channel/local mode
+/// split.
+fn ensure_suite_source_matches(
+    id: &PackageId,
+    selected: &CatalogSource,
+    effective: &PackagesFile,
+    bundle_state: &BundleInstallState,
+) -> anyhow::Result<()> {
+    if selected.kind != SourceKind::Suite {
+        return Ok(());
+    }
+    match installed_bundle_source(effective, bundle_state)? {
+        Some(installed) => {
+            if let Some(selected_bundle) = selected.path.as_deref()
+                && !same_normalized_path(&installed, selected_bundle)
+            {
+                bail!(
+                    "suite source {} for `{id}` does not match the installed bundle {}",
+                    selected.label(),
+                    normalize_path(&installed).display()
+                );
+            }
+        }
+        None => {
+            if legacy_bundle_state(bundle_state) {
+                bail!(
+                    "the installed combined suite bundle has no package index (legacy bundle); per-package installs are unavailable. Run `warp-installer install --bundle <dir>` with a package-indexed bundle, or `warp-installer uninstall --bundle` first"
+                );
+            }
+            bail!(
+                "no combined suite bundle is installed; run `warp-installer install --bundle <dir>` first"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ResolvedNode {
     id: PackageId,
@@ -626,8 +684,11 @@ struct ResolvedNode {
 struct PlanBuilder<'a> {
     catalog: &'a PackageCatalog,
     effective: &'a PackagesFile,
+    bundle_state: &'a BundleInstallState,
     target_mode: SourceKind,
     target_bundle: Option<PathBuf>,
+    target_kind: PackageKind,
+    update_root: Option<&'a PackageId>,
     nodes: BTreeMap<PackageId, ResolvedNode>,
     order: Vec<PackageId>,
     stack: Vec<PackageId>,
@@ -640,7 +701,8 @@ impl PlanBuilder<'_> {
         source: CatalogSource,
         dependency_of: Option<PackageId>,
     ) -> anyhow::Result<()> {
-        if self.effective.installed(&id).is_some() {
+        let is_update_root = self.update_root == Some(&id) && dependency_of.is_none();
+        if !is_update_root && self.effective.installed(&id).is_some() {
             return Ok(());
         }
         if self.nodes.contains_key(&id) {
@@ -657,11 +719,6 @@ impl PlanBuilder<'_> {
         let requires = source.requires.clone();
         self.stack.push(id.clone());
         for requirement in requires {
-            if requirement.kind() != PackageKind::App {
-                bail!(
-                    "package `{id}` requires `{requirement}`, but plugin package dependencies are not handled by `packages on` yet"
-                );
-            }
             if self.effective.installed(&requirement).is_some() {
                 continue;
             }
@@ -674,30 +731,52 @@ impl PlanBuilder<'_> {
                 resolve_source_for(package, None, Some(&source)).with_context(|| {
                     format!("resolve dependency `{requirement}` required by `{id}`")
                 })?;
-            let target_suite = self.target_mode == SourceKind::Suite;
-            let dependency_suite = dependency_source.kind == SourceKind::Suite;
-            if target_suite != dependency_suite {
-                bail!(
-                    "`{id}` requires `{requirement}` from {} but this install cannot mix the combined suite bundle with channel/local app packages",
-                    dependency_source.label()
-                );
-            }
-            if target_suite {
-                let matches_target_bundle = self
-                    .target_bundle
-                    .as_deref()
-                    .zip(dependency_source.path.as_deref())
-                    .is_some_and(|(target, dependency)| same_normalized_path(target, dependency));
-                if !matches_target_bundle {
-                    bail!(
-                        "`{id}` requires `{requirement}` from suite {}, which is not the installed bundle {}",
-                        dependency_source.label(),
-                        self.target_bundle
+            match self.target_kind {
+                PackageKind::App => {
+                    let target_suite = self.target_mode == SourceKind::Suite;
+                    let dependency_suite = dependency_source.kind == SourceKind::Suite;
+                    if target_suite != dependency_suite {
+                        bail!(
+                            "`{id}` requires `{requirement}` from {} but this install cannot mix the combined suite bundle with channel/local app packages",
+                            dependency_source.label()
+                        );
+                    }
+                    if target_suite {
+                        let matches_target_bundle = self
+                            .target_bundle
                             .as_deref()
-                            .map(|bundle| normalize_path(bundle).display().to_string())
-                            .unwrap_or_else(|| "?".to_string())
-                    );
+                            .zip(dependency_source.path.as_deref())
+                            .is_some_and(|(target, dependency)| {
+                                same_normalized_path(target, dependency)
+                            });
+                        if !matches_target_bundle {
+                            bail!(
+                                "`{id}` requires `{requirement}` from suite {}, which is not the installed bundle {}",
+                                dependency_source.label(),
+                                self.target_bundle
+                                    .as_deref()
+                                    .map(|bundle| normalize_path(bundle).display().to_string())
+                                    .unwrap_or_else(|| "?".to_string())
+                            );
+                        }
+                    }
                 }
+                PackageKind::Plugin => match requirement.kind() {
+                    PackageKind::App => ensure_target_mode(
+                        &requirement,
+                        &dependency_source,
+                        self.effective,
+                        self.bundle_state,
+                    )
+                    .with_context(|| format!("dependency `{requirement}` required by `{id}`"))?,
+                    PackageKind::Plugin => ensure_suite_source_matches(
+                        &requirement,
+                        &dependency_source,
+                        self.effective,
+                        self.bundle_state,
+                    )
+                    .with_context(|| format!("dependency `{requirement}` required by `{id}`"))?,
+                },
             }
             self.add(requirement, dependency_source, Some(id.clone()))?;
         }
@@ -873,8 +952,12 @@ fn prepare_suite_install(
             bundle.display()
         )
     })?;
-    if entry.kind != PackageKind::App {
-        bail!("`{id}` is not an app package");
+    if entry.kind != id.kind() {
+        bail!(
+            "`{id}` is a {} package, but the suite index lists it as {}",
+            id.kind().as_str(),
+            entry.kind.as_str()
+        );
     }
     let plan = install::plan_bundle_package(&bundle, host_platform(), entry, roots)
         .with_context(|| format!("validate package `{id}` in {}", bundle.display()))?;
@@ -960,16 +1043,168 @@ fn local_source_error(id: &PackageId) -> Option<anyhow::Error> {
     ))
 }
 
+/// One validated plugin package payload ready to copy into Station's plugin
+/// folder.
+struct PluginPayload {
+    manifest: plugins::PluginManifest,
+    source_dir: PathBuf,
+    copies: Vec<(PathBuf, PathBuf)>,
+    install_dir: PathBuf,
+    files: Vec<PathBuf>,
+    executable: Option<PathBuf>,
+}
+
+fn plugin_platform_key(platform: &str) -> &'static str {
+    if platform == "windows-x64" {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// Validate a plugin package and resolve every owned file to its installed
+/// destination under `~/.warp/station/plugins/<id>/`.
+fn prepare_plugin_payload(
+    id: &PackageId,
+    manifest: plugins::PluginManifest,
+    source_dir: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<PluginPayload> {
+    if id.kind() != PackageKind::Plugin {
+        bail!("`{id}` is not a plugin package");
+    }
+    if manifest.id != id.name() {
+        bail!(
+            "plugin package `{id}` contains a manifest for `plugin:{}`, not `{id}`",
+            manifest.id
+        );
+    }
+    plugins::validate_package_members(source_dir, &manifest)
+        .with_context(|| format!("validate plugin package `{id}` at {}", source_dir.display()))?;
+    let relative_files = plugins::package_files(source_dir)
+        .with_context(|| format!("list plugin package `{id}` at {}", source_dir.display()))?;
+    let install_dir = roots.station_plugins.join(id.name());
+    let mut copies = Vec::with_capacity(relative_files.len());
+    let mut files = Vec::with_capacity(relative_files.len());
+    for relative in relative_files {
+        let destination = install_dir.join(&relative);
+        files.push(destination.clone());
+        copies.push((relative, destination));
+    }
+    files.sort();
+    let platform = host_platform();
+    let executable = match manifest.executable_for(plugin_platform_key(platform)) {
+        Some(relative) => {
+            let normalized = PathBuf::from(plugins::normalize_manifest_path(relative));
+            if !copies.iter().any(|(path, _)| path == &normalized) {
+                bail!(
+                    "plugin package `{id}` declared executable {relative:?} is not one of its package files"
+                );
+            }
+            Some(install_dir.join(normalized))
+        }
+        None => None,
+    };
+    Ok(PluginPayload {
+        manifest,
+        source_dir: source_dir.to_path_buf(),
+        copies,
+        install_dir,
+        files,
+        executable,
+    })
+}
+
+/// Extract a verified channel plugin archive by its declared format, validate
+/// its manifest with the Task 7 rules and against the channel entry, and build
+/// the install payload.
+fn extract_channel_plugin_payload(
+    id: &PackageId,
+    entry: &channel::ChannelEntry,
+    archive: &Path,
+    platform: &str,
+    scratch: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<PluginPayload> {
+    let extracted = scratch.join(format!("{}-channel-plugin", id.name()));
+    let _ = fs::remove_dir_all(&extracted);
+    match entry.format.as_str() {
+        "zip" => package::extract_zip(archive, &extracted)?,
+        "tar.gz" => package::extract_tar_gz(archive, &extracted)?,
+        other => bail!("unsupported plugin payload format `{other}`"),
+    }
+    let payload_root = package::payload_root(&extracted)?;
+    let manifest = plugins::PluginManifest::from_package(&payload_root).with_context(|| {
+        format!(
+            "validate plugin package `{id}` from channel `{}`",
+            channel::plugin_entry_name(id.name(), entry)
+        )
+    })?;
+    validate_channel_plugin_manifest(id, entry, &manifest, platform)?;
+    prepare_plugin_payload(id, manifest, &payload_root, roots)
+}
+
+fn validate_channel_plugin_manifest(
+    id: &PackageId,
+    entry: &channel::ChannelEntry,
+    manifest: &plugins::PluginManifest,
+    platform: &str,
+) -> anyhow::Result<()> {
+    if manifest.id != id.name() {
+        bail!(
+            "channel artifact for `{id}` contains a manifest for `plugin:{}`",
+            manifest.id
+        );
+    }
+    let expected_name = channel::plugin_entry_name(id.name(), entry);
+    if manifest.name != expected_name {
+        bail!(
+            "channel artifact for `{id}` manifest name {:?} does not match the channel entry name {:?}",
+            manifest.name,
+            expected_name
+        );
+    }
+    if manifest.version != entry.version {
+        bail!(
+            "channel artifact for `{id}` manifest version {} does not match the channel entry version {}",
+            manifest.version,
+            entry.version
+        );
+    }
+    if manifest.requires != entry.requires {
+        bail!("channel artifact for `{id}` manifest requirements do not match the channel entry");
+    }
+    let declared = manifest
+        .executable_for(plugin_platform_key(platform))
+        .map(plugins::normalize_manifest_path);
+    let expected = entry
+        .executable
+        .as_deref()
+        .map(plugins::normalize_manifest_path);
+    if declared != expected {
+        bail!("channel artifact for `{id}` executable does not match the channel entry");
+    }
+    Ok(())
+}
+
 enum PreparedInstall {
     Channel {
         entry: channel::ChannelEntry,
         archive: PathBuf,
     },
     ChannelDeferred,
+    ChannelPlugin {
+        entry: Box<channel::ChannelEntry>,
+        payload: Box<PluginPayload>,
+    },
+    ChannelPluginDeferred,
     Suite {
         plan: install::PlannedBundlePackage,
     },
     Local(LocalInstallSpec),
+    LocalPlugin {
+        payload: Box<PluginPayload>,
+    },
 }
 
 struct PreparedNode {
@@ -1028,6 +1263,8 @@ struct RollbackInstall {
     app_id: String,
     platform: String,
     executable: Option<PathBuf>,
+    /// The installed plugin folder this node wrote, when it is a plugin.
+    plugin_dir: Option<PathBuf>,
     /// Snapshots of every destination this node could touch, captured before
     /// the installer writes. Restoring an untouched existing file is a no-op;
     /// a newly written file is removed; an overwritten file gets its previous
@@ -1291,12 +1528,16 @@ fn rollback_on(
             }
         }
         if item.platform == "windows-x64"
+            && item.plugin_dir.is_none()
             && let Some(executable) = item
                 .executable
                 .as_deref()
                 .filter(|path| !path.as_os_str().is_empty())
         {
             install::prune_empty_app_dir(executable, &item.app_id);
+        }
+        if let Some(plugin_dir) = &item.plugin_dir {
+            install::prune_empty_plugin_dir(plugin_dir);
         }
     }
     if let Err(error) = restore_state_snapshots(state_snapshots) {
@@ -1341,6 +1582,9 @@ fn suite_app_registry_target(
     plan: &install::PlannedBundlePackage,
     platform: &str,
 ) -> Option<(String, PathBuf)> {
+    if plan.package.id.kind() != PackageKind::App {
+        return None;
+    }
     let executable = plan.executable.as_ref()?;
     let key = if platform == "windows-x64" {
         plan.package.files.iter().find_map(|relative| {
@@ -1374,13 +1618,52 @@ fn on_with(
     env: &ToggleEnv,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<()> {
-    if id.kind() != PackageKind::App {
+    install_with(id, options, env, close, false, None).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallOutcome {
+    AlreadyInstalled,
+    Installed,
+    Updated,
+}
+
+/// Install or update one package and its missing dependencies. `update_installed`
+/// allows replacing an installed channel-sourced plugin root (channel `update`);
+/// `channel_snapshot` supplies the channel manifest the caller already read.
+fn install_with(
+    id: &PackageId,
+    options: &OnOptions,
+    env: &ToggleEnv,
+    close: &mut ClosePrompt<'_>,
+    update_installed: bool,
+    channel_snapshot: Option<&ChannelSnapshot>,
+) -> anyhow::Result<InstallOutcome> {
+    let source_supported = matches!(
+        (id.kind(), options.source),
+        (_, None)
+            | (
+                PackageKind::App,
+                Some(SourceKind::Channel | SourceKind::Suite | SourceKind::LocalBuild),
+            )
+            | (
+                PackageKind::Plugin,
+                Some(SourceKind::Channel | SourceKind::Suite | SourceKind::LocalPlugin),
+            )
+    );
+    if !source_supported {
+        let kind = options.source.expect("a source was requested");
         bail!(
-            "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
+            "source `{}` cannot install {} packages",
+            kind.as_str(),
+            id.kind().as_str()
         );
     }
-    if options.source == Some(SourceKind::LocalPlugin) {
-        bail!("source `local-plugin` cannot install app packages");
+    if id.kind() == PackageKind::Plugin
+        && id.name() == "pomodoro"
+        && options.source == Some(SourceKind::LocalPlugin)
+    {
+        bail!("`plugin:pomodoro` is the first-party plugin and cannot use a `local-plugin` source");
     }
     if let Some(kind) = options.source
         && kind != SourceKind::Channel
@@ -1395,7 +1678,10 @@ fn on_with(
     let mut effective = raw.clone();
     migrate_legacy_records(&mut effective, &channel_state)?;
     let mut bundle_state = install::load_bundle_state(&env.bundle_state_path)?;
-    if let Some(record) = effective.installed(id) {
+    let previous_root = effective.installed(id).cloned();
+    if let Some(record) = &previous_root
+        && !update_installed
+    {
         if !options.dry_run {
             write_registry_transition(package_registry, &raw, &before_channel_state, &[], &[])?;
         }
@@ -1404,7 +1690,16 @@ fn on_with(
             record.version,
             package_source_label(&record.source)
         );
-        return Ok(());
+        return Ok(InstallOutcome::AlreadyInstalled);
+    }
+    if update_installed
+        && let Some(record) = &previous_root
+        && !matches!(record.source, PackageSource::Channel { .. })
+    {
+        bail!(
+            "`{id}` is installed from {} and is not updated from the channel; turn it off first with `warp-installer packages off {id}`",
+            package_source_label(&record.source)
+        );
     }
     let platform = host_platform().to_string();
     let catalog = catalog_from_registry(
@@ -1416,17 +1711,25 @@ fn on_with(
         &platform,
         &effective,
         Ok(&bundle_state),
+        channel_snapshot,
     )?;
     let Some(package) = catalog.package(id) else {
         if options.source == Some(SourceKind::Suite) {
-            return suite_source_error(id, &effective, &bundle_state);
+            suite_source_error(id, &effective, &bundle_state)?;
+            return Ok(InstallOutcome::Installed);
+        }
+        if options.source == Some(SourceKind::LocalPlugin) {
+            bail!(
+                "package `{id}` has no registered local-plugin source; add the plugin in Warp Station or install it from a channel or suite bundle"
+            );
         }
         if legacy_bundle_state(&bundle_state) && legacy_bundle_contains(&bundle_state, id) {
             bail!(
                 "`{id}` is part of the installed combined suite bundle, which has no package index (legacy bundle); per-package installs and removals are unavailable. Run `warp-installer uninstall --bundle` or install a package-indexed bundle"
             );
         }
-        if matches!(options.source, Some(SourceKind::LocalBuild) | None)
+        if id.kind() == PackageKind::App
+            && matches!(options.source, Some(SourceKind::LocalBuild) | None)
             && let Some(error) = local_source_error(id)
         {
             return Err(error);
@@ -1460,6 +1763,9 @@ fn on_with(
                     }
                 });
             if let Some(name) = selected {
+                if id.kind() == PackageKind::Plugin {
+                    bail!("channel `{name}` has no {platform} plugin artifact for `{id}`");
+                }
                 bail!(
                     "channel `{name}` has no {platform} artifact for `{}`",
                     id.name()
@@ -1471,7 +1777,11 @@ fn on_with(
         );
     };
     let target_source = resolve_source_for(package, options.source, None)?;
-    ensure_target_mode(id, &target_source, &effective, &bundle_state)?;
+    if id.kind() == PackageKind::App {
+        ensure_target_mode(id, &target_source, &effective, &bundle_state)?;
+    } else {
+        ensure_suite_source_matches(id, &target_source, &effective, &bundle_state)?;
+    }
     let target_bundle = if target_source.kind == SourceKind::Suite {
         target_source.path.clone()
     } else {
@@ -1480,8 +1790,11 @@ fn on_with(
     let mut builder = PlanBuilder {
         catalog: &catalog,
         effective: &effective,
+        bundle_state: &bundle_state,
         target_mode: target_source.kind,
         target_bundle,
+        target_kind: id.kind(),
+        update_root: update_installed.then_some(id),
         nodes: BTreeMap::new(),
         order: Vec::new(),
         stack: Vec::new(),
@@ -1501,26 +1814,81 @@ fn on_with(
         let install = match node.source.kind {
             SourceKind::Channel => {
                 if options.dry_run {
-                    PreparedInstall::ChannelDeferred
+                    match node.id.kind() {
+                        PackageKind::App => PreparedInstall::ChannelDeferred,
+                        PackageKind::Plugin => PreparedInstall::ChannelPluginDeferred,
+                    }
                 } else {
                     let channel_name = node.source.channel.clone().ok_or_else(|| {
                         anyhow::anyhow!("channel source for `{}` has no channel name", node.id)
                     })?;
-                    let artifact = channel::prepare_channel_install(
-                        &channel_name,
-                        node.id.name(),
-                        &platform,
-                        scratch
-                            .as_ref()
-                            .expect("a scratch directory exists outside dry-run")
-                            .path(),
-                    )
+                    let scratch_path = scratch
+                        .as_ref()
+                        .expect("a scratch directory exists outside dry-run")
+                        .path();
+                    let (entry, archive) = (|| -> anyhow::Result<(channel::ChannelEntry, PathBuf)> {
+                        match (channel_snapshot, node.id.kind()) {
+                            (Some(snapshot), _) if snapshot.name != channel_name => bail!(
+                                "channel source `{channel_name}` does not match the channel being updated"
+                            ),
+                            (Some(snapshot), PackageKind::App) => {
+                                let artifact = channel::prepare_channel_install_with(
+                                    &snapshot.config,
+                                    &snapshot.name,
+                                    node.id.name(),
+                                    &platform,
+                                    scratch_path,
+                                )?;
+                                Ok((artifact.entry, artifact.archive))
+                            }
+                            (Some(snapshot), PackageKind::Plugin) => {
+                                let artifact = channel::prepare_channel_plugin_install_with(
+                                    &snapshot.config,
+                                    &snapshot.name,
+                                    node.id.name(),
+                                    &platform,
+                                    scratch_path,
+                                )?;
+                                Ok((artifact.entry, artifact.archive))
+                            }
+                            (None, PackageKind::App) => {
+                                let artifact = channel::prepare_channel_install(
+                                    &channel_name,
+                                    node.id.name(),
+                                    &platform,
+                                    scratch_path,
+                                )?;
+                                Ok((artifact.entry, artifact.archive))
+                            }
+                            (None, PackageKind::Plugin) => {
+                                let artifact = channel::prepare_channel_plugin_install(
+                                    &channel_name,
+                                    node.id.name(),
+                                    &platform,
+                                    scratch_path,
+                                )?;
+                                Ok((artifact.entry, artifact.archive))
+                            }
+                        }
+                    })()
                     .with_context(|| {
                         format!("prepare `{}` from channel `{channel_name}`", node.id)
                     })?;
-                    PreparedInstall::Channel {
-                        entry: artifact.entry,
-                        archive: artifact.archive,
+                    if node.id.kind() == PackageKind::Plugin {
+                        let payload = extract_channel_plugin_payload(
+                            &node.id,
+                            &entry,
+                            &archive,
+                            &platform,
+                            scratch_path,
+                            &roots,
+                        )?;
+                        PreparedInstall::ChannelPlugin {
+                            entry: Box::new(entry),
+                            payload: Box::new(payload),
+                        }
+                    } else {
+                        PreparedInstall::Channel { entry, archive }
                     }
                 }
             }
@@ -1533,7 +1901,15 @@ fn on_with(
                 PreparedInstall::Local(spec)
             }
             SourceKind::LocalPlugin => {
-                bail!("source `local-plugin` cannot install app packages")
+                let folder = node.source.path.clone().ok_or_else(|| {
+                    anyhow::anyhow!("local-plugin source for `{}` has no source folder", node.id)
+                })?;
+                let folder = normalize_path(&folder);
+                let manifest = read_local_plugin_package(&node.id, &folder)?;
+                let payload = prepare_plugin_payload(&node.id, manifest, &folder, &roots)?;
+                PreparedInstall::LocalPlugin {
+                    payload: Box::new(payload),
+                }
             }
         };
         prepared.push(PreparedNode { node, install });
@@ -1541,10 +1917,23 @@ fn on_with(
 
     if options.dry_run {
         for node in &prepared {
-            println!("{}", plan_line(&node.node, "would install"));
+            let action = if update_installed
+                && previous_root.is_some()
+                && node.node.id == *id
+                && node.node.dependency_of.is_none()
+            {
+                "would update"
+            } else {
+                "would install"
+            };
+            println!("{}", plan_line(&node.node, action));
         }
         println!("dry run: no files or settings were changed");
-        return Ok(());
+        return Ok(if update_installed && previous_root.is_some() {
+            InstallOutcome::Updated
+        } else {
+            InstallOutcome::Installed
+        });
     }
 
     let mut targets = Vec::new();
@@ -1580,7 +1969,22 @@ fn on_with(
                     targets.extend(previous.files.iter().cloned());
                 }
             }
-            PreparedInstall::ChannelDeferred => {}
+            PreparedInstall::ChannelPlugin { payload, .. } => {
+                targets.extend(payload.files.iter().cloned());
+            }
+            PreparedInstall::LocalPlugin { payload } => {
+                targets.extend(payload.files.iter().cloned());
+            }
+            PreparedInstall::ChannelDeferred | PreparedInstall::ChannelPluginDeferred => {}
+        }
+        if update_installed
+            && node.node.id == *id
+            && let Some(previous) = &previous_root
+        {
+            targets.extend(previous.files.iter().cloned());
+            if let Some(executable) = &previous.executable {
+                targets.push(executable.clone());
+            }
         }
     }
     let state_snapshots = capture_state_snapshots(env)?;
@@ -1588,11 +1992,23 @@ fn on_with(
 
     let planned_lines: Vec<String> = prepared
         .iter()
-        .map(|node| plan_line(&node.node, "installed"))
+        .map(|node| {
+            let action = if update_installed
+                && previous_root.is_some()
+                && node.node.id == *id
+                && node.node.dependency_of.is_none()
+            {
+                "updated"
+            } else {
+                "installed"
+            };
+            plan_line(&node.node, action)
+        })
         .collect();
     let mut committed: Vec<RollbackInstall> = Vec::new();
     let mut app_edits: Vec<AppRegistryEdit> = Vec::new();
     let mut registry_undo: Option<RegistryUndo> = None;
+    let root_id = id;
     let outcome = (|| -> anyhow::Result<()> {
         let mut new_records = Vec::new();
         let mut channel_state_changed = false;
@@ -1615,6 +2031,7 @@ fn on_with(
                         app_id: app.clone(),
                         platform: platform.clone(),
                         executable: None,
+                        plugin_dir: None,
                         files: capture_planned_snapshots(&planned_files)?,
                     });
                     let after_executable =
@@ -1686,6 +2103,7 @@ fn on_with(
                         app_id: spec.channel_key.clone(),
                         platform: spec.platform.clone(),
                         executable: None,
+                        plugin_dir: None,
                         files: capture_planned_snapshots(&planned_files)?,
                     });
                     let after_executable = app_target_executable(
@@ -1765,6 +2183,8 @@ fn on_with(
                         app_id: id.name().to_string(),
                         platform: source.platform.clone(),
                         executable: None,
+                        plugin_dir: (id.kind() == PackageKind::Plugin)
+                            .then(|| roots.station_plugins.join(id.name())),
                         files: capture_planned_snapshots(&planned_files)?,
                     });
                     if let Some((key, after_executable)) =
@@ -1793,8 +2213,114 @@ fn on_with(
                     new_records.push(record);
                     bundle_state_changed = true;
                 }
+                PreparedInstall::ChannelPlugin { entry, payload } => {
+                    let channel_name = source.channel.clone().ok_or_else(|| {
+                        anyhow::anyhow!("channel source for `{id}` has no channel name")
+                    })?;
+                    let updating_this =
+                        update_installed && &id == root_id && previous_root.is_some();
+                    let mut planned_files = payload.files.clone();
+                    if updating_this && let Some(previous) = &previous_root {
+                        planned_files.extend(previous.files.iter().cloned());
+                    }
+                    committed.push(RollbackInstall {
+                        app_id: id.name().to_string(),
+                        platform: platform.clone(),
+                        executable: None,
+                        plugin_dir: Some(payload.install_dir.clone()),
+                        files: capture_planned_snapshots(&planned_files)?,
+                    });
+                    for (relative, destination) in &payload.copies {
+                        let source_file = payload.source_dir.join(relative);
+                        super::support::copy_file(&source_file, destination).with_context(
+                            || {
+                                format!(
+                                    "install `{id}` file {} -> {}",
+                                    source_file.display(),
+                                    destination.display()
+                                )
+                            },
+                        )?;
+                    }
+                    if updating_this && let Some(previous) = &previous_root {
+                        for old in &previous.files {
+                            if !payload.files.contains(old) {
+                                let _ = super::git::remove_file_if_exists(old);
+                            }
+                        }
+                        install::prune_empty_plugin_dir(&payload.install_dir);
+                    }
+                    let mut record = PackageRecord::new(
+                        id.clone(),
+                        payload.manifest.name.clone(),
+                        payload.manifest.version.clone(),
+                        platform.clone(),
+                        PackageSource::Channel {
+                            channel: channel_name.clone(),
+                        },
+                    );
+                    record.files = payload.files.clone();
+                    record.executable = payload.executable.clone();
+                    record.install_dir = Some(payload.install_dir.clone());
+                    record.requires = entry.requires.clone();
+                    record
+                        .validate()
+                        .with_context(|| format!("package record `{id}`"))?;
+                    new_records.push(record);
+                    channel_state.plugins.insert(
+                        id.name().to_string(),
+                        install::InstalledChannelPlugin {
+                            channel: channel_name,
+                            platform: platform.clone(),
+                            version: entry.version.clone(),
+                            commit: entry.commit.clone(),
+                            digest: entry.digest.clone(),
+                            format: entry.format.clone(),
+                            executable: payload.executable.clone(),
+                            files: payload.files.clone(),
+                        },
+                    );
+                    channel_state_changed = true;
+                }
+                PreparedInstall::LocalPlugin { payload } => {
+                    let folder = source.path.clone().ok_or_else(|| {
+                        anyhow::anyhow!("local-plugin source for `{id}` has no source folder")
+                    })?;
+                    let folder = normalize_path(&folder);
+                    committed.push(RollbackInstall {
+                        app_id: id.name().to_string(),
+                        platform: platform.clone(),
+                        executable: None,
+                        plugin_dir: Some(payload.install_dir.clone()),
+                        files: capture_planned_snapshots(&payload.files)?,
+                    });
+                    for (relative, destination) in &payload.copies {
+                        super::support::copy_file(&payload.source_dir.join(relative), destination)
+                            .with_context(|| {
+                                format!("install `{id}` file {}", destination.display())
+                            })?;
+                    }
+                    let mut record = PackageRecord::new(
+                        id.clone(),
+                        payload.manifest.name.clone(),
+                        payload.manifest.version.clone(),
+                        platform.clone(),
+                        PackageSource::LocalPlugin { folder },
+                    );
+                    record.files = payload.files.clone();
+                    record.executable = payload.executable.clone();
+                    record.install_dir = Some(payload.install_dir.clone());
+                    record.requires = payload.manifest.requires.clone();
+                    record
+                        .validate()
+                        .with_context(|| format!("package record `{id}`"))?;
+                    new_records.push(record);
+                }
                 PreparedInstall::ChannelDeferred => {
                     bail!("internal error: channel install was not prepared");
+                }
+                PreparedInstall::ChannelPluginDeferred => {
+                    bail!("internal error: channel plugin install was not prepared");
                 }
             }
         }
@@ -1825,13 +2351,64 @@ fn on_with(
     for line in planned_lines {
         println!("{line}");
     }
-    Ok(())
+    Ok(if update_installed && previous_root.is_some() {
+        InstallOutcome::Updated
+    } else {
+        InstallOutcome::Installed
+    })
+}
+
+/// What a channel plugin update did to the plugin package itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChannelPluginOutcome {
+    Installed,
+    Updated,
+}
+
+/// Install or update one channel plugin package and its missing dependencies
+/// as part of channel `update`, using the channel manifest the caller already
+/// read. Does not touch Station activation.
+pub(super) fn update_channel_plugin(
+    id: &PackageId,
+    snapshot: &ChannelSnapshot,
+    dry_run: bool,
+    state_path: &Path,
+    apps_registry_path: &Path,
+    roots: &InstallRoots,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<ChannelPluginOutcome> {
+    let env = ToggleEnv {
+        package_registry: install::package_registry_for(state_path),
+        channel_state_path: state_path.to_path_buf(),
+        bundle_state_path: install::bundle_state_for(state_path),
+        apps_registry_path: apps_registry_path.to_path_buf(),
+        roots: roots.clone(),
+    };
+    let outcome = install_with(
+        id,
+        &OnOptions {
+            source: Some(SourceKind::Channel),
+            channel: Some(snapshot.name.clone()),
+            dry_run,
+        },
+        &env,
+        close,
+        true,
+        Some(snapshot),
+    )?;
+    Ok(match outcome {
+        InstallOutcome::Updated => ChannelPluginOutcome::Updated,
+        InstallOutcome::Installed | InstallOutcome::AlreadyInstalled => {
+            ChannelPluginOutcome::Installed
+        }
+    })
 }
 
 struct RemovalPlan {
     delete_files: Vec<PathBuf>,
     app_registry_keys: Vec<String>,
     channel_state_keys: Vec<String>,
+    channel_plugin_keys: Vec<String>,
     bundle_membership: bool,
     bundle_app_keys: Vec<String>,
 }
@@ -1888,6 +2465,18 @@ fn confined_path(id: &PackageId, path: &Path, roots: &InstallRoots) -> anyhow::R
         );
     }
     Ok(resolved)
+}
+
+/// The installed plugin folder to prune after removing a plugin package, only
+/// when it resolves to a directory below the Station plugin root.
+fn plugin_install_dir_to_prune(record: &PackageRecord, roots: &InstallRoots) -> Option<PathBuf> {
+    let directory = record
+        .install_dir
+        .clone()
+        .unwrap_or_else(|| roots.station_plugins.join(record.id.name()));
+    let resolved = resolve_path(&directory)?;
+    let root = resolve_path(&roots.station_plugins)?;
+    (resolved.starts_with(&root) && resolved != root).then_some(directory)
 }
 
 fn owned_files(record: &PackageRecord) -> Vec<PathBuf> {
@@ -1981,7 +2570,46 @@ fn validate_removal(
         .map(|(file, _)| file)
         .collect::<Vec<_>>();
     match &record.source {
+        PackageSource::Channel { .. } if record.kind == PackageKind::Plugin => {
+            if bundle_state.packages.contains(id) {
+                bail!(
+                    "package `{id}` is also registered in the installed suite bundle; run `warp-installer uninstall --bundle` before removing a channel install"
+                );
+            }
+            let channel_plugin_keys = if channel_state.plugins.contains_key(id.name()) {
+                vec![id.name().to_string()]
+            } else {
+                Vec::new()
+            };
+            Ok(RemovalPlan {
+                delete_files,
+                app_registry_keys: Vec::new(),
+                channel_state_keys: Vec::new(),
+                channel_plugin_keys,
+                bundle_membership: false,
+                bundle_app_keys: Vec::new(),
+            })
+        }
+        PackageSource::LocalPlugin { .. } => {
+            if record.kind != PackageKind::Plugin {
+                bail!("`{id}` is not a plugin package but its record uses a local-plugin source");
+            }
+            Ok(RemovalPlan {
+                delete_files,
+                app_registry_keys: Vec::new(),
+                channel_state_keys: Vec::new(),
+                channel_plugin_keys: Vec::new(),
+                bundle_membership: false,
+                bundle_app_keys: Vec::new(),
+            })
+        }
         PackageSource::Channel { .. } | PackageSource::LocalBuild { .. } => {
+            if record.kind != PackageKind::App {
+                bail!(
+                    "`{id}` is a plugin package but its record uses a {} source; refusing to remove it",
+                    record.source.kind().as_str()
+                );
+            }
             if bundle_state.packages.contains(id) {
                 bail!(
                     "package `{id}` is also registered in the installed suite bundle; run `warp-installer uninstall --bundle` before removing a channel or local install"
@@ -2023,18 +2651,21 @@ fn validate_removal(
                 delete_files,
                 app_registry_keys,
                 channel_state_keys: matched_keys.into_iter().collect(),
+                channel_plugin_keys: Vec::new(),
                 bundle_membership: false,
                 bundle_app_keys: Vec::new(),
             })
         }
         PackageSource::Suite { bundle } => {
-            if let Some((key, _)) = channel_state.apps.iter().find(|(key, installed)| {
-                *key == id.name()
-                    || record
-                        .executable
-                        .as_ref()
-                        .is_some_and(|executable| executable == &installed.executable)
-            }) {
+            if record.kind == PackageKind::App
+                && let Some((key, _)) = channel_state.apps.iter().find(|(key, installed)| {
+                    *key == id.name()
+                        || record
+                            .executable
+                            .as_ref()
+                            .is_some_and(|executable| executable == &installed.executable)
+                })
+            {
                 bail!(
                     "the installed state for `{id}` ({key}) belongs to a channel or local install and does not match the suite package record; run `warp-installer uninstall --app {key}` first"
                 );
@@ -2151,34 +2782,36 @@ fn validate_removal(
                     "package `{id}` is not registered in the installed suite bundle and the bundle state has no recorded source; refusing to remove it"
                 );
             }
-            let bundle_app_keys = record
-                .executable
-                .as_ref()
-                .map(|executable| {
-                    bundle_state
-                        .apps
-                        .iter()
-                        .filter(|(_, installed)| *installed == executable)
-                        .map(|(key, _)| key.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let bundle_app_keys = if record.kind == PackageKind::App {
+                record
+                    .executable
+                    .as_ref()
+                    .map(|executable| {
+                        bundle_state
+                            .apps
+                            .iter()
+                            .filter(|(_, installed)| *installed == executable)
+                            .map(|(key, _)| key.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut app_registry_keys = bundle_app_keys.clone();
-            if !app_registry_keys.iter().any(|key| key == id.name()) {
+            if record.kind == PackageKind::App
+                && !app_registry_keys.iter().any(|key| key == id.name())
+            {
                 app_registry_keys.push(id.name().to_string());
             }
             Ok(RemovalPlan {
                 delete_files,
                 app_registry_keys,
                 channel_state_keys: Vec::new(),
+                channel_plugin_keys: Vec::new(),
                 bundle_membership: true,
                 bundle_app_keys,
             })
-        }
-        PackageSource::LocalPlugin { .. } => {
-            bail!(
-                "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
-            )
         }
     }
 }
@@ -2200,11 +2833,6 @@ fn off_with(
     env: &ToggleEnv,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<()> {
-    if id.kind() != PackageKind::App {
-        bail!(
-            "`{id}` is a plugin package; plugin package install and removal are not supported by `packages on/off` yet"
-        );
-    }
     let package_registry = &env.package_registry;
     let raw = package_registry.load()?;
     let mut channel_state = install::load_state(&env.channel_state_path)?;
@@ -2270,34 +2898,41 @@ fn off_with(
             .executable
             .as_deref()
             .filter(|path| !path.as_os_str().is_empty());
-        let removed = match executable {
-            Some(executable) => install::uninstall_files(
-                executable,
-                &record.platform,
-                &removal.delete_files,
-                id.name(),
-            )?,
-            None => install::remove_files_only(&removal.delete_files, id.name())?,
-        };
-        install::refresh_desktop_caches(&roots.data_root);
-        if let Some(executable) = &record.executable {
-            for key in &removal.app_registry_keys {
-                remove_app_registry_entry_recording(
-                    registry_path,
-                    key,
+        let removed = if record.kind == PackageKind::Plugin {
+            install::remove_files_only(&removal.delete_files, id.name())?
+        } else {
+            match executable {
+                Some(executable) => install::uninstall_files(
                     executable,
-                    &mut app_edits,
-                )?;
+                    &record.platform,
+                    &removal.delete_files,
+                    id.name(),
+                )?,
+                None => install::remove_files_only(&removal.delete_files, id.name())?,
+            }
+        };
+        if record.kind == PackageKind::App {
+            install::refresh_desktop_caches(&roots.data_root);
+            if let Some(executable) = &record.executable {
+                for key in &removal.app_registry_keys {
+                    remove_app_registry_entry_recording(
+                        registry_path,
+                        key,
+                        executable,
+                        &mut app_edits,
+                    )?;
+                }
             }
         }
-        if !removal.channel_state_keys.is_empty() {
-            let mut changed = false;
-            for key in &removal.channel_state_keys {
-                changed |= channel_state.apps.remove(key).is_some();
-            }
-            if changed {
-                install::save_state(&env.channel_state_path, &channel_state)?;
-            }
+        let mut channel_state_changed = false;
+        for key in &removal.channel_state_keys {
+            channel_state_changed |= channel_state.apps.remove(key).is_some();
+        }
+        for key in &removal.channel_plugin_keys {
+            channel_state_changed |= channel_state.plugins.remove(key).is_some();
+        }
+        if channel_state_changed {
+            install::save_state(&env.channel_state_path, &channel_state)?;
         }
         if removal.bundle_membership {
             bundle_state.packages.retain(|package| package != id);
@@ -2318,6 +2953,11 @@ fn off_with(
             &[],
             std::slice::from_ref(id),
         )?;
+        if record.kind == PackageKind::Plugin
+            && let Some(install_dir) = plugin_install_dir_to_prune(&record, &roots)
+        {
+            install::prune_empty_plugin_dir(&install_dir);
+        }
         Ok(removed)
     })();
     let removed = match outcome {
@@ -2331,7 +2971,9 @@ fn off_with(
                 registry_path,
                 &app_edits,
             );
-            install::refresh_desktop_caches(&roots.data_root);
+            if record.kind == PackageKind::App {
+                install::refresh_desktop_caches(&roots.data_root);
+            }
             let error = error.context(format!(
                 "removing `{id}` did not complete; files may already be removed and the package state was restored; retry `warp-installer packages off {id}` to finish removing it"
             ));
@@ -2548,8 +3190,16 @@ fn read_channel_source(
     platform: &str,
     issues: &mut Vec<SourceIssue>,
     offers: &mut Offers,
+    snapshot: Option<&ChannelSnapshot>,
 ) -> anyhow::Result<ChannelState> {
     let mut state = ChannelState::default();
+    if let Some(snapshot) = snapshot {
+        state.known.insert(snapshot.name.clone());
+        state.selected = Some(snapshot.name.clone());
+        state.selected_result = Some(Ok(()));
+        insert_channel_offers(&snapshot.manifest, &snapshot.name, platform, issues, offers);
+        return Ok(state);
+    }
     let path = channel::channels_file();
     let config = match channel::load_channels(&path) {
         Ok(config) => config,
@@ -2658,45 +3308,90 @@ fn read_channel_source(
             state.selected_result = Some(Err(reason));
         }
         Ok(Some(manifest)) => {
-            for (app, platforms) in &manifest.apps {
-                let Some(entry) = platforms.get(platform) else {
-                    continue;
-                };
-                let id = match PackageId::app(app) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        issues.push(SourceIssue {
-                            kind: SourceKind::Channel,
-                            detail: Some(channel_name.clone()),
-                            reason: format!(
-                                "channel app `{app}` is not a valid package id: {error}"
-                            ),
-                        });
-                        continue;
-                    }
-                };
-                let name = if entry.display_name.trim().is_empty() {
-                    app.clone()
-                } else {
-                    entry.display_name.clone()
-                };
-                let source = CatalogSource {
-                    kind: SourceKind::Channel,
-                    channel: Some(channel_name.clone()),
-                    path: None,
-                    name,
-                    version: entry.version.clone(),
-                    platform: platform.to_string(),
-                    requires: entry.requires.clone(),
-                    available: true,
-                    unavailable_reason: None,
-                };
-                insert_offer(offers, id, source);
-            }
+            insert_channel_offers(&manifest, &channel_name, platform, issues, offers);
             state.selected_result = Some(Ok(()));
         }
     }
     Ok(state)
+}
+
+/// Add the app and plugin packages a channel manifest offers for `platform`.
+fn insert_channel_offers(
+    manifest: &channel::ChannelManifest,
+    channel_name: &str,
+    platform: &str,
+    issues: &mut Vec<SourceIssue>,
+    offers: &mut Offers,
+) {
+    for (app, platforms) in &manifest.apps {
+        let Some(entry) = platforms.get(platform) else {
+            continue;
+        };
+        let id = match PackageId::app(app) {
+            Ok(id) => id,
+            Err(error) => {
+                issues.push(SourceIssue {
+                    kind: SourceKind::Channel,
+                    detail: Some(channel_name.to_string()),
+                    reason: format!("channel app `{app}` is not a valid package id: {error}"),
+                });
+                continue;
+            }
+        };
+        let name = if entry.display_name.trim().is_empty() {
+            app.clone()
+        } else {
+            entry.display_name.clone()
+        };
+        let source = CatalogSource {
+            kind: SourceKind::Channel,
+            channel: Some(channel_name.to_string()),
+            path: None,
+            name,
+            version: entry.version.clone(),
+            platform: platform.to_string(),
+            requires: entry.requires.clone(),
+            available: true,
+            unavailable_reason: None,
+        };
+        insert_offer(offers, id, source);
+    }
+    for (plugin, platforms) in &manifest.plugins {
+        let Some(entry) = platforms.get(platform) else {
+            continue;
+        };
+        let id = match PackageId::plugin(plugin) {
+            Ok(id) => id,
+            Err(error) => {
+                issues.push(SourceIssue {
+                    kind: SourceKind::Channel,
+                    detail: Some(channel_name.to_string()),
+                    reason: format!("channel plugin `{plugin}` is not a valid package id: {error}"),
+                });
+                continue;
+            }
+        };
+        if let Err(error) = channel::validate_plugin_entry(plugin, entry) {
+            issues.push(SourceIssue {
+                kind: SourceKind::Channel,
+                detail: Some(channel_name.to_string()),
+                reason: format!("channel plugin `{plugin}` is invalid: {error:#}"),
+            });
+            continue;
+        }
+        let source = CatalogSource {
+            kind: SourceKind::Channel,
+            channel: Some(channel_name.to_string()),
+            path: None,
+            name: channel::plugin_entry_name(plugin, entry),
+            version: entry.version.clone(),
+            platform: platform.to_string(),
+            requires: entry.requires.clone(),
+            available: true,
+            unavailable_reason: None,
+        };
+        insert_offer(offers, id, source);
+    }
 }
 
 fn read_suite_bundles(
@@ -2943,23 +3638,23 @@ fn read_known_local_sources(platform: &str, registry: &PackagesFile, offers: &mu
             }
             PackageSource::LocalPlugin { folder } => {
                 let path = normalize_path(folder);
-                let manifest = read_local_plugin_manifest(&path);
-                let available = path.is_dir() && manifest.is_ok();
+                let validation = read_local_plugin_package(id, &path);
+                let available = path.is_dir() && validation.is_ok();
                 let unavailable_reason = if !path.is_dir() {
                     Some(format!("source folder {} does not exist", path.display()))
                 } else {
-                    manifest.as_ref().err().map(|error| format!("{error:#}"))
+                    validation.as_ref().err().map(|error| format!("{error:#}"))
                 };
-                let manifest = manifest.ok();
+                let manifest = validation.ok();
                 let name = manifest
                     .as_ref()
-                    .and_then(|manifest| manifest.name.clone())
+                    .map(|manifest| manifest.name.clone())
                     .filter(|name| !name.trim().is_empty())
                     .or_else(|| record.map(|record| record.name.clone()))
                     .unwrap_or_else(|| id.name().to_string());
                 let version = manifest
                     .as_ref()
-                    .and_then(|manifest| manifest.version.clone())
+                    .map(|manifest| manifest.version.clone())
                     .filter(|version| !version.trim().is_empty())
                     .or_else(|| record.map(|record| record.version.clone()))
                     .unwrap_or_else(|| "unknown".to_string());
@@ -3022,12 +3717,17 @@ fn ensure_record_sources(
             }
             PackageSource::LocalPlugin { folder } => {
                 let path = normalize_path(folder);
-                let available = path.is_dir();
-                (
-                    available,
-                    (!available)
-                        .then(|| format!("source folder {} does not exist", path.display())),
-                )
+                if !path.is_dir() {
+                    (
+                        false,
+                        Some(format!("source folder {} does not exist", path.display())),
+                    )
+                } else {
+                    match read_local_plugin_package(id, &path) {
+                        Ok(_) => (true, None),
+                        Err(error) => (false, Some(format!("{error:#}"))),
+                    }
+                }
             }
         };
         let source = CatalogSource {
@@ -3171,20 +3871,32 @@ fn path_label(path: Option<&Path>) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-#[derive(Debug, Deserialize)]
-struct LocalPluginManifest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    requires: Vec<PackageId>,
-}
-
-fn read_local_plugin_manifest(folder: &Path) -> anyhow::Result<LocalPluginManifest> {
-    let path = folder.join("plugin.json");
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+/// Validate a local-plugin source folder with the real plugin manifest
+/// contract and the reserved local-id policy. The folder must be a plugin
+/// package whose manifest id matches the package id and whose package files
+/// include its manifest and declared executable.
+fn read_local_plugin_package(
+    id: &PackageId,
+    folder: &Path,
+) -> anyhow::Result<plugins::PluginManifest> {
+    if id.kind() != PackageKind::Plugin {
+        bail!("a `local-plugin` source can only install plugin packages, not `{id}`");
+    }
+    let manifest = plugins::PluginManifest::from_package(folder)
+        .with_context(|| format!("validate local plugin package {}", folder.display()))?;
+    if manifest.id == "pomodoro" {
+        bail!("`plugin:pomodoro` is the first-party plugin and cannot use a `local-plugin` source");
+    }
+    if manifest.id != id.name() {
+        bail!(
+            "local plugin package {} contains a manifest for `plugin:{}`, not `{id}`",
+            folder.display(),
+            manifest.id
+        );
+    }
+    plugins::validate_package_members(folder, &manifest)
+        .with_context(|| format!("validate local plugin package {}", folder.display()))?;
+    Ok(manifest)
 }
 
 #[cfg(all(test, unix))]

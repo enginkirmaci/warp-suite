@@ -61,7 +61,8 @@ Install
   install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run] [--yes]
         install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
   update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run] [--yes]
-        fetch only artifacts whose digest differs from the installed state and install them
+        fetch only artifacts whose digest differs from the installed state and install them;
+        channel plugin packages update too unless --app selects apps only
   uninstall [--app NAME]... | --all | --bundle [--yes]
         remove channel- or locally-installed apps and their recorded files
 
@@ -76,11 +77,11 @@ Inspect
   packages list [--installed|--available] [--kind app|plugin] [--channel NAME]
         list installed and available app and plugin packages from channels,
         suite bundles, local builds and recorded local plugins
-  packages on <package-id> [--source channel|suite|local-build] [--channel NAME] [--dry-run] [--yes]
-        install an app package and its missing dependencies from a known source;
+  packages on <package-id> [--source channel|suite|local-build|local-plugin] [--channel NAME] [--dry-run] [--yes]
+        install an app or plugin package and its missing dependencies from a known source;
         --dry-run prints the resolved plan without changing anything
   packages off <package-id> [--dry-run] [--yes]
-        remove an app package and only its owned files and registrations;
+        remove an app or plugin package and only its owned files and registrations;
         refuses while another installed package requires it
   version | --version
         print the delivery engine's version
@@ -98,6 +99,7 @@ Examples:
   warp-installer update --channel team  # Install team artifacts that differ from the installed state.
   warp-installer build --changed --dry-run  # Report which apps would rebuild without starting a build.
   warp-installer packages list --kind plugin  # Show plugin packages from every known source.
+  warp-installer packages on plugin:pomodoro  # Install a plugin package and its app dependency.
   warp-installer --version  # Print the delivery engine version.
 "
 }

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -399,6 +399,46 @@ pub fn artifact_tag(app: &str, platform: &str, digest: &str) -> String {
 pub fn plugin_artifact_tag(plugin: &str, platform: &str, digest: &str) -> String {
     let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
     format!("artifacts/plugins/{plugin}/{platform}/{hex}")
+}
+
+/// The name a channel plugin entry carries: `name` for entries written by this
+/// engine, falling back to `display_name`, then the bare id.
+pub(super) fn plugin_entry_name(plugin: &str, entry: &ChannelEntry) -> String {
+    if !entry.name.trim().is_empty() {
+        entry.name.trim().to_string()
+    } else if !entry.display_name.trim().is_empty() {
+        entry.display_name.trim().to_string()
+    } else {
+        plugin.to_string()
+    }
+}
+
+/// Check the fields a channel's plugin entry carries before its artifact is
+/// fetched. The packaged manifest is validated again against the entry after
+/// extraction.
+pub(super) fn validate_plugin_entry(plugin: &str, entry: &ChannelEntry) -> anyhow::Result<()> {
+    let id = PackageId::plugin(plugin)
+        .map_err(|error| anyhow!("plugin `{plugin}` is not a valid package id: {error}"))?;
+    if entry.name.trim().is_empty() && entry.display_name.trim().is_empty() {
+        bail!("channel plugin `{id}` has no name");
+    }
+    if entry.version.trim().is_empty() {
+        bail!("channel plugin `{id}` has no version");
+    }
+    let mut seen = BTreeSet::new();
+    for requirement in &entry.requires {
+        if requirement == &id {
+            bail!("channel plugin `{id}` requires itself");
+        }
+        if !seen.insert(requirement) {
+            bail!("channel plugin `{id}` lists `{requirement}` more than once in requires");
+        }
+    }
+    if let Some(executable) = &entry.executable {
+        plugins::validate_executable_relative(executable)
+            .with_context(|| format!("channel plugin `{id}` executable"))?;
+    }
+    Ok(())
 }
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {
@@ -854,6 +894,7 @@ pub fn publish(
     } else {
         Vec::new()
     };
+    plugins::validate_plugin_cycles(&selected_plugins)?;
     let mut summary = PublishSummary::default();
     let mut pending: Vec<(String, PackageInfo, Option<ChannelEntry>)> = Vec::new();
     let mut pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)> = Vec::new();
@@ -1066,6 +1107,7 @@ fn publish_local(
     } else {
         Vec::new()
     };
+    plugins::validate_plugin_cycles(&selected_plugins)?;
     let explicit = !options.apps.is_empty();
     let explicit_plugins = !options.plugins.is_empty();
     let dist_root = suite.root.join("dist").join(platform);
@@ -1623,6 +1665,21 @@ pub fn update(
             }
         }
     }
+    // With no app selector, channel plugins are installed/updated too; an app
+    // selector keeps the command app-only.
+    let plugin_entries: Vec<(String, ChannelEntry)> = if options.apps.is_empty() {
+        manifest
+            .plugins
+            .iter()
+            .filter_map(|(plugin, platforms)| {
+                platforms
+                    .get(platform)
+                    .map(|entry| (plugin.clone(), entry.clone()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut state = install::load_state(&context.state_path)?;
     let before_state = state.clone();
@@ -1638,7 +1695,9 @@ pub fn update(
     let mut effective_packages = raw_packages.clone();
     super::packages::migrate_legacy_records(&mut effective_packages, &before_state)?;
     let bundle_state = install::load_bundle_state(&install::bundle_state_for(&context.state_path))?;
-    if super::packages::bundle_mode_active(&effective_packages, &bundle_state) {
+    if super::packages::bundle_mode_active(&effective_packages, &bundle_state)
+        && !entries.is_empty()
+    {
         bail!(
             "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
              before updating apps from channel `{channel_name}`"
@@ -1825,6 +1884,94 @@ pub fn update(
             &[],
         )?;
     }
+    if !plugin_entries.is_empty() {
+        let snapshot = super::packages::ChannelSnapshot {
+            name: channel_name.to_string(),
+            config: channel.clone(),
+            manifest: manifest.clone(),
+        };
+        for (plugin, entry) in plugin_entries {
+            let label = format!("plugin:{plugin}");
+            let id = match PackageId::plugin(&plugin) {
+                Ok(id) => id,
+                Err(error) => {
+                    println!("error        {label}: {error}");
+                    summary.failed.push(label);
+                    continue;
+                }
+            };
+            if let Err(error) = validate_plugin_entry(&plugin, &entry) {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                continue;
+            }
+            let freshness = (|| -> anyhow::Result<Option<String>> {
+                let state = install::load_state(&context.state_path)?;
+                let package_registry = install::package_registry_for(&context.state_path);
+                let mut effective = package_registry.load()?;
+                super::packages::migrate_legacy_records(&mut effective, &state)?;
+                if let Some(record) = effective.installed(&id) {
+                    if !matches!(record.source, PackageSource::Channel { .. }) {
+                        return Ok(Some(format!(
+                            "installed from {} (run `warp-installer packages off {id}` first)",
+                            super::packages::package_source_label(&record.source)
+                        )));
+                    }
+                    if options.only_missing {
+                        return Ok(Some("already installed".to_string()));
+                    }
+                    if let Some(managed) = state.plugins.get(&plugin) {
+                        let files_present = managed.files.iter().all(|file| file.is_file())
+                            && managed
+                                .executable
+                                .as_ref()
+                                .is_none_or(|executable| executable.is_file());
+                        if files_present
+                            && managed.channel == channel_name
+                            && managed.version == entry.version
+                            && digest_matches(&managed.digest, &entry.digest)
+                        {
+                            return Ok(Some(format!("already installed at {}", entry.version)));
+                        }
+                    }
+                }
+                Ok(None)
+            })();
+            match freshness {
+                Ok(Some(reason)) => {
+                    println!("skip         {label}: {reason}");
+                    summary.skipped.push(label);
+                    continue;
+                }
+                Err(error) => {
+                    println!("error        {label}: {error:#}");
+                    summary.failed.push(label);
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            match super::packages::update_channel_plugin(
+                &id,
+                &snapshot,
+                options.dry_run,
+                &context.state_path,
+                &context.registry_path,
+                &context.roots,
+                close,
+            ) {
+                Ok(super::packages::ChannelPluginOutcome::Installed) => {
+                    summary.installed.push(label);
+                }
+                Ok(super::packages::ChannelPluginOutcome::Updated) => {
+                    summary.updated.push(label);
+                }
+                Err(error) => {
+                    println!("error        {label}: {error:#}");
+                    summary.failed.push(label);
+                }
+            }
+        }
+    }
     Ok(summary)
 }
 
@@ -1903,6 +2050,18 @@ pub(super) fn prepare_channel_install(
             "channel `{channel_name}` is not configured; run `warp-installer channel set <name> <repo>` first"
         )
     })?;
+    prepare_channel_install_with(channel, channel_name, app, platform, scratch)
+}
+
+/// Resolve one app entry using a channel configuration the caller already
+/// holds, fetch the artifact and verify its digest and size.
+pub(super) fn prepare_channel_install_with(
+    channel: &ChannelConfig,
+    channel_name: &str,
+    app: &str,
+    platform: &str,
+    scratch: &Path,
+) -> anyhow::Result<PreparedChannelArtifact> {
     ensure_channel_platform(channel, channel_name, platform)?;
     let remote = OpenChannel::open(channel, true, false)?;
     let manifest = remote
@@ -1934,7 +2093,9 @@ pub fn prepare_channel_plugin_install(
     prepare_channel_plugin_install_with(channel, channel_name, plugin_id, platform, scratch)
 }
 
-fn prepare_channel_plugin_install_with(
+/// Resolve one plugin entry using a channel configuration the caller already
+/// holds, fetch its artifact and verify its digest and size.
+pub(super) fn prepare_channel_plugin_install_with(
     channel: &ChannelConfig,
     channel_name: &str,
     plugin_id: &str,
@@ -1956,6 +2117,7 @@ fn prepare_channel_plugin_install_with(
                 "channel `{channel_name}` has no {platform} plugin artifact for `plugin:{plugin_id}`"
             )
         })?;
+    validate_plugin_entry(plugin_id, &entry)?;
     let archive = fetch_verified_plugin_archive(&remote, plugin_id, &entry, scratch)?;
     Ok(PreparedChannelArtifact { entry, archive })
 }

@@ -33,6 +33,10 @@ pub struct ChannelState {
     pub schema_version: u32,
     #[serde(default)]
     pub apps: BTreeMap<String, InstalledApp>,
+    /// Channel-installed plugin packages, keyed by bare plugin id. Absent from
+    /// state files written before plugin packages were installable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, InstalledChannelPlugin>,
 }
 
 fn state_schema() -> u32 {
@@ -44,6 +48,7 @@ impl Default for ChannelState {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             apps: BTreeMap::new(),
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -58,6 +63,23 @@ pub struct InstalledApp {
     pub format: String,
     pub mode: String,
     pub executable: PathBuf,
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+}
+
+/// One channel-installed plugin package. It mirrors [`InstalledApp`] for the
+/// fields `channel update` needs to skip an unchanged digest and remove stale
+/// files; an app-backed plugin has no executable.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstalledChannelPlugin {
+    pub channel: String,
+    pub platform: String,
+    pub version: String,
+    pub commit: String,
+    pub digest: String,
+    pub format: String,
+    #[serde(default)]
+    pub executable: Option<PathBuf>,
     #[serde(default)]
     pub files: Vec<PathBuf>,
 }
@@ -1248,6 +1270,34 @@ pub(super) fn prune_empty_app_dir(executable: &Path, app_id: &str) {
     }
 }
 
+/// Remove empty directories at and below `install_dir` after a plugin's owned
+/// files are gone. Files are never removed; a folder holding any unowned file
+/// stays. Returns whether `install_dir` itself was removed.
+pub(super) fn prune_empty_plugin_dir(install_dir: &Path) -> bool {
+    fn prune(directory: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return false;
+        };
+        let mut empty = true;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                empty = false;
+                continue;
+            };
+            if metadata.is_dir() {
+                if !prune(&path) {
+                    empty = false;
+                }
+            } else {
+                empty = false;
+            }
+        }
+        empty && fs::remove_dir(directory).is_ok()
+    }
+    fs::symlink_metadata(install_dir).is_ok_and(|metadata| metadata.is_dir()) && prune(install_dir)
+}
+
 /// Remove the given files of one installed package. Windows app directories
 /// are pruned only when no files remain under them, so a shared or user file
 /// keeps its directory.
@@ -1350,9 +1400,36 @@ pub fn install_bundle(
                     .join(", ")
             );
         }
+        if let Some(index) = &index {
+            let conflicts: Vec<PackageId> = existing
+                .installed_packages()
+                .filter(|record| {
+                    record.kind == PackageKind::Plugin
+                        && !matches!(record.source, PackageSource::Suite { .. })
+                        && index.package(&record.id).is_some()
+                })
+                .map(|record| record.id.clone())
+                .collect();
+            if !conflicts.is_empty() {
+                bail!(
+                    "cannot install the combined suite bundle while plugin package(s) {} are \
+                     installed from channel or local-plugin sources; turn them off first with \
+                     `warp-installer packages off <id>`",
+                    conflicts
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
     }
     let plans = match &index {
-        Some(index) => Some(plan_bundle_packages(bundle, platform, index, roots)?),
+        Some(index) => {
+            let plans = plan_bundle_packages(bundle, platform, index, roots)?;
+            validate_bundle_requires(&plans)?;
+            Some(plans)
+        }
         None => None,
     };
     let source = canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
@@ -1570,6 +1647,60 @@ pub(super) fn plan_bundle_package(
     })
 }
 
+/// Reject an indexed bundle before install when a package requires an id the
+/// index does not carry, or when requirements form a cycle.
+fn validate_bundle_requires(plans: &[PlannedBundlePackage]) -> anyhow::Result<()> {
+    let positions: BTreeMap<PackageId, usize> = plans
+        .iter()
+        .enumerate()
+        .map(|(index, plan)| (plan.package.id.clone(), index))
+        .collect();
+    let mut state = vec![0_u8; plans.len()];
+    let mut stack = Vec::new();
+    for index in 0..plans.len() {
+        visit_bundle_requires(index, plans, &positions, &mut state, &mut stack)?;
+    }
+    Ok(())
+}
+
+fn visit_bundle_requires(
+    index: usize,
+    plans: &[PlannedBundlePackage],
+    positions: &BTreeMap<PackageId, usize>,
+    state: &mut [u8],
+    stack: &mut Vec<usize>,
+) -> anyhow::Result<()> {
+    if state[index] == 2 {
+        return Ok(());
+    }
+    if state[index] == 1 {
+        let start = stack.iter().position(|entry| *entry == index).unwrap_or(0);
+        let mut chain: Vec<String> = stack[start..]
+            .iter()
+            .map(|entry| plans[*entry].package.id.to_string())
+            .collect();
+        chain.push(plans[index].package.id.to_string());
+        bail!(
+            "dependency cycle in the bundle package index: {}",
+            chain.join(" -> ")
+        );
+    }
+    state[index] = 1;
+    stack.push(index);
+    for requirement in &plans[index].package.requires {
+        let Some(&position) = positions.get(requirement) else {
+            bail!(
+                "package `{}` requires `{requirement}`, which is not in the bundle's package index",
+                plans[index].package.id
+            );
+        };
+        visit_bundle_requires(position, plans, positions, state, stack)?;
+    }
+    stack.pop();
+    state[index] = 2;
+    Ok(())
+}
+
 /// Validate a bundle's plugin payload against the package-index entry with the
 /// same manifest rules a plugin build uses: the entry must own `plugin.json`,
 /// and on the host platform the packaged manifest must match the entry's id,
@@ -1656,7 +1787,9 @@ pub(super) fn expected_bundle_record_files(
     roots: &InstallRoots,
 ) -> Vec<PathBuf> {
     let mut files = plan.files.clone();
-    if let Some(executable) = &plan.executable {
+    if plan.package.kind == PackageKind::App
+        && let Some(executable) = &plan.executable
+    {
         for (app, installed) in &state.apps {
             if installed == executable
                 && let Some(shortcut) = shortcut_link(&bundle_display_name(app), &roots.appdata)
@@ -1710,7 +1843,9 @@ pub(super) fn install_bundle_package(
         }
     }
     let mut shortcut = None;
-    if let Some(executable) = &plan.executable {
+    if plan.package.kind == PackageKind::App
+        && let Some(executable) = &plan.executable
+    {
         let key = if platform == "windows-x64" {
             plan.package.files.iter().find_map(|relative| {
                 relative
@@ -1807,11 +1942,13 @@ fn bundle_package_record(
     );
     record.files = files;
     if let Some(executable) = executable {
-        for (app, installed) in &state.apps {
-            if installed == &executable
-                && let Some(shortcut) = shortcuts.get(app)
-            {
-                record.files.push(shortcut.clone());
+        if record.kind == PackageKind::App {
+            for (app, installed) in &state.apps {
+                if installed == &executable
+                    && let Some(shortcut) = shortcuts.get(app)
+                {
+                    record.files.push(shortcut.clone());
+                }
             }
         }
         record.executable = Some(executable);
@@ -2421,11 +2558,10 @@ fn uninstall_bundle_files(
     for record in records {
         if record.kind == PackageKind::Plugin
             && let Some(install_dir) = &record.install_dir
-            && install_dir.is_dir()
         {
-            // Only an empty package folder is removed; stray unowned files and
-            // the separate plugin-data directory are never touched.
-            let _ = fs::remove_dir(install_dir);
+            // Only empty directories are removed; unowned files and the
+            // separate plugin-data directory are never touched.
+            prune_empty_plugin_dir(install_dir);
         }
     }
     remove_app_registry_executables(registry_path, &executables)?;

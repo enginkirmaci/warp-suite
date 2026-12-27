@@ -360,6 +360,51 @@ pub fn suite_plugins_for(suite: &Suite, names: &[String]) -> anyhow::Result<Vec<
     Ok(plugins)
 }
 
+/// Reject dependency cycles among the given resolved plugin packages. Publish
+/// calls this before writing any artifact or manifest entry; package install
+/// paths resolve their own dependency graph.
+pub fn validate_plugin_cycles(plugins: &[SuitePlugin]) -> anyhow::Result<()> {
+    fn visit<'a>(
+        plugin: &'a SuitePlugin,
+        by_id: &BTreeMap<&'a PackageId, &'a SuitePlugin>,
+        state: &mut BTreeMap<&'a PackageId, u8>,
+        stack: &mut Vec<&'a PackageId>,
+    ) -> anyhow::Result<()> {
+        match state.get(&plugin.id).copied().unwrap_or(0) {
+            2 => return Ok(()),
+            1 => {
+                let start = stack.iter().position(|id| *id == &plugin.id).unwrap_or(0);
+                let mut chain: Vec<String> =
+                    stack[start..].iter().map(|id| id.to_string()).collect();
+                chain.push(plugin.id.to_string());
+                bail!("plugin dependency cycle: {}", chain.join(" -> "));
+            }
+            _ => {}
+        }
+        state.insert(&plugin.id, 1);
+        stack.push(&plugin.id);
+        for requirement in &plugin.requires {
+            if requirement.kind() == PackageKind::Plugin
+                && let Some(dependency) = by_id.get(requirement)
+            {
+                visit(dependency, by_id, state, stack)?;
+            }
+        }
+        stack.pop();
+        state.insert(&plugin.id, 2);
+        Ok(())
+    }
+
+    let by_id: BTreeMap<&PackageId, &SuitePlugin> =
+        plugins.iter().map(|plugin| (&plugin.id, plugin)).collect();
+    let mut state = BTreeMap::new();
+    let mut stack = Vec::new();
+    for plugin in plugins {
+        visit(plugin, &by_id, &mut state, &mut stack)?;
+    }
+    Ok(())
+}
+
 /// Resolve every repository-pinned plugin entry to its linked checkout.
 ///
 /// Local package entries (`path`) need no provisioning and are not returned.
@@ -801,6 +846,18 @@ fn validate_executable_path(platform: &str, path: &str) -> anyhow::Result<()> {
     }
     if !is_safe_relative_path(path) {
         bail!("plugin executable for {platform} must stay inside the package: {path:?}");
+    }
+    Ok(())
+}
+
+/// Validate a relative executable path carried by a channel plugin entry. The
+/// packaged manifest is checked again against the entry after extraction.
+pub(crate) fn validate_executable_relative(path: &str) -> anyhow::Result<()> {
+    if path.trim().is_empty() {
+        bail!("executable path must not be empty");
+    }
+    if !is_safe_relative_path(path) {
+        bail!("executable must stay inside the package: {path:?}");
     }
     Ok(())
 }

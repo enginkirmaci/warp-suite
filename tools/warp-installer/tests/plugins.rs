@@ -2855,3 +2855,262 @@ fn indexed_bundle_rejects_missing_plugin_payload_or_corrupt_plugin_index() {
     );
     assert!(!home.join(".warp/bundle-install.json").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[apps.warp-pomodoro]\nrepo = \"example/warp-pomodoro\"\ntag = \"v0.2.50\"\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        ),
+    );
+    write_app_checkout_metadata(&root, "warp-pomodoro", "0.2.50");
+    write_local_app_payload(&root, "warp-pomodoro", "0.2.50");
+    write(
+        &root.join("plugins/pomodoro/plugin.json"),
+        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+    );
+    let root_text = root.to_str().expect("utf8 root");
+    let built = run(
+        &home,
+        &["build", "--plugin", "pomodoro", "--root", root_text],
+    );
+    assert!(built.status.success(), "{}", text(&built));
+    let remote = tmp.path().join("channel.git");
+    init_bare_remote(&remote);
+    write_channels_channel(&home, &remote, host_platform());
+    let publish = run(
+        &home,
+        &["channel", "publish", "team", "--local", "--root", root_text],
+    );
+    let rendered = text(&publish);
+    assert!(publish.status.success(), "{rendered}");
+    assert!(rendered.contains("plugin:pomodoro"), "{rendered}");
+
+    let update = run_install(&home, &["update", "--channel", "team", "--yes"]);
+    let update_text = text(&update);
+    assert!(update.status.success(), "{update_text}");
+    assert!(update_text.contains("plugin:pomodoro"), "{update_text}");
+    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let plugin_dir = home.join(".warp/station/plugins/pomodoro");
+    let plugin_json = plugin_dir.join("plugin.json");
+    assert!(app_bin.is_file(), "{update_text}");
+    assert!(plugin_json.is_file(), "{update_text}");
+    let apps: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".warp/apps.json")).expect("apps"))
+            .expect("apps json");
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert!(
+        !apps["apps"]
+            .as_object()
+            .expect("apps")
+            .contains_key("pomodoro"),
+        "update must never register a plugin as an app: {apps}"
+    );
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages"),
+    )
+    .expect("packages json");
+    assert_eq!(
+        packages["packages"]["plugin:pomodoro"]["source"]["kind"], "channel",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["plugin:pomodoro"]["source"]["channel"], "team",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["plugin:pomodoro"]["version"], "1.0.0",
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["plugin:pomodoro"]["requires"],
+        json!(["app:warp-pomodoro"]),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:warp-pomodoro"]["installed"], true,
+        "{packages}"
+    );
+    let state: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/channel-state.json")).expect("state"),
+    )
+    .expect("state json");
+    let first_digest = state["plugins"]["pomodoro"]["digest"]
+        .as_str()
+        .expect("plugin digest")
+        .to_string();
+    assert_eq!(state["plugins"]["pomodoro"]["version"], "1.0.0", "{state}");
+    assert!(
+        !state["apps"]
+            .as_object()
+            .expect("apps")
+            .contains_key("pomodoro"),
+        "channel plugin state lives outside the app map: {state}"
+    );
+
+    // Unchanged digests are skipped on the next update.
+    let repeat = run_install(&home, &["update", "--channel", "team", "--yes"]);
+    let repeat_text = text(&repeat);
+    assert!(repeat.status.success(), "{repeat_text}");
+    assert!(repeat_text.contains("skip"), "{repeat_text}");
+    assert!(repeat_text.contains("plugin:pomodoro"), "{repeat_text}");
+    let state_after: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/channel-state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(
+        state_after["plugins"]["pomodoro"]["digest"],
+        json!(first_digest),
+        "{state_after}"
+    );
+
+    // Publish a new plugin version; a dry run reports the update and changes
+    // nothing.
+    let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    manifest["version"] = json!("1.1.0");
+    manifest["description"] = json!("Focus timer update");
+    write(
+        &root.join("plugins/pomodoro/plugin.json"),
+        &manifest.to_string(),
+    );
+    let rebuilt = run(
+        &home,
+        &["build", "--plugin", "pomodoro", "--root", root_text],
+    );
+    assert!(rebuilt.status.success(), "{}", text(&rebuilt));
+    let published = run(
+        &home,
+        &[
+            "channel", "publish", "team", "--plugin", "pomodoro", "--local", "--root", root_text,
+        ],
+    );
+    assert!(published.status.success(), "{}", text(&published));
+    let dry = run_install(
+        &home,
+        &["update", "--channel", "team", "--yes", "--dry-run"],
+    );
+    let dry_text = text(&dry);
+    assert!(dry.status.success(), "{dry_text}");
+    assert!(dry_text.contains("would update"), "{dry_text}");
+    assert!(dry_text.contains("plugin:pomodoro"), "{dry_text}");
+    let state_dry: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/channel-state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(
+        state_dry["plugins"]["pomodoro"]["version"], "1.0.0",
+        "{state_dry}"
+    );
+    let manifest_dry: Value =
+        serde_json::from_str(&fs::read_to_string(&plugin_json).expect("plugin.json"))
+            .expect("plugin manifest json");
+    assert_eq!(manifest_dry["version"], "1.0.0", "{manifest_dry}");
+
+    // An app selector leaves plugin packages alone.
+    let selected = run_install(
+        &home,
+        &[
+            "update",
+            "--channel",
+            "team",
+            "--app",
+            "warp-pomodoro",
+            "--yes",
+        ],
+    );
+    assert!(selected.status.success(), "{}", text(&selected));
+    let state_selected: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/channel-state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(
+        state_selected["plugins"]["pomodoro"]["version"], "1.0.0",
+        "{state_selected}"
+    );
+
+    let updated = run_install(&home, &["update", "--channel", "team", "--yes"]);
+    let updated_text = text(&updated);
+    assert!(updated.status.success(), "{updated_text}");
+    assert!(updated_text.contains("updated"), "{updated_text}");
+    assert!(updated_text.contains("plugin:pomodoro"), "{updated_text}");
+    let installed_manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&plugin_json).expect("plugin.json"))
+            .expect("plugin manifest json");
+    assert_eq!(
+        installed_manifest["version"], "1.1.0",
+        "{installed_manifest}"
+    );
+    let packages_after: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages"),
+    )
+    .expect("packages json");
+    assert_eq!(
+        packages_after["packages"]["plugin:pomodoro"]["version"], "1.1.0",
+        "{packages_after}"
+    );
+    let state_final: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/channel-state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(
+        state_final["plugins"]["pomodoro"]["version"], "1.1.0",
+        "{state_final}"
+    );
+    assert_ne!(
+        state_final["plugins"]["pomodoro"]["digest"],
+        json!(first_digest),
+        "an update must track the new artifact digest: {state_final}"
+    );
+}
+
+#[test]
+fn plugin_dependency_cycles_are_rejected_before_publishing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[plugins.cycle-a]\npath = \"plugins/cycle-a\"\nrequires = [\"plugin:cycle-b\"]\n",
+            "[plugins.cycle-b]\npath = \"plugins/cycle-b\"\nrequires = [\"plugin:cycle-a\"]\n",
+        ),
+    );
+    write(
+        &root.join("plugins/cycle-a/plugin.json"),
+        &json!({
+            "schema_version": 1,
+            "id": "cycle-a",
+            "name": "Cycle A",
+            "version": "1.0.0",
+            "requires": ["plugin:cycle-b"],
+        })
+        .to_string(),
+    );
+    write(
+        &root.join("plugins/cycle-b/plugin.json"),
+        &json!({
+            "schema_version": 1,
+            "id": "cycle-b",
+            "name": "Cycle B",
+            "version": "1.0.0",
+            "requires": ["plugin:cycle-a"],
+        })
+        .to_string(),
+    );
+    let suite = Suite::load(&root).expect("load suite");
+    let loaded = plugins::suite_plugins(&suite).expect("load plugin entries");
+    let error = plugins::validate_plugin_cycles(&loaded).expect_err("cycle");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("cycle")
+            && message.contains("plugin:cycle-a")
+            && message.contains("plugin:cycle-b"),
+        "{message}"
+    );
+}

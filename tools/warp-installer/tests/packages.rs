@@ -21,6 +21,10 @@ fn host_platform() -> &'static str {
     }
 }
 
+fn platform_key() -> &'static str {
+    if cfg!(windows) { "windows" } else { "linux" }
+}
+
 fn payload_name(app: &str, version: &str) -> String {
     if cfg!(windows) {
         format!("{app}-{version}-windows-x64")
@@ -131,6 +135,65 @@ fn write_channel_payload(work: &Path, app: &str, version: &str) -> PathBuf {
 /// manifest that points at them. Returns the origin repository path.
 #[cfg(unix)]
 fn publish_channel(root: &Path, channel: &str, apps: &[ChannelApp<'_>]) -> PathBuf {
+    publish_channel_with_plugins(root, channel, apps, &[])
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct ChannelPlugin<'a> {
+    id: &'a str,
+    name: &'a str,
+    version: &'a str,
+    requires: &'a [&'a str],
+    executable: Option<&'a str>,
+}
+
+#[cfg(unix)]
+fn plugin_manifest(
+    id: &str,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    executable: Option<&str>,
+) -> Value {
+    let mut manifest = json!({
+        "schema_version": 1,
+        "id": id,
+        "name": name,
+        "version": version,
+        "requires": requires,
+        "window": false,
+    });
+    if let Some(executable) = executable {
+        let mut executables = Map::new();
+        executables.insert(platform_key().to_string(), json!(executable));
+        manifest["executable"] = Value::Object(executables);
+    }
+    manifest
+}
+
+/// Write a plugin package directory: its manifest, optional executable and
+/// (for a standalone plugin) one asset file.
+#[cfg(unix)]
+fn write_plugin_package(dir: &Path, manifest: &Value, executable: Option<&str>) {
+    write_file(&dir.join("plugin.json"), &manifest.to_string());
+    if let Some(executable) = executable {
+        let path = dir.join(executable);
+        write_file(&path, "#!/bin/sh\necho plugin\n");
+        set_executable(&path);
+        write_file(&dir.join("share/plugin.txt"), "plugin asset");
+    }
+}
+
+/// Create a bare local channel repository with real app and plugin payload
+/// artifacts and a manifest that points at them.
+#[cfg(unix)]
+fn publish_channel_with_plugins(
+    root: &Path,
+    channel: &str,
+    apps: &[ChannelApp<'_>],
+    plugins: &[ChannelPlugin<'_>],
+) -> PathBuf {
     let platform = host_platform();
     let work = root.join(format!("{channel}-channel-work"));
     fs::create_dir_all(&work).expect("mkdir channel work");
@@ -174,10 +237,51 @@ fn publish_channel(root: &Path, channel: &str, apps: &[ChannelApp<'_>]) -> PathB
         entries.insert(spec.id.to_string(), object([(platform.to_string(), entry)]));
         artifacts.push((archive_name, archive, tag));
     }
-    let manifest = json!({
+    let mut plugin_entries = Map::new();
+    for spec in plugins {
+        let payload = work.join(format!("plugin-{}-{}-payload", spec.id, spec.version));
+        let manifest = plugin_manifest(
+            spec.id,
+            spec.name,
+            spec.version,
+            spec.requires,
+            spec.executable,
+        );
+        write_plugin_package(&payload, &manifest, spec.executable);
+        let archive_name = format!("{}-{}-linux.tar.gz", spec.id, spec.version);
+        let archive = work.join(format!("plugin-{archive_name}"));
+        create_tar_gz(
+            &payload,
+            &format!("{}-{}-linux", spec.id, spec.version),
+            &archive,
+        );
+        let bytes = fs::read(&archive).expect("read plugin archive");
+        let digest = format!("sha256:{}", sha256_hex(&bytes));
+        let hex = digest.strip_prefix("sha256:").expect("digest prefix");
+        let tag = format!("artifacts/plugins/{}/{platform}/{hex}", spec.id);
+        let entry = json!({
+            "version": spec.version,
+            "commit": "abc",
+            "format": "tar.gz",
+            "archive": archive_name,
+            "digest": digest,
+            "size": bytes.len(),
+            "tag": tag,
+            "name": spec.name,
+            "display_name": spec.name,
+            "requires": spec.requires,
+            "executable": spec.executable,
+        });
+        plugin_entries.insert(spec.id.to_string(), object([(platform.to_string(), entry)]));
+        artifacts.push((archive_name, archive, tag));
+    }
+    let mut manifest = json!({
         "schema_version": 1,
         "apps": Value::Object(entries),
     });
+    if !plugin_entries.is_empty() {
+        manifest["plugins"] = Value::Object(plugin_entries);
+    }
     write_json(&seed.join("manifest.json"), &manifest);
     git(&seed, &["add", "-A"]);
     git(&seed, &["commit", "--quiet", "-m", "initial"]);
@@ -211,6 +315,27 @@ struct BundleApp<'a> {
 /// owned by any package.
 #[cfg(unix)]
 fn write_installable_bundle(root: &Path, apps: &[BundleApp<'_>]) -> PathBuf {
+    write_installable_bundle_with_plugins(root, apps, &[])
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct BundlePlugin<'a> {
+    id: &'a str,
+    name: &'a str,
+    version: &'a str,
+    requires: &'a [&'a str],
+    executable: Option<&'a str>,
+}
+
+/// Like [`write_installable_bundle`], also staging plugin packages under
+/// `plugins/<id>/` with matching package-index entries.
+#[cfg(unix)]
+fn write_installable_bundle_with_plugins(
+    root: &Path,
+    apps: &[BundleApp<'_>],
+    plugins: &[BundlePlugin<'_>],
+) -> PathBuf {
     let platform = host_platform();
     let bundle = root.join("bundle");
     write_file(&bundle.join("bin/warp-installer"), "helper");
@@ -241,6 +366,37 @@ fn write_installable_bundle(root: &Path, apps: &[BundleApp<'_>]) -> PathBuf {
             ],
             "requires": app.requires,
             "executable": format!("bin/{}", app.id),
+        }));
+    }
+    for plugin in plugins {
+        let manifest = plugin_manifest(
+            plugin.id,
+            plugin.name,
+            plugin.version,
+            plugin.requires,
+            plugin.executable,
+        );
+        let package_dir = bundle.join("plugins").join(plugin.id);
+        write_plugin_package(&package_dir, &manifest, plugin.executable);
+        let mut files = vec![format!("plugins/{}/plugin.json", plugin.id)];
+        let mut executable = None;
+        if let Some(path) = plugin.executable {
+            let path = path.trim_start_matches("./");
+            let relative = format!("plugins/{}/{}", plugin.id, path);
+            files.push(relative.clone());
+            files.push(format!("plugins/{}/share/plugin.txt", plugin.id));
+            executable = Some(relative);
+        }
+        files.sort();
+        packages.push(json!({
+            "id": format!("plugin:{}", plugin.id),
+            "kind": "plugin",
+            "name": plugin.name,
+            "version": plugin.version,
+            "platform": platform,
+            "files": files,
+            "requires": plugin.requires,
+            "executable": executable,
         }));
     }
     write_json(
@@ -1296,6 +1452,14 @@ fn packages_list_is_documented_in_help() {
     );
     assert!(
         help_text.contains("packages off <package-id>"),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains("channel|suite|local-build|local-plugin"),
+        "the help must document plugin sources: {help_text}"
+    );
+    assert!(
+        help_text.contains("install an app or plugin package"),
         "{help_text}"
     );
 
@@ -3111,7 +3275,7 @@ fn packages_on_and_off_ask_before_closing_running_apps() {
 }
 
 #[test]
-fn packages_toggle_rejects_plugins_and_invalid_options() {
+fn packages_toggle_reports_invalid_options_and_unknown_packages() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path();
     fs::create_dir_all(home).expect("mkdir home");
@@ -3144,23 +3308,40 @@ fn packages_toggle_rejects_plugins_and_invalid_options() {
         "{bad_source_text}"
     );
 
+    let plugin_source = run(
+        home,
+        &[
+            "packages",
+            "on",
+            "plugin:focus-timer",
+            "--source",
+            "local-build",
+        ],
+    );
+    let plugin_source_text = text(&plugin_source);
+    assert!(!plugin_source.status.success(), "{plugin_source_text}");
+    assert!(
+        plugin_source_text.contains("cannot install plugin packages"),
+        "{plugin_source_text}"
+    );
+
     let plugin_on = run(home, &["packages", "on", "plugin:focus-timer"]);
     let plugin_on_text = text(&plugin_on);
     assert!(!plugin_on.status.success(), "{plugin_on_text}");
     assert!(
-        plugin_on_text.contains("plugin") && plugin_on_text.contains("not"),
-        "plugin packages must be rejected cleanly: {plugin_on_text}"
+        plugin_on_text.contains("plugin:focus-timer") && plugin_on_text.contains("not available"),
+        "an unknown plugin must fail cleanly: {plugin_on_text}"
     );
     let plugin_off = run(home, &["packages", "off", "plugin:focus-timer"]);
     let plugin_off_text = text(&plugin_off);
-    assert!(!plugin_off.status.success(), "{plugin_off_text}");
+    assert!(plugin_off.status.success(), "{plugin_off_text}");
     assert!(
-        plugin_off_text.contains("plugin") && plugin_off_text.contains("not"),
-        "plugin packages must be rejected cleanly: {plugin_off_text}"
+        plugin_off_text.contains("already off"),
+        "an uninstalled plugin is already off: {plugin_off_text}"
     );
     assert!(
         !home.join(".warp").exists(),
-        "rejected plugin commands must not create state"
+        "rejected or idempotent plugin commands must not create state"
     );
 
     let bad_off_option = run(
@@ -3837,5 +4018,1810 @@ fn packages_local_on_cleans_up_a_partial_install_failure() {
     assert!(
         !home.join(".warp/packages.json").exists(),
         "a partial install must not write the package registry: {rendered}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let platform = host_platform();
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[ChannelApp {
+            id: "warp-pomodoro",
+            name: "Warp Pomodoro",
+            version: "0.2.50",
+            requires: &[],
+        }],
+        &[ChannelPlugin {
+            id: "pomodoro",
+            name: "Pomodoro",
+            version: "1.0.0",
+            requires: &["app:warp-pomodoro"],
+            executable: None,
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    let list = run_in(&home, &home, &["packages", "list", "--kind", "plugin"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    let plugin_line = line_for(&list_text, "plugin:pomodoro");
+    assert!(plugin_line.starts_with("not installed"), "{plugin_line}");
+    assert!(plugin_line.contains("kind=plugin"), "{plugin_line}");
+    assert!(plugin_line.contains("name=\"Pomodoro\""), "{plugin_line}");
+    assert!(plugin_line.contains("version=1.0.0"), "{plugin_line}");
+    assert!(
+        plugin_line.contains("requires=app:warp-pomodoro"),
+        "{plugin_line}"
+    );
+    assert!(
+        plugin_line.contains("sources=channel:team"),
+        "{plugin_line}"
+    );
+
+    let dry = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:pomodoro", "--dry-run"],
+    );
+    let dry_text = text(&dry);
+    assert!(dry.status.success(), "{dry_text}");
+    assert!(dry_text.contains("would install"), "{dry_text}");
+    assert!(dry_text.contains("app:warp-pomodoro"), "{dry_text}");
+    assert!(dry_text.contains("plugin:pomodoro"), "{dry_text}");
+    assert!(
+        dry_text.find("app:warp-pomodoro").expect("dependency")
+            < dry_text.find("plugin:pomodoro").expect("plugin"),
+        "dependencies must be planned before the plugin: {dry_text}"
+    );
+    assert!(!home.join(".warp/packages.json").exists(), "{dry_text}");
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "{dry_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/pomodoro").exists(),
+        "{dry_text}"
+    );
+    assert!(
+        !home.join(".local/bin/warp-pomodoro").exists(),
+        "{dry_text}"
+    );
+
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:pomodoro", "--source", "channel"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(
+        on_text.find("app:warp-pomodoro").expect("dependency")
+            < on_text.find("plugin:pomodoro").expect("plugin"),
+        "the app dependency must be installed before the plugin: {on_text}"
+    );
+    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let plugin_dir = home.join(".warp/station/plugins/pomodoro");
+    let plugin_json = plugin_dir.join("plugin.json");
+    assert!(app_bin.is_file(), "{on_text}");
+    assert!(plugin_json.is_file(), "{on_text}");
+    assert_eq!(
+        read_json(&plugin_json)["requires"],
+        json!(["app:warp-pomodoro"]),
+        "{on_text}"
+    );
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert!(
+        !apps["apps"]
+            .as_object()
+            .expect("apps")
+            .contains_key("pomodoro"),
+        "a plugin must never be registered as an app: {apps}"
+    );
+
+    let packages = read_json(&home.join(".warp/packages.json"));
+    let record = &packages["packages"]["plugin:pomodoro"];
+    assert_eq!(record["kind"], "plugin", "{packages}");
+    assert_eq!(record["installed"], true, "{packages}");
+    assert_eq!(record["source"]["kind"], "channel", "{packages}");
+    assert_eq!(record["source"]["channel"], "team", "{packages}");
+    assert_eq!(
+        record["requires"],
+        json!(["app:warp-pomodoro"]),
+        "{packages}"
+    );
+    assert_eq!(record["executable"], Value::Null, "{packages}");
+    assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
+    assert_eq!(record["files"], json!([plugin_json]), "{packages}");
+    assert_eq!(
+        packages["packages"]["app:warp-pomodoro"]["source"]["kind"], "channel",
+        "{packages}"
+    );
+
+    let installed_list = run_in(
+        &home,
+        &home,
+        &["packages", "list", "--installed", "--kind", "plugin"],
+    );
+    let installed_list_text = text(&installed_list);
+    assert!(installed_list.status.success(), "{installed_list_text}");
+    let installed_line = line_for(&installed_list_text, "plugin:pomodoro");
+    assert!(installed_line.starts_with("installed"), "{installed_line}");
+    assert!(
+        installed_line.contains("sources=channel:team"),
+        "an installed channel plugin must stay listed from its record: {installed_line}"
+    );
+
+    let state = read_json(&home.join(".warp/channel-state.json"));
+    let plugin_state = &state["plugins"]["pomodoro"];
+    assert_eq!(plugin_state["channel"], "team", "{state}");
+    assert_eq!(plugin_state["platform"], platform, "{state}");
+    assert_eq!(plugin_state["version"], "1.0.0", "{state}");
+    assert!(
+        plugin_state["digest"]
+            .as_str()
+            .expect("digest")
+            .starts_with("sha256:"),
+        "{state}"
+    );
+    assert_eq!(plugin_state["executable"], Value::Null, "{state}");
+    assert_eq!(plugin_state["files"], json!([plugin_json]), "{state}");
+    assert!(
+        !state["apps"]
+            .as_object()
+            .expect("apps")
+            .contains_key("pomodoro"),
+        "channel plugin state must not live in the app state map: {state}"
+    );
+
+    // Idempotent on: nothing changes.
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+    let apps_before = fs::read(home.join(".warp/apps.json")).expect("apps before");
+    let again = run_in(&home, &home, &["packages", "on", "plugin:pomodoro"]);
+    let again_text = text(&again);
+    assert!(again.status.success(), "{again_text}");
+    assert!(again_text.contains("already installed"), "{again_text}");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after"),
+        state_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/apps.json")).expect("apps after"),
+        apps_before
+    );
+
+    // A plugin can be a dependent too: its app dependency cannot be turned off.
+    let refused = run_in(&home, &home, &["packages", "off", "app:warp-pomodoro"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("required by") && refused_text.contains("plugin:pomodoro"),
+        "the plugin dependent must be named: {refused_text}"
+    );
+    assert!(app_bin.is_file(), "{refused_text}");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after refusal"),
+        packages_before
+    );
+
+    // User data and unowned extra files survive off; an unowned file keeps the
+    // plugin folder.
+    let data = home.join(".warp/station/plugin-data/pomodoro/data.txt");
+    write_file(&data, "user data");
+    let extra = plugin_dir.join("extra.txt");
+    write_file(&extra, "unowned file");
+
+    let dry_off = run_in(
+        &home,
+        &home,
+        &["packages", "off", "plugin:pomodoro", "--dry-run"],
+    );
+    let dry_off_text = text(&dry_off);
+    assert!(dry_off.status.success(), "{dry_off_text}");
+    assert!(dry_off_text.contains("would remove"), "{dry_off_text}");
+    assert!(plugin_json.is_file(), "{dry_off_text}");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after dry off"),
+        packages_before
+    );
+
+    let off = run_in(&home, &home, &["packages", "off", "plugin:pomodoro"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(off_text.contains("uninstalled"), "{off_text}");
+    assert!(off_text.contains("plugin:pomodoro"), "{off_text}");
+    assert!(!plugin_json.exists(), "{off_text}");
+    assert!(
+        extra.is_file(),
+        "unowned plugin files must survive off: {off_text}"
+    );
+    assert!(
+        data.is_file(),
+        "plugin user data must survive off: {off_text}"
+    );
+    assert!(
+        app_bin.is_file(),
+        "removing a plugin must not remove its app dependency: {off_text}"
+    );
+    let packages_after = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages_after["packages"].get("plugin:pomodoro").is_none(),
+        "{packages_after}"
+    );
+    assert_eq!(
+        packages_after["packages"]["app:warp-pomodoro"]["installed"], true,
+        "{packages_after}"
+    );
+    let state_after = read_json(&home.join(".warp/channel-state.json"));
+    assert!(
+        state_after["plugins"].get("pomodoro").is_none(),
+        "{state_after}"
+    );
+    assert!(
+        state_after["apps"].get("warp-pomodoro").is_some(),
+        "{state_after}"
+    );
+
+    // Already off is idempotent and changes nothing.
+    let off_before = fs::read(home.join(".warp/packages.json")).expect("packages before repeat");
+    let repeat = run_in(&home, &home, &["packages", "off", "plugin:pomodoro"]);
+    let repeat_text = text(&repeat);
+    assert!(repeat.status.success(), "{repeat_text}");
+    assert!(repeat_text.contains("already off"), "{repeat_text}");
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after repeat"),
+        off_before
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_channel_standalone_plugin_installs_and_removes_its_executable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[],
+        &[ChannelPlugin {
+            id: "demo",
+            name: "Demo Plugin",
+            version: "0.4.0",
+            requires: &[],
+            executable: Some("bin/demo"),
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:demo", "--source", "channel"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(on_text.contains("installed"), "{on_text}");
+    let plugin_dir = home.join(".warp/station/plugins/demo");
+    let plugin_json = plugin_dir.join("plugin.json");
+    let executable = plugin_dir.join("bin/demo");
+    let asset = plugin_dir.join("share/plugin.txt");
+    assert!(plugin_json.is_file(), "{on_text}");
+    assert!(executable.is_file(), "{on_text}");
+    assert!(asset.is_file(), "{on_text}");
+    assert_ne!(
+        fs::metadata(&executable)
+            .expect("stat executable")
+            .permissions()
+            .mode()
+            & 0o111,
+        0,
+        "the installed plugin executable keeps its execute bit"
+    );
+    assert!(
+        !home.join(".warp/apps.json").exists(),
+        "a standalone plugin install must not write the app registry: {on_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    let record = &packages["packages"]["plugin:demo"];
+    assert_eq!(record["executable"], json!(executable), "{packages}");
+    assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
+    let owned: Vec<String> = record["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|file| file.as_str().expect("file").to_string())
+        .collect();
+    for file in [&plugin_json, &executable, &asset] {
+        assert!(
+            owned.contains(&file.to_string_lossy().into_owned()),
+            "record must own {}: {packages}",
+            file.display()
+        );
+    }
+
+    // User data outside the package folder and unowned extra files are kept.
+    let data = home.join(".warp/station/plugin-data/demo/data.txt");
+    write_file(&data, "user data");
+    let extra = plugin_dir.join("extra.txt");
+    write_file(&extra, "unowned file");
+    let off = run_in(&home, &home, &["packages", "off", "plugin:demo"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!plugin_json.exists(), "{off_text}");
+    assert!(!executable.exists(), "{off_text}");
+    assert!(!asset.exists(), "{off_text}");
+    assert!(extra.is_file(), "{off_text}");
+    assert!(data.is_file(), "{off_text}");
+
+    // Without unowned files, the empty nested plugin directory is pruned.
+    let reinstall = run_in(&home, &home, &["packages", "on", "plugin:demo"]);
+    assert!(reinstall.status.success(), "{}", text(&reinstall));
+    fs::remove_file(&extra).expect("remove extra file");
+    let off_clean = run_in(&home, &home, &["packages", "off", "plugin:demo"]);
+    let off_clean_text = text(&off_clean);
+    assert!(off_clean.status.success(), "{off_clean_text}");
+    assert!(
+        !plugin_dir.exists(),
+        "empty plugin directories must be pruned: {off_clean_text}"
+    );
+    assert!(data.is_file(), "plugin data stays: {off_clean_text}");
+    let state = read_json(&home.join(".warp/channel-state.json"));
+    assert!(
+        state.get("plugins").is_none() || state["plugins"].as_object().is_some_and(Map::is_empty),
+        "the removed plugin leaves no channel plugin state: {state}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_suite_plugin_on_off_keeps_the_app_registry_plugin_free() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle_with_plugins(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-pomodoro",
+            name: "Warp Pomodoro",
+            version: "0.2.50",
+            requires: &[],
+        }],
+        &[
+            BundlePlugin {
+                id: "pomodoro",
+                name: "Pomodoro",
+                version: "1.0.0",
+                requires: &["app:warp-pomodoro"],
+                executable: None,
+            },
+            BundlePlugin {
+                id: "warp-notes",
+                name: "Warp Notes Plugin",
+                version: "0.4.0",
+                requires: &[],
+                executable: Some("bin/warp-notes"),
+            },
+        ],
+    );
+    let canonical_bundle = canonical(&bundle);
+    write_json(
+        &home.join(".warp/bundle-install.json"),
+        &json!({
+            "schema_version": 1,
+            "platform": host_platform(),
+            "files": [],
+            "apps": {},
+            "packages": [],
+            "bundle": canonical_bundle,
+        }),
+    );
+
+    // A plugin whose executable name collides with a suite app is installed as
+    // a plugin and never registered in apps.json.
+    let on_plugin = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:warp-notes", "--source", "suite"],
+    );
+    let on_plugin_text = text(&on_plugin);
+    assert!(on_plugin.status.success(), "{on_plugin_text}");
+    let notes_dir = home.join(".warp/station/plugins/warp-notes");
+    let notes_exe = notes_dir.join("bin/warp-notes");
+    assert!(notes_dir.join("plugin.json").is_file(), "{on_plugin_text}");
+    assert!(notes_exe.is_file(), "{on_plugin_text}");
+    assert!(
+        !home.join(".warp/apps.json").exists(),
+        "a plugin executable must not be registered as a suite app: {on_plugin_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    let record = &packages["packages"]["plugin:warp-notes"];
+    assert_eq!(record["kind"], "plugin", "{packages}");
+    assert_eq!(record["source"]["kind"], "suite", "{packages}");
+    assert_eq!(
+        record["source"]["bundle"],
+        json!(canonical_bundle),
+        "{packages}"
+    );
+    assert_eq!(record["executable"], json!(notes_exe), "{packages}");
+    assert_eq!(record["install_dir"], json!(notes_dir), "{packages}");
+    let state = read_json(&home.join(".warp/bundle-install.json"));
+    assert_eq!(state["packages"], json!(["plugin:warp-notes"]), "{state}");
+
+    let off_plugin = run_in(&home, &home, &["packages", "off", "plugin:warp-notes"]);
+    let off_plugin_text = text(&off_plugin);
+    assert!(off_plugin.status.success(), "{off_plugin_text}");
+    assert!(!notes_dir.exists(), "{off_plugin_text}");
+    assert!(
+        !home.join(".warp/apps.json").exists(),
+        "removing the plugin must not touch the app registry: {off_plugin_text}"
+    );
+    let state = read_json(&home.join(".warp/bundle-install.json"));
+    assert_eq!(state["packages"], json!([]), "{state}");
+    assert_eq!(state["bundle"], json!(canonical_bundle), "{state}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("plugin:warp-notes").is_none(),
+        "{packages}"
+    );
+
+    // Turning on the dependent plugin installs its app dependency first from
+    // the same bundle and keeps the plugin out of apps.json.
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:pomodoro", "--source", "suite"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(
+        on_text.find("app:warp-pomodoro").expect("dependency")
+            < on_text.find("plugin:pomodoro").expect("plugin"),
+        "the suite app dependency must be installed first: {on_text}"
+    );
+    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let plugin_dir = home.join(".warp/station/plugins/pomodoro");
+    assert!(app_bin.is_file(), "{on_text}");
+    assert!(plugin_dir.join("plugin.json").is_file(), "{on_text}");
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert!(
+        !apps["apps"]
+            .as_object()
+            .expect("apps")
+            .contains_key("pomodoro"),
+        "{apps}"
+    );
+    let state = read_json(&home.join(".warp/bundle-install.json"));
+    assert_eq!(
+        state["packages"],
+        json!(["app:warp-pomodoro", "plugin:pomodoro"]),
+        "{state}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["plugin:pomodoro"]["source"]["bundle"],
+        json!(canonical_bundle),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["plugin:pomodoro"]["install_dir"],
+        json!(plugin_dir),
+        "{packages}"
+    );
+
+    let off = run_in(&home, &home, &["packages", "off", "plugin:pomodoro"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!plugin_dir.exists(), "{off_text}");
+    assert!(
+        app_bin.is_file(),
+        "removing the plugin must not remove its suite app dependency: {off_text}"
+    );
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    let state = read_json(&home.join(".warp/bundle-install.json"));
+    assert_eq!(state["packages"], json!(["app:warp-pomodoro"]), "{state}");
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let local_dir = tmp.path().join("plugins/focus-timer");
+    let manifest = plugin_manifest(
+        "focus-timer",
+        "Focus Timer",
+        "1.0.0",
+        &["app:warp-pomodoro"],
+        Some("bin/focus-timer"),
+    );
+    write_plugin_package(&local_dir, &manifest, Some("bin/focus-timer"));
+    let origin = publish_channel(
+        tmp.path(),
+        "team",
+        &[ChannelApp {
+            id: "warp-pomodoro",
+            name: "Warp Pomodoro",
+            version: "0.2.50",
+            requires: &[],
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+    write_registry(
+        &home,
+        [],
+        [(
+            "plugin:focus-timer".to_string(),
+            source_local_plugin(&local_dir),
+        )],
+    );
+
+    let list = run_in(&home, &home, &["packages", "list", "--kind", "plugin"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    let line = line_for(&list_text, "plugin:focus-timer");
+    assert!(line.starts_with("not installed"), "{line}");
+    assert!(line.contains("name=\"Focus Timer\""), "{line}");
+    assert!(line.contains("version=1.0.0"), "{line}");
+    assert!(line.contains("requires=app:warp-pomodoro"), "{line}");
+    assert!(
+        line.contains(&format!(
+            "sources=local-plugin:{}",
+            canonical(&local_dir).display()
+        )),
+        "{line}"
+    );
+
+    let on = run_in(&home, &home, &["packages", "on", "plugin:focus-timer"]);
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    let plugin_dir = home.join(".warp/station/plugins/focus-timer");
+    let plugin_json = plugin_dir.join("plugin.json");
+    let executable = plugin_dir.join("bin/focus-timer");
+    let asset = plugin_dir.join("share/plugin.txt");
+    assert!(plugin_json.is_file(), "{on_text}");
+    assert!(executable.is_file(), "{on_text}");
+    assert!(asset.is_file(), "{on_text}");
+    assert!(
+        home.join(".local/bin/warp-pomodoro").is_file(),
+        "the app dependency is installed from its unique available source: {on_text}"
+    );
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert_eq!(
+        apps["apps"]["warp-pomodoro"],
+        json!(home.join(".local/bin/warp-pomodoro")),
+        "{apps}"
+    );
+    assert!(
+        !apps["apps"]
+            .as_object()
+            .expect("apps")
+            .contains_key("focus-timer"),
+        "{apps}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    let record = &packages["packages"]["plugin:focus-timer"];
+    assert_eq!(record["source"]["kind"], "local-plugin", "{packages}");
+    assert_eq!(
+        record["source"]["folder"],
+        json!(canonical(&local_dir)),
+        "{packages}"
+    );
+    assert_eq!(record["executable"], json!(executable), "{packages}");
+    assert_eq!(
+        packages["packages"]["app:warp-pomodoro"]["source"]["kind"], "channel",
+        "{packages}"
+    );
+
+    let data = home.join(".warp/station/plugin-data/focus-timer/data.txt");
+    write_file(&data, "user data");
+    let extra = plugin_dir.join("extra.txt");
+    write_file(&extra, "unowned file");
+    let off = run_in(&home, &home, &["packages", "off", "plugin:focus-timer"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!plugin_json.exists(), "{off_text}");
+    assert!(!executable.exists(), "{off_text}");
+    assert!(extra.is_file(), "{off_text}");
+    assert!(data.is_file(), "{off_text}");
+    assert!(
+        home.join(".local/bin/warp-pomodoro").is_file(),
+        "the dependency stays when the plugin is removed: {off_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("plugin:focus-timer").is_none(),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["local_sources"]["plugin:focus-timer"]["kind"], "local-plugin",
+        "the known local source must survive off: {packages}"
+    );
+    assert_eq!(
+        packages["local_sources"]["plugin:focus-timer"]["folder"],
+        json!(canonical(&local_dir)),
+        "{packages}"
+    );
+
+    // Reinstall from the recorded source folder even after removing the extra
+    // unowned file and running outside any suite checkout.
+    fs::remove_file(&extra).expect("remove extra file");
+    let again = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:focus-timer",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    let again_text = text(&again);
+    assert!(again.status.success(), "{again_text}");
+    assert!(plugin_json.is_file(), "{again_text}");
+    assert!(executable.is_file(), "{again_text}");
+    assert!(asset.is_file(), "{again_text}");
+
+    // Off still works when the source folder is gone and prunes the empty
+    // package folder, while keeping the known source record.
+    let parked = tmp.path().join("focus-timer-parked");
+    fs::rename(&local_dir, &parked).expect("move local plugin folder away");
+    let off_missing = run_in(&home, &home, &["packages", "off", "plugin:focus-timer"]);
+    let off_missing_text = text(&off_missing);
+    assert!(off_missing.status.success(), "{off_missing_text}");
+    assert!(!plugin_dir.exists(), "{off_missing_text}");
+    assert!(data.is_file(), "{off_missing_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("plugin:focus-timer").is_none(),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["local_sources"]["plugin:focus-timer"]["folder"],
+        json!(canonical(&local_dir)),
+        "{packages}"
+    );
+
+    let missing = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:focus-timer",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    let missing_text = text(&missing);
+    assert!(!missing.status.success(), "{missing_text}");
+    assert!(
+        missing_text.contains("does not exist") && missing_text.contains("source folder"),
+        "a missing local plugin source must fail clearly: {missing_text}"
+    );
+    assert!(!plugin_dir.exists(), "{missing_text}");
+    assert!(
+        !read_json(&home.join(".warp/packages.json"))["packages"]
+            .as_object()
+            .expect("packages")
+            .contains_key("plugin:focus-timer"),
+        "a failed local reinstall must not create an installed record"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_local_plugin_sources_require_the_manifest_contract_and_reserved_ids() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    // A manifest with neither an executable nor requirements is invalid.
+    let bad_dir = tmp.path().join("plugins/bad");
+    write_file(
+        &bad_dir.join("plugin.json"),
+        &json!({
+            "schema_version": 1,
+            "id": "bad",
+            "name": "Bad Plugin",
+            "version": "1.0.0",
+            "requires": [],
+        })
+        .to_string(),
+    );
+    // A manifest whose id disagrees with the package id is invalid.
+    let mismatch_dir = tmp.path().join("plugins/mismatch");
+    write_plugin_package(
+        &mismatch_dir,
+        &plugin_manifest(
+            "other",
+            "Other Plugin",
+            "1.0.0",
+            &["app:warp-pomodoro"],
+            None,
+        ),
+        None,
+    );
+    write_registry(
+        &home,
+        [],
+        [
+            ("plugin:bad".to_string(), source_local_plugin(&bad_dir)),
+            (
+                "plugin:mismatch".to_string(),
+                source_local_plugin(&mismatch_dir),
+            ),
+        ],
+    );
+    let registry_before = fs::read(home.join(".warp/packages.json")).expect("registry before");
+
+    let list = run_in(&home, &home, &["packages", "list", "--kind", "plugin"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    let bad_line = line_for(&list_text, "plugin:bad");
+    assert!(
+        bad_line.contains("(unavailable:")
+            && (bad_line.contains("executable") || bad_line.contains("requires")),
+        "an invalid local plugin manifest must be reported as unavailable: {bad_line}"
+    );
+    let mismatch_line = line_for(&list_text, "plugin:mismatch");
+    assert!(
+        mismatch_line.contains("(unavailable:")
+            && mismatch_line.contains("manifest for `plugin:other`"),
+        "{mismatch_line}"
+    );
+
+    let bad_on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:bad", "--source", "local-plugin"],
+    );
+    let bad_on_text = text(&bad_on);
+    assert!(!bad_on.status.success(), "{bad_on_text}");
+    assert!(
+        bad_on_text.contains("executable") || bad_on_text.contains("requires"),
+        "{bad_on_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/bad").exists(),
+        "{bad_on_text}"
+    );
+
+    let mismatch_on = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:mismatch",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    let mismatch_on_text = text(&mismatch_on);
+    assert!(!mismatch_on.status.success(), "{mismatch_on_text}");
+    assert!(
+        mismatch_on_text.contains("manifest for `plugin:other`"),
+        "{mismatch_on_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/mismatch").exists(),
+        "{mismatch_on_text}"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("registry after failures"),
+        registry_before,
+        "failed local plugin installs must not change the registry"
+    );
+
+    // The first-party `pomodoro` id cannot be a local-plugin package.
+    let reserved_dir = tmp.path().join("plugins/pomodoro-local");
+    write_plugin_package(
+        &reserved_dir,
+        &plugin_manifest(
+            "pomodoro",
+            "Pomodoro",
+            "1.0.0",
+            &["app:warp-pomodoro"],
+            None,
+        ),
+        None,
+    );
+    write_registry(
+        &home,
+        [],
+        [(
+            "plugin:pomodoro".to_string(),
+            source_local_plugin(&reserved_dir),
+        )],
+    );
+    let reserved_list = run_in(&home, &home, &["packages", "list"]);
+    let reserved_list_text = text(&reserved_list);
+    assert!(!reserved_list.status.success(), "{reserved_list_text}");
+    assert!(
+        reserved_list_text.contains("first-party") && reserved_list_text.contains("local-plugin"),
+        "a reserved local-plugin pomodoro record must be rejected: {reserved_list_text}"
+    );
+    let reserved_on = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:pomodoro",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    let reserved_on_text = text(&reserved_on);
+    assert!(!reserved_on.status.success(), "{reserved_on_text}");
+    assert!(
+        reserved_on_text.contains("first-party") && reserved_on_text.contains("local-plugin"),
+        "{reserved_on_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/pomodoro").exists(),
+        "{reserved_on_text}"
+    );
+
+    // A local folder whose manifest claims the reserved id is rejected too.
+    let reserved_other = tmp.path().join("plugins/reserved-other");
+    write_plugin_package(
+        &reserved_other,
+        &plugin_manifest(
+            "pomodoro",
+            "Pomodoro",
+            "1.0.0",
+            &["app:warp-pomodoro"],
+            None,
+        ),
+        None,
+    );
+    write_registry(
+        &home,
+        [],
+        [(
+            "plugin:other".to_string(),
+            source_local_plugin(&reserved_other),
+        )],
+    );
+    let reserved_other_on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:other", "--source", "local-plugin"],
+    );
+    let reserved_other_text = text(&reserved_other_on);
+    assert!(!reserved_other_on.status.success(), "{reserved_other_text}");
+    assert!(
+        reserved_other_text.contains("first-party")
+            || reserved_other_text.contains("manifest for `plugin:pomodoro`"),
+        "{reserved_other_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/other").exists(),
+        "{reserved_other_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_plugin_dependencies_install_in_order_and_cycles_or_missing_fail_cleanly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[ChannelApp {
+            id: "consumer",
+            name: "Consumer App",
+            version: "0.1.0",
+            requires: &["plugin:base"],
+        }],
+        &[
+            ChannelPlugin {
+                id: "base",
+                name: "Base Plugin",
+                version: "1.0.0",
+                requires: &[],
+                executable: Some("bin/base"),
+            },
+            ChannelPlugin {
+                id: "top",
+                name: "Top Plugin",
+                version: "1.0.0",
+                requires: &["plugin:base"],
+                executable: Some("bin/top"),
+            },
+            ChannelPlugin {
+                id: "cycle-a",
+                name: "Cycle A",
+                version: "1.0.0",
+                requires: &["plugin:cycle-b"],
+                executable: Some("bin/cycle-a"),
+            },
+            ChannelPlugin {
+                id: "cycle-b",
+                name: "Cycle B",
+                version: "1.0.0",
+                requires: &["plugin:cycle-a"],
+                executable: Some("bin/cycle-b"),
+            },
+            ChannelPlugin {
+                id: "missing-main",
+                name: "Missing Main",
+                version: "1.0.0",
+                requires: &["app:missing-dep"],
+                executable: None,
+            },
+        ],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+
+    let cycle = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:cycle-a", "--source", "channel"],
+    );
+    let cycle_text = text(&cycle);
+    assert!(!cycle.status.success(), "{cycle_text}");
+    assert!(
+        cycle_text.contains("cycle")
+            && cycle_text.contains("plugin:cycle-a")
+            && cycle_text.contains("plugin:cycle-b"),
+        "a plugin dependency cycle must be reported: {cycle_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/cycle-a").exists()
+            && !home.join(".warp/station/plugins/cycle-b").exists(),
+        "{cycle_text}"
+    );
+    assert!(!home.join(".warp/packages.json").exists(), "{cycle_text}");
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "{cycle_text}"
+    );
+
+    let missing = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:missing-main",
+            "--source",
+            "channel",
+        ],
+    );
+    let missing_text = text(&missing);
+    assert!(!missing.status.success(), "{missing_text}");
+    assert!(
+        missing_text.contains("app:missing-dep"),
+        "an unavailable plugin dependency must be named: {missing_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/missing-main").exists(),
+        "{missing_text}"
+    );
+    assert!(!home.join(".warp/packages.json").exists(), "{missing_text}");
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "{missing_text}"
+    );
+
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:top", "--source", "channel"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(
+        on_text.find("plugin:base").expect("dependency")
+            < on_text.find("plugin:top").expect("dependent"),
+        "the plugin dependency must be installed first: {on_text}"
+    );
+    let base_dir = home.join(".warp/station/plugins/base");
+    let top_dir = home.join(".warp/station/plugins/top");
+    assert!(base_dir.join("plugin.json").is_file(), "{on_text}");
+    assert!(top_dir.join("plugin.json").is_file(), "{on_text}");
+    assert!(
+        !home.join(".warp/apps.json").exists(),
+        "plugin-only installs must not write the app registry: {on_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["plugin:top"]["requires"],
+        json!(["plugin:base"]),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["plugin:base"]["installed"], true,
+        "{packages}"
+    );
+
+    let refused = run_in(&home, &home, &["packages", "off", "plugin:base"]);
+    let refused_text = text(&refused);
+    assert!(!refused_text.is_empty());
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("required by") && refused_text.contains("plugin:top"),
+        "the plugin dependent must be listed: {refused_text}"
+    );
+    assert!(base_dir.join("plugin.json").is_file(), "{refused_text}");
+
+    let off_top = run_in(&home, &home, &["packages", "off", "plugin:top"]);
+    assert!(off_top.status.success(), "{}", text(&off_top));
+    assert!(!top_dir.exists());
+    assert!(
+        base_dir.join("plugin.json").is_file(),
+        "removing a dependent must not remove its dependency"
+    );
+    let off_base = run_in(&home, &home, &["packages", "off", "plugin:base"]);
+    assert!(off_base.status.success(), "{}", text(&off_base));
+    assert!(!base_dir.exists());
+
+    // An app can require a plugin too: the plugin installs first, and the app
+    // blocks turning the plugin off until the app is off.
+    let on_app = run_in(
+        &home,
+        &home,
+        &["packages", "on", "app:consumer", "--source", "channel"],
+    );
+    let on_app_text = text(&on_app);
+    assert!(on_app.status.success(), "{on_app_text}");
+    assert!(
+        on_app_text.find("plugin:base").expect("plugin dependency")
+            < on_app_text.find("app:consumer").expect("consumer"),
+        "the required plugin must be installed before the app: {on_app_text}"
+    );
+    let consumer_bin = home.join(".local/bin/consumer");
+    assert!(consumer_bin.is_file(), "{on_app_text}");
+    assert!(base_dir.join("plugin.json").is_file(), "{on_app_text}");
+    let refused = run_in(&home, &home, &["packages", "off", "plugin:base"]);
+    let refused_text = text(&refused);
+    assert!(!refused.status.success(), "{refused_text}");
+    assert!(
+        refused_text.contains("required by") && refused_text.contains("app:consumer"),
+        "an app dependent must block removing its plugin: {refused_text}"
+    );
+    assert!(base_dir.join("plugin.json").is_file(), "{refused_text}");
+    let off_app = run_in(&home, &home, &["packages", "off", "app:consumer"]);
+    assert!(off_app.status.success(), "{}", text(&off_app));
+    let off_base = run_in(&home, &home, &["packages", "off", "plugin:base"]);
+    assert!(off_base.status.success(), "{}", text(&off_base));
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_plugin_on_reports_ambiguous_sources_and_honors_source_and_channel() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let team = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[],
+        &[ChannelPlugin {
+            id: "shared-plugin",
+            name: "Shared Plugin",
+            version: "1.0.0",
+            requires: &[],
+            executable: Some("bin/shared"),
+        }],
+    );
+    let beta = publish_channel_with_plugins(
+        tmp.path(),
+        "beta",
+        &[ChannelApp {
+            id: "warp-pomodoro",
+            name: "Warp Pomodoro",
+            version: "0.2.50",
+            requires: &[],
+        }],
+        &[ChannelPlugin {
+            id: "beta-plugin",
+            name: "Beta Plugin",
+            version: "0.7.0",
+            requires: &["app:warp-pomodoro"],
+            executable: None,
+        }],
+    );
+
+    let bundle = write_installable_bundle_with_plugins(
+        &tmp.path().join("suite-bundle"),
+        &[],
+        &[BundlePlugin {
+            id: "shared-plugin",
+            name: "Shared Plugin",
+            version: "0.9.0",
+            requires: &[],
+            executable: Some("bin/shared"),
+        }],
+    );
+    let canonical_bundle = canonical(&bundle);
+    write_json(
+        &home.join(".warp/bundle-install.json"),
+        &json!({
+            "schema_version": 1,
+            "platform": host_platform(),
+            "files": [],
+            "apps": {},
+            "packages": [],
+            "bundle": canonical_bundle,
+        }),
+    );
+    let local_dir = tmp.path().join("plugins/shared-local");
+    write_plugin_package(
+        &local_dir,
+        &plugin_manifest(
+            "shared-plugin",
+            "Shared Plugin",
+            "0.8.0",
+            &[],
+            Some("bin/shared"),
+        ),
+        Some("bin/shared"),
+    );
+    write_registry(
+        &home,
+        [],
+        [(
+            "plugin:shared-plugin".to_string(),
+            source_local_plugin(&local_dir),
+        )],
+    );
+    write_channels(&home, Some("team"), &[("team", &team), ("beta", &beta)]);
+
+    let ambiguous = run_in(&home, &home, &["packages", "on", "plugin:shared-plugin"]);
+    let ambiguous_text = text(&ambiguous);
+    assert!(!ambiguous.status.success(), "{ambiguous_text}");
+    assert!(
+        ambiguous_text.contains("multiple sources")
+            || ambiguous_text.contains("more than one source"),
+        "{ambiguous_text}"
+    );
+    assert!(ambiguous_text.contains("channel:team"), "{ambiguous_text}");
+    assert!(
+        ambiguous_text.contains(&format!("suite:{}", canonical_bundle.display())),
+        "{ambiguous_text}"
+    );
+    assert!(
+        ambiguous_text.contains(&format!("local-plugin:{}", canonical(&local_dir).display())),
+        "{ambiguous_text}"
+    );
+    assert!(ambiguous_text.contains("--source"), "{ambiguous_text}");
+    assert!(
+        !home.join(".warp/station/plugins/shared-plugin").exists(),
+        "{ambiguous_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .as_object()
+            .expect("packages")
+            .is_empty(),
+        "ambiguous source resolution must change nothing"
+    );
+
+    let from_channel = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:shared-plugin",
+            "--source",
+            "channel",
+        ],
+    );
+    let from_channel_text = text(&from_channel);
+    assert!(from_channel.status.success(), "{from_channel_text}");
+    let plugin_json = home.join(".warp/station/plugins/shared-plugin/plugin.json");
+    assert_eq!(
+        read_json(&plugin_json)["version"],
+        "1.0.0",
+        "{from_channel_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["plugin:shared-plugin"]["source"]["kind"], "channel",
+        "{packages}"
+    );
+    let off_channel = run_in(&home, &home, &["packages", "off", "plugin:shared-plugin"]);
+    assert!(off_channel.status.success(), "{}", text(&off_channel));
+
+    let from_suite = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:shared-plugin",
+            "--source",
+            "suite",
+        ],
+    );
+    let from_suite_text = text(&from_suite);
+    assert!(from_suite.status.success(), "{from_suite_text}");
+    assert_eq!(
+        read_json(&plugin_json)["version"],
+        "0.9.0",
+        "{from_suite_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["plugin:shared-plugin"]["source"]["bundle"],
+        json!(canonical_bundle),
+        "{packages}"
+    );
+    let off_suite = run_in(&home, &home, &["packages", "off", "plugin:shared-plugin"]);
+    assert!(off_suite.status.success(), "{}", text(&off_suite));
+
+    let from_local = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:shared-plugin",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    let from_local_text = text(&from_local);
+    assert!(from_local.status.success(), "{from_local_text}");
+    assert_eq!(
+        read_json(&plugin_json)["version"],
+        "0.8.0",
+        "{from_local_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["plugin:shared-plugin"]["source"]["kind"], "local-plugin",
+        "{packages}"
+    );
+    let off_local = run_in(&home, &home, &["packages", "off", "plugin:shared-plugin"]);
+    assert!(off_local.status.success(), "{}", text(&off_local));
+
+    // --channel selects a non-default channel and its app dependency.
+    fs::remove_file(home.join(".warp/bundle-install.json")).expect("remove bundle state");
+    let from_beta = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:beta-plugin", "--channel", "beta"],
+    );
+    let from_beta_text = text(&from_beta);
+    assert!(from_beta.status.success(), "{from_beta_text}");
+    let beta_dir = home.join(".warp/station/plugins/beta-plugin");
+    assert!(beta_dir.join("plugin.json").is_file(), "{from_beta_text}");
+    assert_eq!(
+        read_json(&home.join(".warp/station/plugins/beta-plugin/plugin.json"))["version"],
+        "0.7.0",
+        "{from_beta_text}"
+    );
+    assert!(
+        home.join(".local/bin/warp-pomodoro").is_file(),
+        "{from_beta_text}"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert_eq!(
+        packages["packages"]["plugin:beta-plugin"]["source"]["channel"], "beta",
+        "{packages}"
+    );
+    let off_beta = run_in(&home, &home, &["packages", "off", "plugin:beta-plugin"]);
+    assert!(off_beta.status.success(), "{}", text(&off_beta));
+    assert!(!beta_dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_channel_plugin_artifacts_must_match_the_entry_and_manifest_contract() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[],
+        &[ChannelPlugin {
+            id: "tampered",
+            name: "Tampered Plugin",
+            version: "1.0.0",
+            requires: &[],
+            executable: Some("bin/tampered"),
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+    let seed = tmp.path().join("team-seed");
+    let platform = host_platform();
+
+    let mut manifest = read_json(&seed.join("manifest.json"));
+    manifest["plugins"]["tampered"][platform]["version"] = json!("9.9.9");
+    write_json(&seed.join("manifest.json"), &manifest);
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "--quiet", "-m", "tamper version"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:tampered", "--source", "channel"],
+    );
+    let on_text = text(&on);
+    assert!(!on.status.success(), "{on_text}");
+    assert!(
+        on_text.contains("does not match the channel entry version"),
+        "a packaged manifest that disagrees with its entry must be rejected: {on_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/tampered").exists(),
+        "{on_text}"
+    );
+    assert!(!home.join(".warp/packages.json").exists(), "{on_text}");
+    assert!(!home.join(".warp/channel-state.json").exists(), "{on_text}");
+
+    manifest["plugins"]["tampered"][platform]["name"] = json!("");
+    manifest["plugins"]["tampered"][platform]["display_name"] = json!("");
+    write_json(&seed.join("manifest.json"), &manifest);
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "--quiet", "-m", "drop plugin name"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+
+    let list = run_in(&home, &home, &["packages", "list", "--kind", "plugin"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    assert!(
+        list_text.contains("has no name") && list_text.contains("channel:team"),
+        "an invalid channel plugin entry must be reported by the catalog: {list_text}"
+    );
+    let invalid = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:tampered", "--source", "channel"],
+    );
+    let invalid_text = text(&invalid);
+    assert!(!invalid.status.success(), "{invalid_text}");
+    assert!(
+        invalid_text.contains("tampered") && invalid_text.contains("has no name"),
+        "{invalid_text}"
+    );
+    assert!(
+        !home.join(".warp/station/plugins/tampered").exists(),
+        "{invalid_text}"
+    );
+    assert!(!home.join(".warp/packages.json").exists(), "{invalid_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_bundle_rejects_plugins_with_missing_requires_or_channel_conflicts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // An indexed plugin whose required package is absent from the index must
+    // fail before anything is written.
+    let incomplete_home = tmp.path().join("incomplete-home");
+    fs::create_dir_all(&incomplete_home).expect("mkdir incomplete home");
+    let incomplete = write_installable_bundle_with_plugins(
+        &tmp.path().join("incomplete"),
+        &[],
+        &[BundlePlugin {
+            id: "pomodoro",
+            name: "Pomodoro",
+            version: "1.0.0",
+            requires: &["app:warp-pomodoro"],
+            executable: None,
+        }],
+    );
+    let install = install_bundle(&incomplete_home, &incomplete);
+    let install_text = text(&install);
+    assert!(!install.status.success(), "{install_text}");
+    assert!(
+        install_text.contains("app:warp-pomodoro")
+            && install_text.contains("not in the bundle's package index"),
+        "{install_text}"
+    );
+    assert!(
+        !incomplete_home
+            .join(".warp/station/plugins/pomodoro")
+            .exists(),
+        "{install_text}"
+    );
+    assert!(
+        !incomplete_home.join(".warp/packages.json").exists(),
+        "{install_text}"
+    );
+    assert!(
+        !incomplete_home.join(".warp/bundle-install.json").exists(),
+        "{install_text}"
+    );
+
+    // A plugin dependency cycle inside the index is refused before install.
+    let cycle_home = tmp.path().join("cycle-home");
+    fs::create_dir_all(&cycle_home).expect("mkdir cycle home");
+    let cyclic = write_installable_bundle_with_plugins(
+        &tmp.path().join("cyclic"),
+        &[],
+        &[
+            BundlePlugin {
+                id: "cycle-a",
+                name: "Cycle A",
+                version: "1.0.0",
+                requires: &["plugin:cycle-b"],
+                executable: Some("bin/cycle-a"),
+            },
+            BundlePlugin {
+                id: "cycle-b",
+                name: "Cycle B",
+                version: "1.0.0",
+                requires: &["plugin:cycle-a"],
+                executable: Some("bin/cycle-b"),
+            },
+        ],
+    );
+    let cycle_install = install_bundle(&cycle_home, &cyclic);
+    let cycle_text = text(&cycle_install);
+    assert!(!cycle_install.status.success(), "{cycle_text}");
+    assert!(
+        cycle_text.contains("dependency cycle")
+            && cycle_text.contains("plugin:cycle-a")
+            && cycle_text.contains("plugin:cycle-b"),
+        "{cycle_text}"
+    );
+    assert!(
+        !cycle_home.join(".warp/station/plugins/cycle-a").exists()
+            && !cycle_home.join(".warp/station/plugins/cycle-b").exists(),
+        "{cycle_text}"
+    );
+    assert!(
+        !cycle_home.join(".warp/packages.json").exists()
+            && !cycle_home.join(".warp/bundle-install.json").exists(),
+        "{cycle_text}"
+    );
+
+    // A channel-installed plugin that the bundle index also carries is a
+    // source conflict: refuse before replacing anything.
+    let home = tmp.path().join("conflict-home");
+    fs::create_dir_all(&home).expect("mkdir conflict home");
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[],
+        &[ChannelPlugin {
+            id: "conflict",
+            name: "Conflict Plugin",
+            version: "1.0.0",
+            requires: &[],
+            executable: Some("bin/conflict"),
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:conflict", "--source", "channel"],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    let plugin_json = home.join(".warp/station/plugins/conflict/plugin.json");
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+    let manifest_before = fs::read_to_string(&plugin_json).expect("plugin manifest before");
+    let bundle = write_installable_bundle_with_plugins(
+        &tmp.path().join("conflict-bundle"),
+        &[],
+        &[BundlePlugin {
+            id: "conflict",
+            name: "Conflict Plugin",
+            version: "2.0.0",
+            requires: &[],
+            executable: Some("bin/conflict"),
+        }],
+    );
+    let bundle_install = install_bundle(&home, &bundle);
+    let bundle_text = text(&bundle_install);
+    assert!(!bundle_install.status.success(), "{bundle_text}");
+    assert!(
+        bundle_text.contains("plugin:conflict") && bundle_text.contains("packages off"),
+        "the conflicting plugin must be named with a way to turn it off: {bundle_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&plugin_json).expect("plugin manifest after"),
+        manifest_before,
+        "the channel-installed plugin files must survive the refused bundle install"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after"),
+        state_before
+    );
+    assert!(
+        !home.join(".warp/bundle-install.json").exists(),
+        "{bundle_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn indexed_bundle_plugin_executables_are_never_registered_as_suite_apps() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle_with_plugins(
+        tmp.path(),
+        &[],
+        &[BundlePlugin {
+            id: "warp-notes",
+            name: "Warp Notes Plugin",
+            version: "0.4.0",
+            requires: &[],
+            executable: Some("bin/warp-notes"),
+        }],
+    );
+
+    let install = install_bundle(&home, &bundle);
+    let install_text = text(&install);
+    assert!(install.status.success(), "{install_text}");
+    let plugin_dir = home.join(".warp/station/plugins/warp-notes");
+    let plugin_json = plugin_dir.join("plugin.json");
+    let executable = plugin_dir.join("bin/warp-notes");
+    assert!(plugin_json.is_file(), "{install_text}");
+    assert!(executable.is_file(), "{install_text}");
+    if home.join(".warp/apps.json").is_file() {
+        let apps = read_json(&home.join(".warp/apps.json"));
+        assert!(
+            !apps["apps"]
+                .as_object()
+                .expect("apps")
+                .contains_key("warp-notes"),
+            "a plugin executable must not be registered as an app: {apps}"
+        );
+    }
+    let packages = read_json(&home.join(".warp/packages.json"));
+    let record = &packages["packages"]["plugin:warp-notes"];
+    assert_eq!(record["kind"], "plugin", "{packages}");
+    assert_eq!(record["executable"], json!(executable), "{packages}");
+    assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
+
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
+    assert!(!plugin_dir.exists(), "{uninstall_text}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("plugin:warp-notes").is_none(),
+        "{packages}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packages_off_plugin_asks_before_closing_a_running_plugin_executable() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[],
+        &[ChannelPlugin {
+            id: "close-demo",
+            name: "Close Demo Plugin",
+            version: "0.4.0",
+            requires: &[],
+            executable: Some("bin/close-demo"),
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:close-demo", "--source", "channel"],
+    );
+    assert!(on.status.success(), "{}", text(&on));
+    let target = home.join(".warp/station/plugins/close-demo/bin/close-demo");
+    fs::copy("/bin/sleep", &target).expect("copy running plugin executable");
+    let mut permissions = fs::metadata(&target).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&target, permissions).expect("chmod");
+    let mut child = spawn_sleep(&target);
+    wait_for_process(&target, child.id());
+    let packages_before = fs::read(home.join(".warp/packages.json")).expect("packages before");
+    let state_before = fs::read(home.join(".warp/channel-state.json")).expect("state before");
+
+    let declined = run_in(&home, &home, &["packages", "off", "plugin:close-demo"]);
+    let declined_text = text(&declined);
+    assert!(!declined.status.success(), "{declined_text}");
+    assert!(
+        declined_text.contains("running") && declined_text.contains("--yes"),
+        "a running plugin executable needs the close prompt: {declined_text}"
+    );
+    assert!(target.is_file(), "{declined_text}");
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_ok(),
+        "a declined off must leave the plugin process running"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("packages after decline"),
+        packages_before
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/channel-state.json")).expect("state after decline"),
+        state_before
+    );
+
+    let approved = run_in(
+        &home,
+        &home,
+        &["packages", "off", "plugin:close-demo", "--yes"],
+    );
+    let approved_text = text(&approved);
+    assert!(approved.status.success(), "{approved_text}");
+    assert!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_err(),
+        "the approved off must close the plugin process"
+    );
+    let _ = child.wait();
+    assert!(!home.join(".warp/station/plugins/close-demo").exists());
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("plugin:close-demo").is_none(),
+        "{packages}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_plugin_on_rolls_back_files_when_the_registry_write_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let origin = publish_channel_with_plugins(
+        tmp.path(),
+        "team",
+        &[],
+        &[ChannelPlugin {
+            id: "rollback",
+            name: "Rollback Plugin",
+            version: "1.0.0",
+            requires: &[],
+            executable: Some("bin/rollback"),
+        }],
+    );
+    write_channels(&home, Some("team"), &[("team", &origin)]);
+    write_registry(&home, [], []);
+    let warp_dir = home.join(".warp");
+    fs::create_dir_all(warp_dir.join("station/plugins")).expect("precreate plugin root");
+    let packages_before = fs::read(warp_dir.join("packages.json")).expect("packages before");
+    fs::set_permissions(&warp_dir, fs::Permissions::from_mode(0o555))
+        .expect("make package registry directory read-only");
+
+    let on = run_in(
+        &home,
+        &home,
+        &["packages", "on", "plugin:rollback", "--source", "channel"],
+    );
+    fs::set_permissions(&warp_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore package registry directory");
+    let on_text = text(&on);
+    assert!(!on.status.success(), "{on_text}");
+    assert!(
+        on_text.contains("registry"),
+        "the registry write failure must be reported: {on_text}"
+    );
+    assert!(
+        !warp_dir.join("station/plugins/rollback").exists(),
+        "a failed plugin on must remove the files and empty folders it wrote: {on_text}"
+    );
+    assert_eq!(
+        fs::read(warp_dir.join("packages.json")).expect("packages after failure"),
+        packages_before,
+        "a failed plugin on must leave the registry unchanged"
+    );
+    assert!(
+        !warp_dir.join("channel-state.json").exists(),
+        "a failed plugin on must not leave channel state: {on_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle_with_plugins(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-pomodoro",
+            name: "Warp Pomodoro",
+            version: "0.2.50",
+            requires: &[],
+        }],
+        &[BundlePlugin {
+            id: "pomodoro",
+            name: "Pomodoro",
+            version: "1.0.0",
+            requires: &["app:warp-pomodoro"],
+            executable: None,
+        }],
+    );
+    let canonical_bundle = canonical(&bundle);
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let plugin_dir = home.join(".warp/station/plugins/pomodoro");
+    assert!(app_bin.is_file(), "{}", text(&install));
+    assert!(plugin_dir.join("plugin.json").is_file());
+    write_file(
+        &home.join(".warp/station/plugin-data/pomodoro/data.txt"),
+        "user data",
+    );
+
+    let off = run_in(&home, &home, &["packages", "off", "plugin:pomodoro"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!plugin_dir.exists(), "{off_text}");
+    assert!(
+        app_bin.is_file(),
+        "removing one suite plugin must keep the suite app: {off_text}"
+    );
+    assert!(
+        home.join(".warp/station/plugin-data/pomodoro/data.txt")
+            .is_file(),
+        "{off_text}"
+    );
+    let apps = read_json(&home.join(".warp/apps.json"));
+    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    let state = read_json(&home.join(".warp/bundle-install.json"));
+    assert_eq!(
+        state["packages"],
+        json!(["app:warp-pomodoro"]),
+        "only the plugin leaves the bundle membership: {state}"
+    );
+    assert_eq!(state["bundle"], json!(canonical_bundle), "{state}");
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"].get("plugin:pomodoro").is_none(),
+        "{packages}"
+    );
+    assert_eq!(
+        packages["packages"]["app:warp-pomodoro"]["installed"], true,
+        "{packages}"
+    );
+
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    assert!(uninstall.status.success(), "{}", text(&uninstall));
+    assert!(!app_bin.exists());
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(
+        packages["packages"]
+            .as_object()
+            .expect("packages")
+            .is_empty(),
+        "{packages}"
     );
 }
