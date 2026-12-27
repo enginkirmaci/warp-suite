@@ -223,11 +223,13 @@ works and `on` fails with a source-unavailable message.
 
 These two documents travel with the channel repository and the combined suite
 bundle. Both stay backward compatible: only new fields are added, and older
-readers ignore the new `plugins` section.
+readers ignore the new `plugins` and `retired` sections.
 
 Channel `manifest.json` on the configured branch: `schema_version` 1, `apps`
 keyed by app name and optional `plugins` keyed by bare plugin id, each mapping a
-platform (`linux-x64` or `windows-x64`) to an entry.
+platform (`linux-x64` or `windows-x64`) to an entry, and optional `retired`
+keyed by canonical package id (`app:<id>` or `plugin:<id>`) mapping a platform
+to a tombstone.
 
 ```json
 {
@@ -247,6 +249,21 @@ platform (`linux-x64` or `windows-x64`) to an entry.
         "retained_tags": ["artifacts/plugins/pomodoro/linux-x64/0000000000000000000000000000000000000000000000000000000000000000"]
       }
     }
+  },
+  "retired": {
+    "app:warp-flow": {
+      "linux-x64": {
+        "version": "0.1.245",
+        "commit": "abc1234",
+        "format": "tar.gz",
+        "archive": "warp-flow-0.1.245-linux.tar.gz",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 1234,
+        "tag": "artifacts/warp-flow/linux-x64/0000000000000000000000000000000000000000000000000000000000000000",
+        "display_name": "Warp Flow",
+        "requires": []
+      }
+    }
   }
 }
 ```
@@ -260,6 +277,23 @@ so an app and a plugin never collide. Each package retains its newest three
 artifact tags independently; tags are pushed before the manifest and older tags
 are pruned after it. `plugins` is omitted when the channel has no plugin
 packages and is absent from manifests published before plugins.
+
+`retired` is omitted when the channel has no withdrawn packages. A retired id
+is absent from `apps`/`plugins`; its value is the last active entry, moved
+under the canonical package id (not the app/plugin key) and platform. Keeping
+the whole entry preserves `tag`, `retained_tags`, `fingerprint` and `digest`, so
+republishing can reuse an unchanged artifact and still prune old tags within
+the newest-three window. An active package entry may not name a package
+retired on the same platform, and the same id/platform may not be both active
+and retired; the Installer rejects such a manifest. Older clients ignore
+`retired`, so they stop seeing a withdrawn package as installable but keep a
+copy they already installed. Current clients show it as an unavailable channel
+source in `packages list` and refuse `packages on`; `update` removes an
+installed copy only when that channel installed it (dependents first, using
+the normal close prompt and keeping user data and Station activation
+preferences). `--only-missing` leaves retired installs in place and reports
+them, and `--dry-run` reports the plan without removing anything. Republishing
+the package clears its tombstone.
 
 A combined suite bundle carries `package-index.json` at its root:
 `schema_version` 1 and `packages[]` entries with canonical `id`, `kind`, `name`,

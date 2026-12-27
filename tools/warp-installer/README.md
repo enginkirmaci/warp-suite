@@ -141,7 +141,10 @@ source shows its reason. `--installed` and `--available` are exclusive
 reports unavailable), `--kind app|plugin` filters, and `--channel NAME` selects
 a configured channel instead of the default or sole one. Broken sources print
 `unavailable <source>: <reason>` lines without failing the listing; a corrupt
-`~/.warp/packages.json` is an error and is never rewritten.
+`~/.warp/packages.json` is an error and is never rewritten. A package a channel
+retired is shown as a channel source unavailable with `retired from channel
+<name>`; `packages on` refuses it, and `warp-installer update` removes an
+installed copy when that channel installed it.
 
 `packages on <id>` installs the package and its missing dependencies, with
 dependencies first. With one available source it picks it automatically; when
@@ -240,6 +243,7 @@ warp-installer channel set team <repo> --branch main --default --platform window
 warp-installer channel default team  # Set team as the default channel.
 warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
 warp-installer channel publish team --plugin pomodoro  # Publish changed plugin packages to team.
+warp-installer channel publish team --retire plugin:pomodoro  # Withdraw a package from team on this platform.
 warp-installer channel publish team --local  # Publish local dist payloads without syncing or building.
 warp-installer channel publish team --dry-run  # Show what would be published to team without pushing.
 warp-installer update --channel team  # Install team artifacts that differ from the installed state.
@@ -258,9 +262,31 @@ own `artifacts/plugins/<plugin>/<platform>/<sha256hex>` tag namespace; each
 package keeps its own newest-three retention window. Older manifest readers
 ignore `plugins`, and `manifest.json` stays at `schema_version` 1.
 
+`channel publish` can also withdraw packages. A full publish (no
+`--app`/`--plugin`/`--retire` selector) retires every active package for the
+current platform that is no longer configured in `suite.toml`/`[plugins]`;
+`--retire <package-id>` retires named packages explicitly and can be combined
+with publishing other packages. A retire-only publish builds and syncs nothing.
+Retiring removes the active entry, keeps its artifact tags, and records a
+tombstone in the manifest's optional `retired` map as the package's last active
+entry, so a later publish can reuse the artifact and its retention window; an
+active package that still requires a retired package makes the publish fail.
+Publishing the package again clears the tombstone. An explicit `--retire` on a
+package that is still configured is temporary: the next full publish publishes
+it again, so remove it from the configuration to keep it retired. `--dry-run`
+prints `would retire` without changing the channel.
+
 `update` fetches and installs artifacts whose digest differs from the installed
 state on a team machine. It updates channel-sourced plugin packages together
 with their missing dependencies; `--app` narrows the update to apps only.
+Packages retired on the channel are removed when `update` runs, but only when
+this channel installed them; local, suite-bundle and other-channel installs are
+reported and left in place. With `--app`, retired plugins that depend (directly
+or transitively) on a selected retired app are removed with it. Running
+processes are closed through the normal prompt, user data and Station
+activation preferences stay, and `--only-missing` reports retired installs
+without removing them.
+
 Installed app and plugin state is kept in `~/.warp/packages.json` (canonical)
 and `~/.warp/channel-state.json` (channel digest/file cache; its optional
 `plugins` map carries channel plugin metadata).

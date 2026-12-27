@@ -50,10 +50,11 @@ Publish
   channel set <name> <repo> [--branch BRANCH] [--default] [--platform PLATFORM]...
         platforms default to the current host for a new channel and are preserved otherwise
   channel default <name>
-  channel publish [NAME] [--app NAME]... [--plugin NAME]... [--local] [--no-sync] [--dry-run]
+  channel publish [NAME] [--app NAME]... [--plugin NAME]... [--retire PACKAGE-ID]... [--local] [--no-sync] [--dry-run]
         sync apps and plugin checkouts, build only changed packages, and publish their artifact
-        tags and manifest; --app/--plugin narrow the scope; --local publishes the payloads that
-        local builds already produced under dist/
+        tags and manifest; --app/--plugin narrow the scope; --retire withdraws a package from the
+        channel on this platform (full publish also retires packages no longer configured);
+        --local publishes the payloads that local builds already produced under dist/
 
 Install
   install [--bundle DIR] [--yes]
@@ -62,7 +63,8 @@ Install
         install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
   update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run] [--yes]
         fetch only artifacts whose digest differs from the installed state and install them;
-        channel plugin packages update too unless --app selects apps only
+        channel plugin packages update too unless --app selects apps only; packages the
+        channel retired are removed when they came from that channel
   uninstall [--app NAME]... | --all | --bundle [--yes]
         remove channel- or locally-installed apps and their recorded files
 
@@ -95,6 +97,7 @@ Examples:
   warp-installer channel list  # Show configured channels, branches and allowed platforms.
   warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
   warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
+  warp-installer channel publish team --retire plugin:example  # Withdraw a package from the team channel.
   warp-installer channel publish team --local  # Publish local builds without syncing or rebuilding.
   warp-installer update --channel team  # Install team artifacts that differ from the installed state.
   warp-installer build --changed --dry-run  # Report which apps would rebuild without starting a build.
@@ -676,6 +679,7 @@ struct PublishCli {
     name: Option<String>,
     apps: Vec<String>,
     plugins: Vec<String>,
+    retire: Vec<String>,
     root: Option<PathBuf>,
     sync: bool,
     local: bool,
@@ -687,6 +691,7 @@ fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
         name: None,
         apps: Vec::new(),
         plugins: Vec::new(),
+        retire: Vec::new(),
         root: None,
         sync: true,
         local: false,
@@ -708,6 +713,9 @@ fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
             "--plugin" => parsed
                 .plugins
                 .push(value(rest, &mut index, "--plugin")?.to_string()),
+            "--retire" => parsed
+                .retire
+                .push(value(rest, &mut index, "--retire")?.to_string()),
             "--root" => parsed.root = Some(PathBuf::from(value(rest, &mut index, "--root")?)),
             "--no-sync" => parsed.sync = false,
             "--local" => parsed.local = true,
@@ -740,8 +748,9 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
     let mut suite = Suite::load(&root)?;
     let mut blocked = Vec::new();
     let mut blocked_plugins = Vec::new();
-    let publish_apps = !cli.apps.is_empty() || cli.plugins.is_empty();
-    let publish_plugins = !cli.plugins.is_empty() || cli.apps.is_empty();
+    let retire_requested = !cli.retire.is_empty();
+    let publish_apps = !cli.apps.is_empty() || (cli.plugins.is_empty() && !retire_requested);
+    let publish_plugins = !cli.plugins.is_empty() || (cli.apps.is_empty() && !retire_requested);
     if cli.local {
         if cli.dry_run {
             println!(
@@ -779,6 +788,7 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
         &PublishOptions {
             apps: cli.apps,
             plugins: cli.plugins,
+            retire: cli.retire,
             dry_run: cli.dry_run,
             local: cli.local,
             blocked,
@@ -786,13 +796,18 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
         },
     )?;
     println!(
-        "channel {name}: {} built, {} reused, {} unavailable, {} failed",
+        "channel {name}: {} built, {} reused, {} retired, {} unavailable, {} failed",
         summary.built.len(),
         summary.reused.len(),
+        summary.retired.len(),
         summary.unavailable.len(),
         summary.failed.len()
     );
-    if summary.built.is_empty() && summary.reused.is_empty() && !summary.unavailable.is_empty() {
+    if summary.built.is_empty()
+        && summary.reused.is_empty()
+        && summary.retired.is_empty()
+        && !summary.unavailable.is_empty()
+    {
         if cli.local {
             eprintln!(
                 "hint: no local build was publishable; run `warp-installer install --local --build` first"
@@ -872,9 +887,10 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
         &mut close,
     )?;
     println!(
-        "channel {name}: {} installed, {} updated, {} skipped, {} failed",
+        "channel {name}: {} installed, {} updated, {} retired, {} skipped, {} failed",
         summary.installed.len(),
         summary.updated.len(),
+        summary.retired.len(),
         summary.skipped.len(),
         summary.failed.len()
     );

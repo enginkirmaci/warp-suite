@@ -164,6 +164,7 @@ warp-installer channel publish team          # sync main, build only changed app
 warp-installer channel publish team --dry-run
 warp-installer channel publish team --app warp-notes
 warp-installer channel publish team --plugin pomodoro
+warp-installer channel publish team --retire plugin:example  # withdraw a package from the channel
 warp-installer channel publish team --local  # publish local dist payloads, no sync or build
 ```
 
@@ -184,6 +185,26 @@ suite's own version line is not an input, so a docs-only commit in warp-suite
 rebuilds nothing, and a kit change rebuilds only the apps whose kit closure
 includes it.
 
+Retiring a package removes it from the channel instead of merely dropping it
+from the manifest. A full publish (no `--app`/`--plugin`/`--retire` selector)
+automatically retires any active package for the current platform that is no
+longer configured in `suite.toml` or `[plugins]`; `--retire <package-id>` does
+the same explicitly and can be combined with publishing other packages. A
+retire-only publish builds nothing. The artifact tags are kept, and the package
+is recorded in the manifest's `retired` section as its last active entry, so
+new clients can remove it and a later publish can reuse its artifact and
+retention window; it is no longer offered for installation, and retiring a
+package that an active package still requires is refused. Publishing the
+package again clears its tombstone. An explicit `--retire` on a package that is
+still configured is temporary: the next full publish publishes it again, so
+remove the package from the configuration to keep it retired.
+`warp-installer update` removes an installed copy only when this channel
+installed it; local, suite-bundle and other-channel installs stay in place and
+are reported. `--only-missing` leaves a retired install alone and reports it.
+Removal stops
+running processes through the normal close prompt and keeps user data and
+Station activation preferences.
+
 `channel publish --local` publishes the payloads that local builds already
 produced under `dist/<platform>/<app>/` and `dist/<platform>/plugins/<id>/`
 (the same payloads `install --local` installs for apps). It never syncs or
@@ -203,6 +224,10 @@ app payload is one orphan commit behind its own tag
 manifest's optional `plugins` map, keyed by bare plugin id then platform, with
 their name, version, `requires`, optional `executable`, digest, size, archive
 and tag; older manifest readers ignore the section and `schema_version` stays 1.
+Withdrawn packages live in the optional top-level `retired` map, keyed by
+canonical `app:<id>`/`plugin:<id>` and then platform; older readers ignore that
+section too, so they simply stop seeing new installs and never remove an
+existing one.
 Artifact tags are pushed before the manifest. The publisher keeps the last three
 versions of each app and of each plugin package, and deletes older tags after
 the manifest push. A client fetches the manifest first, then only the artifact
@@ -213,7 +238,7 @@ On a team machine (Git + warp-installer; no Rust required):
 ```sh
 warp-installer channel set team <repo-url> --platform windows-x64
 warp-installer update --channel team         # install missing apps/plugins, update changed digests
-warp-installer update --channel team --only-missing
+warp-installer update --channel team --only-missing  # leaves retired installs alone
 warp-installer update --channel team --adopt # adopt unmanaged installs
 warp-installer update --channel team --app warp-notes --dry-run
 warp-installer packages list --installed     # installed packages and their sources
@@ -229,7 +254,10 @@ optional `plugins` map carries the same channel metadata for channel-installed
 plugins) and `~/.warp/packages.json`, the canonical package registry shared with
 Warp Station (package records and local sources; no activation state). A digest
 that matches is not downloaded or reinstalled; a different digest updates the
-package. Unmanaged registry entries are skipped unless `--adopt`. The manifest
+package. A package the channel retired is removed from this machine when
+`update` runs and this channel installed it; `packages list` shows a retired
+not-installed package as an unavailable channel source, and `packages on`
+refuses it. Unmanaged registry entries are skipped unless `--adopt`. The manifest
 is the only mutable ref and the last three retained versions are the rollback
 window. Locally built apps installed with `install --local` use the same state
 with channel and mode `local`. `warp-installer packages list/on/off` reads and

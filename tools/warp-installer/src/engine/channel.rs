@@ -17,7 +17,7 @@ use super::package;
 use super::plugins;
 use super::running::{self, ClosePrompt};
 use super::support::{self, host_platform, sha256_hex, write_text};
-use warpui_kit_platform::packages::{PackageId, PackageRecord, PackageSource};
+use warpui_kit_platform::packages::{PackageId, PackageKind, PackageRecord, PackageSource};
 use warpui_kit_platform::{paths, registry};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -330,6 +330,13 @@ pub struct ChannelManifest {
     /// channel has no plugin packages; older Installer clients ignore it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, BTreeMap<String, ChannelEntry>>,
+    /// Withdrawn packages, keyed by canonical package id (`app:<slug>` or
+    /// `plugin:<slug>`) and then platform. The value is the last active entry,
+    /// moved here so clients know to remove an installed copy and a later
+    /// publish can reuse its artifact and retention window. Older clients
+    /// ignore this section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: BTreeMap<String, BTreeMap<String, ChannelEntry>>,
 }
 
 fn manifest_schema() -> u32 {
@@ -342,6 +349,7 @@ impl Default for ChannelManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             apps: BTreeMap::new(),
             plugins: BTreeMap::new(),
+            retired: BTreeMap::new(),
         }
     }
 }
@@ -353,6 +361,41 @@ impl ChannelManifest {
                 "channel manifest has schema_version {}, not {MANIFEST_SCHEMA_VERSION}",
                 self.schema_version
             );
+        }
+        for (id_text, platforms) in &self.retired {
+            let id = PackageId::parse(id_text)
+                .map_err(|error| anyhow!("channel manifest retired key `{id_text}`: {error}"))?;
+            for platform in platforms.keys() {
+                let active = match id.kind() {
+                    PackageKind::App => self.entry(id.name(), platform),
+                    PackageKind::Plugin => self.plugin_entry(id.name(), platform),
+                };
+                if active.is_some() {
+                    bail!("channel manifest lists `{id}` as both active and retired on {platform}");
+                }
+            }
+        }
+        for (app, platforms) in &self.apps {
+            for (platform, entry) in platforms {
+                for requirement in &entry.requires {
+                    if self.retired_entry(requirement, platform).is_some() {
+                        bail!(
+                            "active app `{app}` requires retired package `{requirement}` on {platform}"
+                        );
+                    }
+                }
+            }
+        }
+        for (plugin, platforms) in &self.plugins {
+            for (platform, entry) in platforms {
+                for requirement in &entry.requires {
+                    if self.retired_entry(requirement, platform).is_some() {
+                        bail!(
+                            "active plugin `plugin:{plugin}` requires retired package `{requirement}` on {platform}"
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -369,12 +412,110 @@ impl ChannelManifest {
             .and_then(|platforms| platforms.get(platform))
     }
 
-    fn entry_mut(&mut self, app: &str) -> &mut BTreeMap<String, ChannelEntry> {
-        self.apps.entry(app.to_string()).or_default()
+    /// The last active entry of a withdrawn package on one platform, when
+    /// present.
+    pub fn retired_entry(&self, id: &PackageId, platform: &str) -> Option<&ChannelEntry> {
+        self.retired
+            .get(&id.to_string())
+            .and_then(|platforms| platforms.get(platform))
     }
 
-    fn plugin_entry_mut(&mut self, plugin: &str) -> &mut BTreeMap<String, ChannelEntry> {
-        self.plugins.entry(plugin.to_string()).or_default()
+    /// The entry a publish compares against: the active entry when present,
+    /// otherwise the tombstone's last active entry. The two never coexist for
+    /// the same id and platform after validation.
+    pub fn prior_entry(&self, id: &PackageId, platform: &str) -> Option<&ChannelEntry> {
+        let active = match id.kind() {
+            PackageKind::App => self.entry(id.name(), platform),
+            PackageKind::Plugin => self.plugin_entry(id.name(), platform),
+        };
+        active.or_else(|| self.retired_entry(id, platform))
+    }
+
+    /// The packages retired on one platform, in canonical id order.
+    pub fn retired_packages(&self, platform: &str) -> anyhow::Result<Vec<PackageId>> {
+        let mut ids = Vec::new();
+        for (id_text, platforms) in &self.retired {
+            if platforms.contains_key(platform) {
+                ids.push(PackageId::parse(id_text).map_err(|error| {
+                    anyhow!("channel manifest retired key `{id_text}`: {error}")
+                })?);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn take_active(&mut self, id: &PackageId, platform: &str) -> Option<ChannelEntry> {
+        let (entry, empty) = match id.kind() {
+            PackageKind::App => {
+                let platforms = self.apps.get_mut(id.name())?;
+                let entry = platforms.remove(platform)?;
+                (entry, platforms.is_empty())
+            }
+            PackageKind::Plugin => {
+                let platforms = self.plugins.get_mut(id.name())?;
+                let entry = platforms.remove(platform)?;
+                (entry, platforms.is_empty())
+            }
+        };
+        if empty {
+            match id.kind() {
+                PackageKind::App => {
+                    self.apps.remove(id.name());
+                }
+                PackageKind::Plugin => {
+                    self.plugins.remove(id.name());
+                }
+            }
+        }
+        Some(entry)
+    }
+
+    /// Put an active entry in place and clear any tombstone for its id and
+    /// platform. Used when a retired package is republished or its unchanged
+    /// artifact is reused.
+    fn activate(&mut self, id: &PackageId, platform: &str, mut entry: ChannelEntry) {
+        entry.source_available = true;
+        match id.kind() {
+            PackageKind::App => {
+                self.apps
+                    .entry(id.name().to_string())
+                    .or_default()
+                    .insert(platform.to_string(), entry);
+            }
+            PackageKind::Plugin => {
+                self.plugins
+                    .entry(id.name().to_string())
+                    .or_default()
+                    .insert(platform.to_string(), entry);
+            }
+        }
+        self.unretire(id, platform);
+    }
+
+    /// Withdraw an active package on one platform, leaving a tombstone. Returns
+    /// false when the package was not active (it may already be retired).
+    pub fn retire(&mut self, id: &PackageId, platform: &str) -> bool {
+        let Some(active) = self.take_active(id, platform) else {
+            return false;
+        };
+        self.retired
+            .entry(id.to_string())
+            .or_default()
+            .insert(platform.to_string(), active);
+        true
+    }
+
+    /// Make a package active again on one platform; returns whether a
+    /// tombstone was removed.
+    pub fn unretire(&mut self, id: &PackageId, platform: &str) -> bool {
+        let Some(platforms) = self.retired.get_mut(&id.to_string()) else {
+            return false;
+        };
+        let removed = platforms.remove(platform).is_some();
+        if platforms.is_empty() {
+            self.retired.remove(&id.to_string());
+        }
+        removed
     }
 }
 
@@ -711,6 +852,10 @@ pub struct PublishOptions {
     /// Plugin suite entry names to publish. Empty publishes every configured
     /// plugin unless apps were selected explicitly.
     pub plugins: Vec<String>,
+    /// Canonical package ids to withdraw from this channel on the current
+    /// platform. When this is the only selection, publish performs retirement
+    /// and builds nothing.
+    pub retire: Vec<String>,
     pub dry_run: bool,
     /// Publish the payloads that local builds already produced under
     /// `dist/<platform>/<app>/` instead of syncing and building the source
@@ -728,6 +873,7 @@ pub struct PublishOptions {
 pub struct PublishSummary {
     pub built: Vec<String>,
     pub reused: Vec<String>,
+    pub retired: Vec<String>,
     pub unavailable: Vec<String>,
     pub failed: Vec<String>,
     pub skipped: Vec<String>,
@@ -811,16 +957,6 @@ fn mark_unavailable(manifest: &mut ChannelManifest, app: &str, platform: &str) {
     }
 }
 
-fn mark_available(manifest: &mut ChannelManifest, app: &str, platform: &str) {
-    if let Some(entry) = manifest
-        .apps
-        .get_mut(app)
-        .and_then(|platforms| platforms.get_mut(platform))
-    {
-        entry.source_available = true;
-    }
-}
-
 fn mark_plugin_unavailable(manifest: &mut ChannelManifest, plugin: &str, platform: &str) {
     if let Some(entry) = manifest
         .plugins
@@ -831,14 +967,191 @@ fn mark_plugin_unavailable(manifest: &mut ChannelManifest, plugin: &str, platfor
     }
 }
 
-fn mark_plugin_available(manifest: &mut ChannelManifest, plugin: &str, platform: &str) {
-    if let Some(entry) = manifest
-        .plugins
-        .get_mut(plugin)
-        .and_then(|platforms| platforms.get_mut(platform))
-    {
-        entry.source_available = true;
+fn selected_ids(
+    selected: &[&App],
+    selected_plugins: &[plugins::SuitePlugin],
+) -> anyhow::Result<BTreeSet<PackageId>> {
+    let mut ids = BTreeSet::new();
+    for app in selected {
+        ids.insert(
+            PackageId::app(&app.name)
+                .with_context(|| format!("suite app `{}` is not a valid package id", app.name))?,
+        );
     }
+    for plugin in selected_plugins {
+        ids.insert(plugin.id.clone());
+    }
+    Ok(ids)
+}
+
+/// A selected plugin may not require a package that is still retired after this
+/// publish's retirement step. The built entries are checked again before the
+/// manifest is written; this catches the common case before any build starts
+/// and in `--dry-run`.
+fn ensure_selected_requirements_are_active(
+    manifest: &ChannelManifest,
+    platform: &str,
+    selected: &BTreeSet<PackageId>,
+    selected_plugins: &[plugins::SuitePlugin],
+) -> anyhow::Result<()> {
+    for plugin in selected_plugins {
+        for requirement in &plugin.requires {
+            if selected.contains(requirement) {
+                continue;
+            }
+            if manifest.retired_entry(requirement, platform).is_some() {
+                bail!(
+                    "cannot publish `{}`: it requires retired package `{requirement}`; publish \
+                     the dependency too or restore it first",
+                    plugin.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The retired packages an update applies on this platform. With no app
+/// selector every retired package is included. `--app` keeps the command
+/// app-scoped, but also includes retired plugins that (transitively) require a
+/// selected retired app: their dependency cannot be removed while they remain.
+fn retired_for_update(
+    manifest: &ChannelManifest,
+    platform: &str,
+    apps: &[String],
+) -> anyhow::Result<Vec<PackageId>> {
+    let all = manifest.retired_packages(platform)?;
+    if apps.is_empty() {
+        return Ok(all);
+    }
+    let selected: BTreeSet<&str> = apps.iter().map(String::as_str).collect();
+    let mut chosen: BTreeSet<PackageId> = all
+        .iter()
+        .filter(|id| id.kind() == PackageKind::App && selected.contains(id.name()))
+        .cloned()
+        .collect();
+    loop {
+        let mut changed = false;
+        for id in &all {
+            if id.kind() != PackageKind::Plugin || chosen.contains(id) {
+                continue;
+            }
+            if manifest
+                .retired_entry(id, platform)
+                .is_some_and(|entry| entry.requires.iter().any(|req| chosen.contains(req)))
+            {
+                chosen.insert(id.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(all.into_iter().filter(|id| chosen.contains(id)).collect())
+}
+
+/// Withdraw packages named by `--retire`. All ids are validated before any
+/// manifest mutation, so a typo or a conflict leaves the manifest untouched.
+fn retire_explicit(
+    manifest: &mut ChannelManifest,
+    platform: &str,
+    requested: &[String],
+    selected: &BTreeSet<PackageId>,
+    channel_name: &str,
+    dry_run: bool,
+    summary: &mut PublishSummary,
+) -> anyhow::Result<()> {
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for text in requested {
+        let id = PackageId::parse(text)
+            .with_context(|| format!("--retire `{text}` is not a canonical package id"))?;
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+    for id in &ids {
+        if selected.contains(id) {
+            bail!("cannot retire `{id}` while publishing it in the same run; choose one");
+        }
+        let active = match id.kind() {
+            PackageKind::App => manifest.entry(id.name(), platform),
+            PackageKind::Plugin => manifest.plugin_entry(id.name(), platform),
+        };
+        if active.is_none() && manifest.retired_entry(id, platform).is_none() {
+            bail!("channel {channel_name} has no active or retired package `{id}` on {platform}");
+        }
+    }
+    for id in ids {
+        if manifest.retire(&id, platform) {
+            if dry_run {
+                println!("would retire {id}: withdrawn from {channel_name}/{platform}");
+            } else {
+                println!("retired      {id}: withdrawn from {channel_name}/{platform}");
+            }
+            summary.retired.push(id.to_string());
+        } else {
+            println!("already retired {id}: not offered on {platform}");
+        }
+    }
+    Ok(())
+}
+
+/// A full publish reconciles the channel with `suite.toml`: a package that is
+/// no longer configured is withdrawn rather than silently dropped, so clients
+/// that still have it can remove it. The tombstone stays until the package is
+/// configured and published again.
+fn retire_unconfigured(
+    manifest: &mut ChannelManifest,
+    platform: &str,
+    selected: &[&App],
+    selected_plugins: &[plugins::SuitePlugin],
+    dry_run: bool,
+    summary: &mut PublishSummary,
+) -> anyhow::Result<()> {
+    let configured_apps: BTreeSet<&str> = selected.iter().map(|app| app.name.as_str()).collect();
+    let configured_plugins: BTreeSet<&PackageId> =
+        selected_plugins.iter().map(|plugin| &plugin.id).collect();
+    let stale_apps: Vec<String> = manifest
+        .apps
+        .keys()
+        .filter(|app| !configured_apps.contains(app.as_str()))
+        .cloned()
+        .collect();
+    let mut stale_plugins = Vec::new();
+    for plugin in manifest.plugins.keys() {
+        let id = PackageId::plugin(plugin)
+            .with_context(|| format!("channel plugin `{plugin}` is not a valid package id"))?;
+        if !configured_plugins.contains(&id) {
+            stale_plugins.push(plugin.clone());
+        }
+    }
+    for app in stale_apps {
+        let id = PackageId::app(&app)
+            .with_context(|| format!("channel app `{app}` is not a valid package id"))?;
+        if manifest.retire(&id, platform) {
+            if dry_run {
+                println!("would retire {id}: no longer configured in the suite");
+            } else {
+                println!("retired      {id}: no longer configured in the suite");
+            }
+            summary.retired.push(id.to_string());
+        }
+    }
+    for plugin in stale_plugins {
+        let id = PackageId::plugin(&plugin)
+            .with_context(|| format!("channel plugin `{plugin}` is not a valid package id"))?;
+        if manifest.retire(&id, platform) {
+            if dry_run {
+                println!("would retire {id}: no longer configured in the suite");
+            } else {
+                println!("retired      {id}: no longer configured in the suite");
+            }
+            summary.retired.push(id.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn app_checkout_ready(app: &super::config::App) -> Result<bool, String> {
@@ -881,9 +1194,15 @@ pub fn publish(
     manifest.validate()?;
     // With no selectors every configured app and plugin is published. An
     // app selector narrows the run to apps, a plugin selector to plugins, and
-    // both together publish the chosen subset of each.
-    let publish_apps = !options.apps.is_empty() || options.plugins.is_empty();
-    let publish_plugins = !options.plugins.is_empty() || options.apps.is_empty();
+    // both together publish the chosen subset of each. Retirement alone builds
+    // nothing, and retirement combined with a selector publishes only that
+    // selected subset.
+    let retire_requested = !options.retire.is_empty();
+    let publish_apps =
+        !options.apps.is_empty() || (options.plugins.is_empty() && !retire_requested);
+    let publish_plugins =
+        !options.plugins.is_empty() || (options.apps.is_empty() && !retire_requested);
+    let full_publish = options.apps.is_empty() && options.plugins.is_empty() && !retire_requested;
     let selected = if publish_apps {
         suite.select(&options.apps)?
     } else {
@@ -896,6 +1215,36 @@ pub fn publish(
     };
     plugins::validate_plugin_cycles(&selected_plugins)?;
     let mut summary = PublishSummary::default();
+    let published_ids = selected_ids(&selected, &selected_plugins)?;
+    if retire_requested {
+        retire_explicit(
+            &mut manifest,
+            platform,
+            &options.retire,
+            &published_ids,
+            channel_name,
+            options.dry_run,
+            &mut summary,
+        )?;
+        manifest.validate()?;
+    }
+    if full_publish {
+        retire_unconfigured(
+            &mut manifest,
+            platform,
+            &selected,
+            &selected_plugins,
+            options.dry_run,
+            &mut summary,
+        )?;
+        manifest.validate()?;
+    }
+    ensure_selected_requirements_are_active(
+        &manifest,
+        platform,
+        &published_ids,
+        &selected_plugins,
+    )?;
     let mut pending: Vec<(String, PackageInfo, Option<ChannelEntry>)> = Vec::new();
     let mut pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)> = Vec::new();
 
@@ -904,7 +1253,9 @@ pub fn publish(
             summary.skipped.push(app.name.clone());
             continue;
         }
-        let previous = manifest.entry(&app.name, platform).cloned();
+        let id = PackageId::app(&app.name)
+            .with_context(|| format!("suite app `{}` is not a valid package id", app.name))?;
+        let previous = manifest.prior_entry(&id, platform).cloned();
         if options.blocked.iter().any(|name| name == &app.name) {
             println!(
                 "unavailable  {}: sync did not reach a usable state",
@@ -949,7 +1300,7 @@ pub fn publish(
         if let Some(previous) = previous.as_ref()
             && previous.fingerprint == fingerprint.value
         {
-            mark_available(&mut manifest, &app.name, platform);
+            manifest.activate(&id, platform, previous.clone());
             println!(
                 "reuse        {}: fingerprint unchanged ({})",
                 app.name,
@@ -993,7 +1344,7 @@ pub fn publish(
     for plugin in &selected_plugins {
         let key = plugin.id.name().to_string();
         let label = plugin.id.to_string();
-        let previous = manifest.plugin_entry(&key, platform).cloned();
+        let previous = manifest.prior_entry(&plugin.id, platform).cloned();
         if options
             .blocked_plugins
             .iter()
@@ -1026,7 +1377,7 @@ pub fn publish(
         if let Some(previous) = previous.as_ref()
             && previous.fingerprint == fingerprint.value
         {
-            mark_plugin_available(&mut manifest, &key, platform);
+            manifest.activate(&plugin.id, platform, previous.clone());
             println!(
                 "reuse        {label}: fingerprint unchanged ({})",
                 short_commit(&fingerprint.commit)
@@ -1095,8 +1446,12 @@ fn publish_local(
     let remote = OpenChannel::open(channel, false, true)?;
     let mut manifest = remote.manifest();
     manifest.validate()?;
-    let publish_apps = !options.apps.is_empty() || options.plugins.is_empty();
-    let publish_plugins = !options.plugins.is_empty() || options.apps.is_empty();
+    let retire_requested = !options.retire.is_empty();
+    let publish_apps =
+        !options.apps.is_empty() || (options.plugins.is_empty() && !retire_requested);
+    let publish_plugins =
+        !options.plugins.is_empty() || (options.apps.is_empty() && !retire_requested);
+    let full_publish = options.apps.is_empty() && options.plugins.is_empty() && !retire_requested;
     let selected = if publish_apps {
         suite.select(&options.apps)?
     } else {
@@ -1112,6 +1467,36 @@ fn publish_local(
     let explicit_plugins = !options.plugins.is_empty();
     let dist_root = suite.root.join("dist").join(platform);
     let mut summary = PublishSummary::default();
+    let published_ids = selected_ids(&selected, &selected_plugins)?;
+    if retire_requested {
+        retire_explicit(
+            &mut manifest,
+            platform,
+            &options.retire,
+            &published_ids,
+            channel_name,
+            options.dry_run,
+            &mut summary,
+        )?;
+        manifest.validate()?;
+    }
+    if full_publish {
+        retire_unconfigured(
+            &mut manifest,
+            platform,
+            &selected,
+            &selected_plugins,
+            options.dry_run,
+            &mut summary,
+        )?;
+        manifest.validate()?;
+    }
+    ensure_selected_requirements_are_active(
+        &manifest,
+        platform,
+        &published_ids,
+        &selected_plugins,
+    )?;
     let mut pending: Vec<(String, PackageInfo, Option<ChannelEntry>)> = Vec::new();
     let mut pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)> = Vec::new();
     let mut found = 0usize;
@@ -1121,7 +1506,9 @@ fn publish_local(
             summary.skipped.push(app.name.clone());
             continue;
         }
-        let previous = manifest.entry(&app.name, platform).cloned();
+        let id = PackageId::app(&app.name)
+            .with_context(|| format!("suite app `{}` is not a valid package id", app.name))?;
+        let previous = manifest.prior_entry(&id, platform).cloned();
         let version = match app.version() {
             Ok(version) => version,
             Err(error) => {
@@ -1181,7 +1568,7 @@ fn publish_local(
         if let Some(previous) = previous.as_ref()
             && previous.fingerprint == fingerprint.value
         {
-            mark_available(&mut manifest, &app.name, platform);
+            manifest.activate(&id, platform, previous.clone());
             println!(
                 "reuse        {}: local build unchanged ({})",
                 app.name,
@@ -1227,7 +1614,7 @@ fn publish_local(
     for plugin in &selected_plugins {
         let key = plugin.id.name().to_string();
         let label = plugin.id.to_string();
-        let previous = manifest.plugin_entry(&key, platform).cloned();
+        let previous = manifest.prior_entry(&plugin.id, platform).cloned();
         let fingerprint = match build::fingerprint_plugin(plugin) {
             Ok(fingerprint) => fingerprint,
             Err(error) => {
@@ -1339,7 +1726,7 @@ fn publish_local(
             && previous.digest == digest
             && previous.size == size
         {
-            mark_plugin_available(&mut manifest, &key, platform);
+            manifest.activate(&plugin.id, platform, previous.clone());
             println!(
                 "reuse        {label}: local plugin build unchanged ({})",
                 short_commit(&fingerprint.commit)
@@ -1384,7 +1771,7 @@ fn publish_local(
         pending_plugins.push((key, package, previous));
     }
 
-    if found == 0 {
+    if found == 0 && summary.retired.is_empty() && options.retire.is_empty() {
         bail!(
             "no local builds found for {platform} under {}; run \
              `warp-installer install --local --build` or `warp-installer build --plugin <entry>` first",
@@ -1509,6 +1896,48 @@ fn finish_publish(
     pending: Vec<(String, PackageInfo, Option<ChannelEntry>)>,
     pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)>,
 ) -> anyhow::Result<()> {
+    let mut pruned_tags = Vec::new();
+    let pruned_from = |previous: &ChannelEntry| {
+        let mut old = previous.retained_tags.clone();
+        if !previous.tag.is_empty() {
+            old.push(previous.tag.clone());
+        }
+        old
+    };
+    // Build the final active entries and validate the manifest before pushing
+    // any artifact tag, so a rejected publish leaves no orphan tag behind.
+    for (name, package, previous) in &pending {
+        let entry = entry_from_package(package, previous.as_ref());
+        if let Some(previous) = previous.as_ref() {
+            for tag in pruned_from(previous) {
+                if !entry.retained_tags.contains(&tag) {
+                    pruned_tags.push(tag);
+                }
+            }
+        }
+        let id = PackageId::app(name)
+            .with_context(|| format!("suite app `{name}` is not a valid package id"))?;
+        manifest.activate(&id, platform, entry);
+        summary.built.push(name.clone());
+    }
+    for (_, package, previous) in &pending_plugins {
+        let entry = plugin_entry_from_package(package, previous.as_ref());
+        if let Some(previous) = previous.as_ref() {
+            for tag in pruned_from(previous) {
+                if !entry.retained_tags.contains(&tag) {
+                    pruned_tags.push(tag);
+                }
+            }
+        }
+        manifest.activate(&package.id, platform, entry);
+        summary.built.push(package.id.to_string());
+    }
+
+    // Re-check the manifest after the new active entries and cleared tombstones
+    // are in place: a newly published package must not require a package that
+    // is still retired, and the active/retired sets must stay disjoint.
+    manifest.validate()?;
+
     for (name, package, _) in &pending {
         let tag = artifact_tag(&package.app_id, &package.platform, &package.digest);
         let message = format!(
@@ -1528,43 +1957,6 @@ fn finish_publish(
         remote
             .push_artifact(&package.archive, &package.archive_name, &tag, &message)
             .with_context(|| format!("publish plugin artifact for {name}"))?;
-    }
-
-    let mut pruned_tags = Vec::new();
-    let pruned_from = |previous: &ChannelEntry| {
-        let mut old = previous.retained_tags.clone();
-        if !previous.tag.is_empty() {
-            old.push(previous.tag.clone());
-        }
-        old
-    };
-    for (name, package, previous) in pending {
-        let entry = entry_from_package(&package, previous.as_ref());
-        if let Some(previous) = previous.as_ref() {
-            for tag in pruned_from(previous) {
-                if !entry.retained_tags.contains(&tag) {
-                    pruned_tags.push(tag);
-                }
-            }
-        }
-        manifest
-            .entry_mut(&name)
-            .insert(platform.to_string(), entry);
-        summary.built.push(name);
-    }
-    for (name, package, previous) in pending_plugins {
-        let entry = plugin_entry_from_package(&package, previous.as_ref());
-        if let Some(previous) = previous.as_ref() {
-            for tag in pruned_from(previous) {
-                if !entry.retained_tags.contains(&tag) {
-                    pruned_tags.push(tag);
-                }
-            }
-        }
-        manifest
-            .plugin_entry_mut(&name)
-            .insert(platform.to_string(), entry);
-        summary.built.push(package.id.to_string());
     }
 
     remote.write_manifest(manifest)?;
@@ -1594,6 +1986,7 @@ pub struct UpdateOptions {
 pub struct UpdateSummary {
     pub installed: Vec<String>,
     pub updated: Vec<String>,
+    pub retired: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<String>,
 }
@@ -1650,6 +2043,7 @@ pub fn update(
         )
     })?;
     manifest.validate()?;
+    let retired = retired_for_update(&manifest, platform, &options.apps)?;
     let mut entries: Vec<(String, ChannelEntry)> = Vec::new();
     for (app, platforms) in &manifest.apps {
         if let Some(entry) = platforms.get(platform)
@@ -1660,7 +2054,10 @@ pub fn update(
     }
     if !options.apps.is_empty() {
         for requested in &options.apps {
-            if manifest.entry(requested, platform).is_none() {
+            let retired_request = PackageId::app(requested)
+                .ok()
+                .is_some_and(|id| manifest.retired_entry(&id, platform).is_some());
+            if manifest.entry(requested, platform).is_none() && !retired_request {
                 bail!("channel {channel_name} has no {platform} artifact for `{requested}`");
             }
         }
@@ -1680,6 +2077,38 @@ pub fn update(
     } else {
         Vec::new()
     };
+
+    let mut summary = UpdateSummary::default();
+    // Apply channel retirements before installing or updating anything, so a
+    // retirement that cannot proceed fails before this run changes any other
+    // package.
+    if !retired.is_empty() {
+        if options.only_missing {
+            for id in &retired {
+                println!("skip         {id}: retired on channel {channel_name} (--only-missing)");
+                summary.skipped.push(id.to_string());
+            }
+        } else {
+            let env = super::packages::ToggleEnv::for_update(
+                &context.registry_path,
+                &context.state_path,
+                &context.roots,
+            );
+            let outcome = super::packages::retire_channel_packages(
+                channel_name,
+                &retired,
+                options.dry_run,
+                &env,
+                close,
+            )?;
+            summary
+                .retired
+                .extend(outcome.retired.iter().map(ToString::to_string));
+            summary
+                .skipped
+                .extend(outcome.skipped.iter().map(ToString::to_string));
+        }
+    }
 
     let mut state = install::load_state(&context.state_path)?;
     let before_state = state.clone();
@@ -1725,7 +2154,6 @@ pub fn update(
         package_ids.insert(app.clone(), id);
     }
     let scratch = tempfile::tempdir().context("create artifact scratch directory")?;
-    let mut summary = UpdateSummary::default();
     let mut pending: Vec<PendingUpdate> = Vec::new();
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut new_records: Vec<PackageRecord> = Vec::new();
@@ -2394,7 +2822,9 @@ mod tests {
         };
         let mut manifest = ChannelManifest::default();
         manifest
-            .entry_mut("warp-demo")
+            .apps
+            .entry("warp-demo".to_string())
+            .or_default()
             .insert("linux-x64".into(), entry.clone());
         repo.write_manifest(&manifest).expect("write");
         assert!(repo.commit_and_push_manifest("initial").expect("push"));
@@ -2647,6 +3077,648 @@ mod tests {
         assert_eq!(entry.digest, final_digest);
     }
 
+    #[test]
+    fn retiring_a_package_keeps_a_tombstone_and_republish_restores_it() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        let first = publish(&config, "test", &suite, &PublishOptions::default()).expect("publish");
+        assert_eq!(first.built, vec!["demo".to_string()]);
+
+        let id = PackageId::app("demo").expect("demo id");
+        let retire_options = PublishOptions {
+            retire: vec!["app:demo".to_string()],
+            ..PublishOptions::default()
+        };
+        let dry_retire = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                dry_run: true,
+                ..retire_options.clone()
+            },
+        )
+        .expect("dry retire");
+        assert_eq!(dry_retire.retired, vec!["app:demo".to_string()]);
+        assert!(dry_retire.built.is_empty());
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        assert!(remote.manifest().entry("demo", platform).is_some());
+        assert!(remote.manifest().retired_entry(&id, platform).is_none());
+
+        let retired = publish(&config, "test", &suite, &retire_options).expect("retire");
+        assert_eq!(retired.retired, vec!["app:demo".to_string()]);
+        assert!(retired.built.is_empty());
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        let manifest = remote.manifest();
+        assert!(manifest.entry("demo", platform).is_none());
+        let tombstone = manifest.retired_entry(&id, platform).expect("tombstone");
+        assert_eq!(tombstone.display_name, "Demo");
+        assert_eq!(tombstone.version, "0.1.0");
+        assert!(!tombstone.tag.is_empty());
+        assert_eq!(tombstone.retained_tags, vec![tombstone.tag.clone()]);
+        assert_eq!(
+            manifest.retired_packages(platform).expect("retired ids"),
+            vec![id.clone()]
+        );
+        // The artifact is kept; retirement is not an artifact prune.
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 1);
+
+        // Older readers ignore the new top-level section entirely.
+        #[derive(serde::Deserialize)]
+        struct LegacyManifest {
+            schema_version: u32,
+            #[serde(default)]
+            apps: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+        }
+        let text = serde_json::to_string(&manifest).expect("serialize manifest");
+        let legacy: LegacyManifest = serde_json::from_str(&text).expect("old client parses");
+        assert_eq!(legacy.schema_version, 1);
+        assert!(legacy.apps.is_empty());
+
+        let again = publish(&config, "test", &suite, &retire_options).expect("retire again");
+        assert!(again.retired.is_empty());
+        let conflict = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                apps: vec!["demo".to_string()],
+                retire: vec!["app:demo".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect_err("retire and publish conflict");
+        assert!(
+            format!("{conflict:#}").contains("cannot retire `app:demo` while publishing"),
+            "{conflict:#}"
+        );
+
+        let restored =
+            publish(&config, "test", &suite, &PublishOptions::default()).expect("publish restored");
+        assert_eq!(restored.retired, Vec::<String>::new());
+        assert_eq!(restored.reused, vec!["demo".to_string()]);
+        assert!(restored.built.is_empty());
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        let manifest = remote.manifest();
+        assert!(manifest.entry("demo", platform).is_some());
+        assert!(manifest.retired_entry(&id, platform).is_none());
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 1);
+    }
+
+    #[test]
+    fn full_publish_retires_packages_removed_from_the_suite_configuration() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        publish(&config, "test", &suite, &PublishOptions::default()).expect("first publish");
+
+        // A configured package that cannot build is marked unavailable, not
+        // retired: only a package removed from the configuration is withdrawn.
+        write(
+            &fixture.app.join("src/main.rs"),
+            "fn main() { println!(\"local work\"); }\n",
+        );
+        let unavailable = publish(&config, "test", &suite, &PublishOptions::default())
+            .expect("publish dirty source");
+        assert!(unavailable.retired.is_empty());
+        assert!(unavailable.unavailable.contains(&"demo".to_string()));
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        let manifest = remote.manifest();
+        assert!(manifest.entry("demo", platform).is_some());
+        assert!(
+            manifest
+                .retired_entry(&PackageId::app("demo").expect("demo id"), platform)
+                .is_none()
+        );
+
+        commit_all(&fixture.app, "clean source again");
+        write(
+            &fixture.suite.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n\n[kits]\ntag = \"\"\n",
+        );
+        let without_demo = Suite::load(&fixture.suite).expect("load suite without demo");
+        let dry = publish(
+            &config,
+            "test",
+            &without_demo,
+            &PublishOptions {
+                dry_run: true,
+                ..PublishOptions::default()
+            },
+        )
+        .expect("dry reconcile");
+        assert_eq!(dry.retired, vec!["app:demo".to_string()]);
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        assert!(remote.manifest().entry("demo", platform).is_some());
+
+        let retired =
+            publish(&config, "test", &without_demo, &PublishOptions::default()).expect("reconcile");
+        assert_eq!(retired.retired, vec!["app:demo".to_string()]);
+        assert!(retired.built.is_empty());
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        let manifest = remote.manifest();
+        assert!(manifest.entry("demo", platform).is_none());
+        assert!(
+            manifest
+                .retired_entry(&PackageId::app("demo").expect("demo id"), platform)
+                .is_some()
+        );
+        assert_eq!(remote_tag_count(&fixture.remote, "demo", platform), 1);
+    }
+
+    #[test]
+    fn update_removes_installed_packages_retired_by_the_channel() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        publish(&config, "test", &suite, &PublishOptions::default()).expect("publish");
+        let context = UpdateContext {
+            registry_path: fixture._tmp.path().join("registry/apps.json"),
+            state_path: fixture._tmp.path().join("state.json"),
+            roots: InstallRoots {
+                windows_prefix: fixture._tmp.path().join("prefix"),
+                bin_root: fixture._tmp.path().join("bin"),
+                data_root: fixture._tmp.path().join("share"),
+                appdata: fixture._tmp.path().join("appdata"),
+                station_plugins: fixture._tmp.path().join("station-plugins"),
+            },
+        };
+        let installed = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("install");
+        assert_eq!(installed.installed, vec!["demo".to_string()]);
+        let target = context.roots.bin_root.join("demo");
+        assert!(target.is_file());
+
+        let retired = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                retire: vec!["app:demo".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect("retire");
+        assert_eq!(retired.retired, vec!["app:demo".to_string()]);
+
+        let dry = update(
+            &config,
+            "test",
+            &UpdateOptions {
+                dry_run: true,
+                ..UpdateOptions::default()
+            },
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("dry update");
+        assert_eq!(dry.retired, vec!["app:demo".to_string()]);
+        assert!(target.is_file(), "a dry run must not remove the package");
+        let id = PackageId::app("demo").expect("demo id");
+        let packages = install::package_registry_for(&context.state_path);
+        assert!(packages.load().expect("registry").installed(&id).is_some());
+
+        let only_missing = update(
+            &config,
+            "test",
+            &UpdateOptions {
+                only_missing: true,
+                ..UpdateOptions::default()
+            },
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("only-missing update");
+        assert!(only_missing.retired.is_empty());
+        assert!(only_missing.skipped.contains(&"app:demo".to_string()));
+        assert!(target.is_file(), "--only-missing must not remove packages");
+
+        let removed = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("retiring update");
+        assert_eq!(removed.retired, vec!["app:demo".to_string()]);
+        assert!(!target.exists());
+        assert!(packages.load().expect("registry").installed(&id).is_none());
+        assert!(
+            !install::load_state(&context.state_path)
+                .expect("state")
+                .apps
+                .contains_key("demo")
+        );
+
+        let repeat = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("repeat update");
+        assert!(repeat.retired.is_empty());
+    }
+
+    #[test]
+    fn update_leaves_a_retired_install_from_another_source_in_place() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        publish(&config, "test", &suite, &PublishOptions::default()).expect("publish");
+        let context = UpdateContext {
+            registry_path: fixture._tmp.path().join("registry/apps.json"),
+            state_path: fixture._tmp.path().join("state.json"),
+            roots: InstallRoots {
+                windows_prefix: fixture._tmp.path().join("prefix"),
+                bin_root: fixture._tmp.path().join("bin"),
+                data_root: fixture._tmp.path().join("share"),
+                appdata: fixture._tmp.path().join("appdata"),
+                station_plugins: fixture._tmp.path().join("station-plugins"),
+            },
+        };
+        update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("install from channel");
+        let id = PackageId::app("demo").expect("demo id");
+        let packages = install::package_registry_for(&context.state_path);
+        let mut record = packages
+            .load()
+            .expect("registry")
+            .installed(&id)
+            .expect("installed demo")
+            .clone();
+        record.source = PackageSource::LocalBuild {
+            payload_root: fixture._tmp.path().join("local-payload"),
+        };
+        packages
+            .update(|file| {
+                file.insert(record.clone())?;
+                Ok(())
+            })
+            .expect("re-source the install as local-build");
+        publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                retire: vec!["app:demo".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect("retire in channel");
+
+        let target = context.roots.bin_root.join("demo");
+        let result = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("update");
+        assert!(result.retired.is_empty());
+        assert!(result.skipped.contains(&"app:demo".to_string()));
+        assert!(target.is_file(), "a local install must not be removed");
+        assert!(matches!(
+            packages
+                .load()
+                .expect("registry")
+                .installed(&id)
+                .expect("still installed")
+                .source,
+            PackageSource::LocalBuild { .. }
+        ));
+    }
+
+    #[test]
+    fn update_refuses_a_retirement_needed_by_another_install_before_changing_anything() {
+        let fixture = draft_fixture();
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        publish(&config, "test", &suite, &PublishOptions::default()).expect("publish");
+        let context = UpdateContext {
+            registry_path: fixture._tmp.path().join("registry/apps.json"),
+            state_path: fixture._tmp.path().join("state.json"),
+            roots: InstallRoots {
+                windows_prefix: fixture._tmp.path().join("prefix"),
+                bin_root: fixture._tmp.path().join("bin"),
+                data_root: fixture._tmp.path().join("share"),
+                appdata: fixture._tmp.path().join("appdata"),
+                station_plugins: fixture._tmp.path().join("station-plugins"),
+            },
+        };
+        update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("install from channel");
+        let packages = install::package_registry_for(&context.state_path);
+        let blocker_id = PackageId::plugin("blocker").expect("blocker id");
+        let mut blocker = PackageRecord::new(
+            blocker_id.clone(),
+            "Blocker",
+            "1.0.0",
+            platform,
+            PackageSource::LocalPlugin {
+                folder: fixture._tmp.path().join("blocker-source"),
+            },
+        );
+        blocker
+            .requires
+            .push(PackageId::app("demo").expect("demo id"));
+        packages
+            .update(|file| {
+                file.insert(blocker.clone())?;
+                Ok(())
+            })
+            .expect("insert a local dependent");
+        publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                retire: vec!["app:demo".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect("retire in channel");
+
+        let error = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect_err("dependent blocks retirement");
+        let message = format!("{error:#}");
+        assert!(message.contains("required by plugin:blocker"), "{message}");
+        assert!(context.roots.bin_root.join("demo").is_file());
+        let file = packages.load().expect("registry");
+        assert!(
+            file.installed(&PackageId::app("demo").expect("demo id"))
+                .is_some()
+        );
+        assert!(file.installed(&blocker_id).is_some());
+    }
+
+    #[test]
+    fn update_removes_a_retired_plugin_before_its_retired_app_dependency() {
+        let fixture = draft_fixture();
+        write(
+            &fixture.suite.join("plugins/demo-tools/plugin.json"),
+            r#"{"schema_version":1,"id":"demo-tools","name":"Demo Tools","version":"1.0.0","requires":["app:demo"]}"#,
+        );
+        write(
+            &fixture.suite.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n\n[apps.demo]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n\
+             \n[plugins.demo-tools]\npath = \"plugins/demo-tools\"\nrequires = [\"app:demo\"]\n",
+        );
+        let suite = Suite::load(&fixture.suite).expect("load suite");
+        let platform = host_platform();
+        let config = ChannelConfig {
+            repo: fixture.remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![platform.to_string()],
+        };
+        let published =
+            publish(&config, "test", &suite, &PublishOptions::default()).expect("publish");
+        assert!(
+            published.built.contains(&"demo".to_string())
+                && published.built.contains(&"plugin:demo-tools".to_string()),
+            "{published:?}"
+        );
+
+        let combined = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                apps: vec!["demo".to_string()],
+                retire: vec!["plugin:demo-tools".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect("publish an app and retire a plugin together");
+        assert!(
+            combined.reused.contains(&"demo".to_string()),
+            "{combined:?}"
+        );
+        assert!(
+            combined.retired.contains(&"plugin:demo-tools".to_string()),
+            "{combined:?}"
+        );
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        assert!(
+            remote
+                .manifest()
+                .retired_entry(
+                    &PackageId::plugin("demo-tools").expect("plugin id"),
+                    platform
+                )
+                .is_some()
+        );
+        let restored = publish(&config, "test", &suite, &PublishOptions::default())
+            .expect("restore the still-configured plugin");
+        assert!(
+            restored.reused.contains(&"plugin:demo-tools".to_string()),
+            "{restored:?}"
+        );
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        assert!(
+            remote
+                .manifest()
+                .plugin_entry("demo-tools", platform)
+                .is_some()
+        );
+        assert!(
+            remote
+                .manifest()
+                .retired_entry(
+                    &PackageId::plugin("demo-tools").expect("plugin id"),
+                    platform
+                )
+                .is_none()
+        );
+
+        let context = UpdateContext {
+            registry_path: fixture._tmp.path().join("registry/apps.json"),
+            state_path: fixture._tmp.path().join("state.json"),
+            roots: InstallRoots {
+                windows_prefix: fixture._tmp.path().join("prefix"),
+                bin_root: fixture._tmp.path().join("bin"),
+                data_root: fixture._tmp.path().join("share"),
+                appdata: fixture._tmp.path().join("appdata"),
+                station_plugins: fixture._tmp.path().join("station-plugins"),
+            },
+        };
+        let installed = update(
+            &config,
+            "test",
+            &UpdateOptions::default(),
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("install app and plugin");
+        assert_eq!(
+            installed.installed,
+            vec!["demo".to_string(), "plugin:demo-tools".to_string()]
+        );
+        let app_target = context.roots.bin_root.join("demo");
+        let plugin_dir = context.roots.station_plugins.join("demo-tools");
+        assert!(app_target.is_file());
+        assert!(plugin_dir.join("plugin.json").is_file());
+
+        let blocked = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                retire: vec!["app:demo".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect_err("retiring a required app");
+        assert!(
+            format!("{blocked:#}").contains("requires retired package `app:demo`"),
+            "{blocked:#}"
+        );
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        assert!(
+            remote.manifest().entry("demo", platform).is_some(),
+            "a refused retirement must leave the manifest unchanged"
+        );
+
+        let retired = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                retire: vec!["app:demo".to_string(), "plugin:demo-tools".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect("retire app and plugin");
+        assert!(
+            retired.retired.contains(&"app:demo".to_string())
+                && retired.retired.contains(&"plugin:demo-tools".to_string()),
+            "{retired:?}"
+        );
+
+        let still_blocked = publish(
+            &config,
+            "test",
+            &suite,
+            &PublishOptions {
+                plugins: vec!["demo-tools".to_string()],
+                ..PublishOptions::default()
+            },
+        )
+        .expect_err("republishing a plugin whose app is still retired");
+        assert!(
+            format!("{still_blocked:#}").contains("requires retired package `app:demo`"),
+            "{still_blocked:#}"
+        );
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        assert!(remote.manifest().entry("demo-tools", platform).is_none());
+
+        let dry = update(
+            &config,
+            "test",
+            &UpdateOptions {
+                dry_run: true,
+                ..UpdateOptions::default()
+            },
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("dry update");
+        assert!(
+            dry.retired.contains(&"app:demo".to_string())
+                && dry.retired.contains(&"plugin:demo-tools".to_string()),
+            "{dry:?}"
+        );
+        assert!(app_target.is_file() && plugin_dir.join("plugin.json").is_file());
+
+        let removed = update(
+            &config,
+            "test",
+            &UpdateOptions {
+                apps: vec!["demo".to_string()],
+                ..UpdateOptions::default()
+            },
+            &context,
+            &mut ClosePrompt::Yes,
+        )
+        .expect("retiring update");
+        assert!(
+            removed.retired.contains(&"app:demo".to_string())
+                && removed.retired.contains(&"plugin:demo-tools".to_string()),
+            "{removed:?}"
+        );
+        assert!(!app_target.exists());
+        assert!(!plugin_dir.exists());
+        let registry = install::package_registry_for(&context.state_path);
+        let file = registry.load().expect("registry");
+        assert!(
+            file.installed(&PackageId::app("demo").expect("app id"))
+                .is_none()
+        );
+        assert!(
+            file.installed(&PackageId::plugin("demo-tools").expect("plugin id"))
+                .is_none()
+        );
+        assert!(
+            !install::load_state(&context.state_path)
+                .expect("state")
+                .plugins
+                .contains_key("demo-tools")
+        );
+    }
+
     fn write_local_payload(suite: &Path, platform: &str) -> PathBuf {
         let name = if platform == "windows-x64" {
             "demo-0.1.0-windows-x64"
@@ -2886,6 +3958,32 @@ mod tests {
     }
 
     #[test]
+    fn full_publish_retires_plugins_removed_from_the_suite_configuration() {
+        let (_tmp, suite, config) = plugin_only_fixture();
+        let platform = host_platform();
+        let published =
+            publish(&config, "test", &suite, &PublishOptions::default()).expect("publish plugin");
+        assert_eq!(published.built, vec!["plugin:pomodoro".to_string()]);
+
+        write(
+            &suite.root.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n",
+        );
+        let without_plugin = Suite::load(&suite.root).expect("load suite without plugin");
+        let retired = publish(&config, "test", &without_plugin, &PublishOptions::default())
+            .expect("retire plugin");
+        assert_eq!(retired.retired, vec!["plugin:pomodoro".to_string()]);
+        let remote = OpenChannel::open(&config, true, false).expect("channel");
+        let manifest = remote.manifest();
+        assert!(manifest.plugin_entry("pomodoro", platform).is_none());
+        let tombstone = manifest
+            .retired_entry(&PackageId::plugin("pomodoro").expect("plugin id"), platform)
+            .expect("plugin tombstone");
+        assert_eq!(tombstone.name, "Pomodoro");
+        assert!(!tombstone.tag.is_empty());
+    }
+
+    #[test]
     fn plugin_channel_entries_are_optional_and_artifacts_are_verified() {
         let (tmp, suite, config) = plugin_only_fixture();
         let platform = host_platform();
@@ -2922,10 +4020,16 @@ mod tests {
         let legacy_manifest: ChannelManifest =
             serde_json::from_str(r#"{"schema_version":1,"apps":{}}"#).expect("legacy manifest");
         assert!(legacy_manifest.plugins.is_empty());
+        assert!(legacy_manifest.retired.is_empty());
         assert!(
             !serde_json::to_string(&ChannelManifest::default())
                 .expect("app-only manifest")
                 .contains("\"plugins\"")
+        );
+        assert!(
+            !serde_json::to_string(&ChannelManifest::default())
+                .expect("app-only manifest")
+                .contains("\"retired\"")
         );
         #[derive(serde::Deserialize)]
         struct LegacyManifest {

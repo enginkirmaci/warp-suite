@@ -340,6 +340,34 @@ fn channel_publish_local_uses_dist_payloads_without_syncing_app_origins() {
     let manifest = git(&remote, &["show", "main:manifest.json"]);
     assert!(manifest.contains("\"demo\""), "{manifest}");
     assert!(manifest.contains("\"version\": \"0.1.0\""), "{manifest}");
+
+    let retire = run(
+        home,
+        &[
+            "channel",
+            "publish",
+            "team",
+            "--retire",
+            "app:demo",
+            "--local",
+            "--root",
+            root.to_str().expect("utf8"),
+        ],
+    );
+    let rendered = text(&retire);
+    assert!(retire.status.success(), "{rendered}");
+    assert!(rendered.contains("retired      app:demo"), "{rendered}");
+    assert!(
+        git(&remote, &["show", "main:manifest.json"]).contains("\"apps\": {}"),
+        "the active apps map must be empty"
+    );
+    let manifest = git(&remote, &["show", "main:manifest.json"]);
+    assert!(manifest.contains("\"retired\""), "{manifest}");
+    assert!(manifest.contains("\"app:demo\""), "{manifest}");
+    assert!(
+        git(&remote, &["tag", "--list"]).contains("artifacts/demo/"),
+        "retirement must keep the artifact tag"
+    );
 }
 
 #[cfg(unix)]
@@ -832,6 +860,7 @@ fn help_lists_common_workflow_examples() {
         "warp-installer channel list  # Show configured channels, branches and allowed platforms.",
         "warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.",
         "warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.",
+        "warp-installer channel publish team --retire plugin:example  # Withdraw a package from the team channel.",
         "warp-installer update --channel team  # Install team artifacts that differ from the installed state.",
     ] {
         assert!(

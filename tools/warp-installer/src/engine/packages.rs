@@ -1239,7 +1239,7 @@ fn channel_target_paths(
     bins.iter().map(|bin| target_dir.join(bin)).collect()
 }
 
-struct ToggleEnv {
+pub(super) struct ToggleEnv {
     package_registry: PackageRegistry,
     channel_state_path: PathBuf,
     bundle_state_path: PathBuf,
@@ -1255,6 +1255,20 @@ impl ToggleEnv {
             bundle_state_path: install::bundle_state_file(),
             apps_registry_path: apps_registry_path.to_path_buf(),
             roots: InstallRoots::from_env(),
+        }
+    }
+
+    pub(super) fn for_update(
+        apps_registry_path: &Path,
+        channel_state_path: &Path,
+        roots: &InstallRoots,
+    ) -> Self {
+        Self {
+            package_registry: install::package_registry_for(channel_state_path),
+            channel_state_path: channel_state_path.to_path_buf(),
+            bundle_state_path: install::bundle_state_for(channel_state_path),
+            apps_registry_path: apps_registry_path.to_path_buf(),
+            roots: roots.clone(),
         }
     }
 }
@@ -2984,6 +2998,134 @@ fn off_with(
     Ok(())
 }
 
+/// What applying a channel's retirement tombstones did on this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChannelRetirements {
+    /// Packages removed, or that would be removed in a dry run.
+    pub retired: Vec<PackageId>,
+    /// Installed packages left alone because another source installed them.
+    pub skipped: Vec<PackageId>,
+}
+
+/// Remove the installed channel-sourced packages a channel has retired.
+///
+/// A package installed from another channel, a suite bundle or a local source
+/// is left alone and reported; only copies this channel installed are removed.
+/// Every candidate is checked before anything changes, dependents are removed
+/// before the packages they require, and a dry run only prints the plan.
+pub(super) fn retire_channel_packages(
+    channel_name: &str,
+    ids: &[PackageId],
+    dry_run: bool,
+    env: &ToggleEnv,
+    close: &mut ClosePrompt<'_>,
+) -> anyhow::Result<ChannelRetirements> {
+    let package_registry = &env.package_registry;
+    let raw = package_registry.load()?;
+    let channel_state = install::load_state(&env.channel_state_path)?;
+    let mut effective = raw.clone();
+    migrate_legacy_records(&mut effective, &channel_state)?;
+    let bundle_state = install::load_bundle_state(&env.bundle_state_path)?;
+    let mut outcome = ChannelRetirements::default();
+    let mut candidates = BTreeSet::new();
+    for id in ids {
+        let Some(record) = effective.installed(id) else {
+            continue;
+        };
+        if matches!(
+            &record.source,
+            PackageSource::Channel { channel } if channel == channel_name
+        ) {
+            candidates.insert(id.clone());
+        } else {
+            println!(
+                "skip         {id}: retired on channel {channel_name}, but installed from [{}]",
+                package_source_label(&record.source)
+            );
+            outcome.skipped.push(id.clone());
+        }
+    }
+    for candidate in &candidates {
+        let dependents: Vec<String> = effective
+            .installed_packages()
+            .filter(|record| {
+                record.id != *candidate
+                    && !candidates.contains(&record.id)
+                    && record
+                        .requires
+                        .iter()
+                        .any(|requirement| requirement == candidate)
+            })
+            .map(|record| record.id.to_string())
+            .collect();
+        if !dependents.is_empty() {
+            bail!(
+                "cannot retire `{candidate}`: required by {}; retire the dependent package too or \
+                 remove it first with `warp-installer packages off <id>`",
+                dependents.join(", ")
+            );
+        }
+        let record = effective
+            .installed(candidate)
+            .expect("a candidate is installed in the effective registry");
+        validate_removal(
+            candidate,
+            record,
+            &effective,
+            &bundle_state,
+            &channel_state,
+            &env.roots,
+        )
+        .with_context(|| format!("validate retirement of `{candidate}`"))?;
+    }
+
+    // `off` refuses while a dependent is installed, so remove dependents before
+    // the packages they require even though every candidate is retiring too.
+    let mut order = Vec::new();
+    let mut remaining = candidates;
+    while !remaining.is_empty() {
+        let next = remaining
+            .iter()
+            .find(|candidate| {
+                !remaining.iter().any(|other| {
+                    other != *candidate
+                        && effective.installed(other).is_some_and(|record| {
+                            record
+                                .requires
+                                .iter()
+                                .any(|requirement| requirement == *candidate)
+                        })
+                })
+            })
+            .cloned();
+        let Some(next) = next else {
+            bail!(
+                "cannot retire packages {}: dependency cycle among installed packages",
+                remaining
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        remaining.remove(&next);
+        order.push(next);
+    }
+
+    for id in order {
+        if dry_run {
+            println!("would retire {id}: withdrawn from channel {channel_name}");
+            outcome.retired.push(id);
+            continue;
+        }
+        off_with(&id, false, env, close)
+            .with_context(|| format!("retiring `{id}` from channel {channel_name}"))?;
+        println!("retired      {id}: withdrawn from channel {channel_name}");
+        outcome.retired.push(id);
+    }
+    Ok(outcome)
+}
+
 /// Resolve the package id of a legacy channel-state app key. Channel installs
 /// are keyed by the manifest's app name; local installs use the app checkout's
 /// package id when the suite is available.
@@ -3389,6 +3531,43 @@ fn insert_channel_offers(
             requires: entry.requires.clone(),
             available: true,
             unavailable_reason: None,
+        };
+        insert_offer(offers, id, source);
+    }
+    for (id_text, platforms) in &manifest.retired {
+        let Some(entry) = platforms.get(platform) else {
+            continue;
+        };
+        let id = match PackageId::parse(id_text) {
+            Ok(id) => id,
+            Err(error) => {
+                issues.push(SourceIssue {
+                    kind: SourceKind::Channel,
+                    detail: Some(channel_name.to_string()),
+                    reason: format!("channel retired key `{id_text}` is not a package id: {error}"),
+                });
+                continue;
+            }
+        };
+        let source = CatalogSource {
+            kind: SourceKind::Channel,
+            channel: Some(channel_name.to_string()),
+            path: None,
+            name: match id.kind() {
+                PackageKind::App => {
+                    if entry.display_name.trim().is_empty() {
+                        id.name().to_string()
+                    } else {
+                        entry.display_name.clone()
+                    }
+                }
+                PackageKind::Plugin => channel::plugin_entry_name(id.name(), entry),
+            },
+            version: entry.version.clone(),
+            platform: platform.to_string(),
+            requires: entry.requires.clone(),
+            available: false,
+            unavailable_reason: Some(format!("retired from channel `{channel_name}`")),
         };
         insert_offer(offers, id, source);
     }

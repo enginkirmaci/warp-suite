@@ -44,12 +44,13 @@ leaves dirty, diverged or non-`main` trees alone and reported.
 | One app's release asset (app repo) | `warp-installer build --standalone` | `<app>/dist/` (flat) |
 | Kit source snapshot | `warp-installer kit build` | `dist/kits/` |
 | Publish changed apps and plugins to the team | `warp-installer channel publish [name]` | the channel repository |
+| Withdraw an app or plugin from a channel | `warp-installer channel publish [name] --retire <package-id>` | the channel repository |
 | Publish local builds without sync | `warp-installer channel publish [name] --local` | the channel repository |
 | Install locally built payloads | `warp-installer install --local [--build]` | `~/.local`, `~/.warp/*.json` |
 | Install a combined bundle | `warp-installer install --bundle <dir>` | prefix, registry, bundle state |
 | Install or remove one package from any source | `warp-installer packages on <id>` / `packages off <id>` | prefix, registries, package state |
 | List installed and available packages | `warp-installer packages list` | nothing |
-| Update a team machine | `warp-installer update --channel <name>` | prefix, registry, channel state |
+| Update a team machine, removing retired channel installs | `warp-installer update --channel <name>` | prefix, registry, channel state |
 | Remove what an engine installed | `warp-installer uninstall …` | prefix, registry, state |
 | Let apps launch each other in dev | `warp-installer register --bundle .build/target/release` | `~/.warp/apps.json` |
 | Inspect the configured state | `warp-installer status`, `warp-installer doctor` | nothing |
@@ -217,6 +218,26 @@ repo checkout tells the user to run `warp-installer setup`.
   separate from apps, and each plugin keeps its own last-three retention window.
   `channel update` installs and updates channel-sourced plugins together with
   their missing dependencies; `--app` narrows update to apps only.
+- **Retiring a package.** A full `channel publish [name]` reconciles the current
+  platform's active manifest entries with the configured suite: an app or
+  plugin that is no longer configured is retired instead of silently dropped.
+  `--retire <package-id>` (repeatable) retires named packages explicitly, can
+  be combined with `--app`/`--plugin`, and by itself builds and syncs nothing.
+  Retirement removes the active entry, keeps the artifact tags, and records the
+  last active entry in the manifest's `retired` map, so republishing can reuse
+  the artifact and its retention window. Publishing a package again clears its
+  tombstone; an explicit `--retire` on a package still in the configuration is
+  temporary because the next full publish publishes it again. Retiring a
+  package that an active package still requires fails the manifest check;
+  retire the dependents too or keep their dependency active. Older clients
+  ignore `retired` and never remove an installed copy. New clients remove only
+  copies this channel installed, dependents before dependencies; local,
+  suite-bundle and other-channel installs stay and are reported. With `--app`,
+  retired plugins that depend (directly or transitively) on a selected retired
+  app are removed with it. Retirement runs before the run installs or updates
+  anything, so a blocked removal fails before other packages change.
+  `--only-missing` reports retired installs without removing them, and
+  `--dry-run` prints the plan.
 - `suite assemble` stages each configured plugin into every platform bundle it
   supports, under `plugins/<id>/`, and adds a package-index entry that owns
   those `plugins/<id>/...` files (plus the platform executable when declared).
@@ -258,7 +279,10 @@ version, platform, `requires` and source labels; a source offering another
 version shows `@version`, and an unavailable source is listed with its reason.
 Unreadable sources print an `unavailable <source>: <reason>` line without
 failing the listing; a corrupt package registry is an error and is never
-rewritten.
+rewritten. A package retired on the selected channel is listed as an
+unavailable channel source with `retired from channel <name>`; `packages on`
+refuses it. `warp-installer update` removes an installed copy when that channel
+installed it and leaves other sources alone.
 
 The flags belong to their commands: `packages list` takes `--installed`,
 `--available`, `--kind` and `--channel`; `packages on` takes the package id,
@@ -396,6 +420,11 @@ version that crept back into the root `Cargo.toml`.
   tags and the manifest; `update`, `install` and `uninstall` change the user's
   machine. Use `--dry-run` first, and never publish from a dirty or non-`main`
   app checkout (the engine refuses; do not work around it).
+- **A full publish is also a catalog reconciliation.** It retires active
+  packages for this platform that are no longer configured in the checkout, and
+  those clients will remove on their next `update`. Publish from a complete,
+  up-to-date suite checkout; from a partial checkout use `--app`/`--plugin` or
+  `--retire` explicitly.
 - **Never edit build output.** `dist/`, `.build/` and `target/` are generated;
   change the source, `app.toml` or the engine instead.
 - **`--local` is for the local producer, not a release.** It intentionally
@@ -436,6 +465,8 @@ version that crept back into the root `Cargo.toml`.
 | `Cargo.lock is stale` | `python3 scripts/meta/version.py sync` |
 | `channel … only accepts …` | `warp-installer channel set <name> <repo> --platform <host>` on a matching host, or run it there |
 | `artifact digest mismatch` | do not install; the manifest and the tag disagree, report it |
+| `active … requires retired package …` | the publish would leave an active package needing a withdrawn one; retire the dependent(s) in the same publish or restore the dependency |
+| cannot retire `app:x`: required by … | an installed dependent still needs it; `update` stops before changing anything. Remove or turn off the dependent first, or retire it in the same channel update |
 | `no channel configured` | `warp-installer channel set <name> <repo> --default` once |
 | `left running: …` or `stdin is not interactive` | close the listed apps/CLIs and retry, or pass `--yes` so the engine closes them |
 | `channel publish` fails with `unable to access 'https://github.com/...'` | it synced app checkouts first; use `--local` to publish existing dist payloads, or `--no-sync` to build the current clean checkouts without fetching |

@@ -5825,3 +5825,76 @@ fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
         "{packages}"
     );
 }
+
+#[test]
+fn retired_channel_packages_are_listed_unavailable_and_refuse_install() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let platform = host_platform();
+    let manifest = json!({
+        "schema_version": 1,
+        "apps": {},
+        "retired": {
+            "app:gone": {
+                platform: {
+                    "display_name": "Gone",
+                    "version": "1.2.3",
+                    "format": "tar.gz",
+                    "archive": "gone-1.2.3-linux.tar.gz",
+                    "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "tag": "artifacts/gone/linux-x64/0000000000000000000000000000000000000000000000000000000000000000",
+                    "requires": [],
+                }
+            },
+            "plugin:gone-plugin": {
+                platform: {
+                    "name": "Gone Plugin",
+                    "display_name": "Gone Plugin",
+                    "version": "2.0.0",
+                    "format": "tar.gz",
+                    "archive": "gone-plugin-2.0.0-linux.tar.gz",
+                    "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "tag": "artifacts/plugins/gone-plugin/linux-x64/0000000000000000000000000000000000000000000000000000000000000000",
+                    "requires": ["app:warp-pomodoro"],
+                }
+            }
+        }
+    });
+    let team = channel_origin(tmp.path(), "team", &manifest);
+    write_channels(&home, Some("team"), &[("team", &team)]);
+
+    let list = run(&home, &["packages", "list", "--available"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    assert!(list_text.contains("app:gone"), "{list_text}");
+    assert!(list_text.contains("plugin:gone-plugin"), "{list_text}");
+    assert!(
+        list_text.contains("retired from channel `team`"),
+        "{list_text}"
+    );
+    assert!(
+        list_text.contains("requires=app:warp-pomodoro"),
+        "{list_text}"
+    );
+
+    for id in ["app:gone", "plugin:gone-plugin"] {
+        let install = run(
+            &home,
+            &["packages", "on", id, "--source", "channel", "--dry-run"],
+        );
+        let install_text = text(&install);
+        assert!(!install.status.success(), "{install_text}");
+        assert!(
+            install_text.contains("retired from channel `team`"),
+            "{install_text}"
+        );
+    }
+
+    let inferred = run(&home, &["packages", "on", "app:gone", "--dry-run"]);
+    let inferred_text = text(&inferred);
+    assert!(!inferred.status.success(), "{inferred_text}");
+    assert!(
+        inferred_text.contains("retired from channel `team`"),
+        "{inferred_text}"
+    );
+}
