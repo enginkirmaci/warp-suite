@@ -25,9 +25,11 @@ warp-installer engine commands, grouped by what you are doing:
 
 Develop
   setup [--root DIR] [--source DIR] [--check] [--dry-run] [--no-clone] [--replace-target]
-        clone missing app repositories, link them into apps/, and repair target and kit links
-  sync [--root DIR] [--app NAME]... [--check] [--dry-run]
-        fast-forward the suite checkout and linked app checkouts; --app narrows the run to apps
+        clone missing app and pinned plugin repositories, link them into apps/ and plugins/,
+        and repair app target and kit links
+  sync [--root DIR] [--app NAME]... [--plugin NAME]... [--check] [--dry-run]
+        fast-forward the suite checkout and linked app and plugin checkouts;
+        --app/--plugin narrow the run to those entries
   build [--root DIR] [--app NAME]... [--plugin NAME]... [--changed] [--dry-run] [--allow-dirty]
         build apps and plugin packages and write their canonical payloads and platform packages;
         --app/--plugin narrow the scope to those entries; --changed builds only packages whose
@@ -213,6 +215,7 @@ fn setup_command(args: &[String]) -> anyhow::Result<()> {
 fn sync_command(args: &[String]) -> anyhow::Result<()> {
     let mut root = None;
     let mut apps = Vec::new();
+    let mut plugin_names = Vec::new();
     let mut check = false;
     let mut dry_run = false;
     let mut index = 0;
@@ -220,6 +223,7 @@ fn sync_command(args: &[String]) -> anyhow::Result<()> {
         match args[index].as_str() {
             "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
             "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--plugin" => plugin_names.push(value(args, &mut index, "--plugin")?.to_string()),
             "--check" => check = true,
             "--dry-run" => dry_run = true,
             "-h" | "--help" => {
@@ -232,13 +236,18 @@ fn sync_command(args: &[String]) -> anyhow::Result<()> {
     }
     let root = suite_root(root.as_deref())?;
     let mut results = Vec::new();
-    if apps.is_empty() {
+    if apps.is_empty() && plugin_names.is_empty() {
         results.push(setup::sync_suite(&root, check, dry_run));
     }
     // Load the pin table after the suite fast-forward so an updated suite.toml
     // selects the apps it names.
     let suite = Suite::load(&root)?;
-    results.extend(setup::sync_apps(&suite, &apps, check, dry_run)?);
+    if !apps.is_empty() || plugin_names.is_empty() {
+        results.extend(setup::sync_apps(&suite, &apps, check, dry_run)?);
+    }
+    if !plugin_names.is_empty() || apps.is_empty() {
+        results.extend(setup::sync_plugins(&suite, &plugin_names, check, dry_run)?);
+    }
     let failed = setup::report_sync(&results);
     if failed > 0 {
         bail!("{failed} checkout(s) need attention");
@@ -370,15 +379,10 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     } else {
         Vec::new()
     };
-    let all_plugins = if build_plugins {
-        plugins::suite_plugins(&suite)?
+    let selected_plugins = if build_plugins {
+        plugins::suite_plugins_for(&suite, &plugin_names)?
     } else {
         Vec::new()
-    };
-    let selected_plugins = if plugin_names.is_empty() {
-        all_plugins.iter().collect::<Vec<_>>()
-    } else {
-        plugins::select_plugins(&all_plugins, &plugin_names)?
     };
     let record_path = root.join(".build").join("warp-suite-build.json");
     let mut record = if changed {
@@ -431,7 +435,7 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
         }
     }
     let mut failed_plugins = Vec::new();
-    for plugin in selected_plugins {
+    for plugin in &selected_plugins {
         if changed {
             let fingerprint = match build::fingerprint_plugin(plugin) {
                 Ok(fingerprint) => fingerprint,

@@ -842,6 +842,7 @@ pub fn plugin_archive_path(
 /// the bytes being packaged are exactly what can change. The platform and the
 /// plugin packaging version are inputs too, matching app fingerprints.
 pub fn fingerprint_plugin(plugin: &SuitePlugin) -> anyhow::Result<SourceFingerprint> {
+    plugins::validate_artifact_version(&plugin.id, &plugin.manifest.version)?;
     let dir = support::canonicalize(plugin.dir()).unwrap_or_else(|_| plugin.dir().to_path_buf());
     let commit = git::head(&dir).unwrap_or_else(|| "unknown".to_string());
     let dirty = if git::is_repo(&dir) {
@@ -944,7 +945,9 @@ pub fn build_suite_plugin(
             plugin_id = plugin.id
         );
     }
-    validate_artifact_version(&plugin.id, &manifest.version)?;
+    plugins::validate_package_members(plugin.dir(), &manifest)
+        .with_context(|| format!("plugin `{}` package {}", plugin.id, plugin.dir().display()))?;
+    plugins::validate_artifact_version(&plugin.id, &manifest.version)?;
     let fingerprint = fingerprint_plugin(plugin)?;
     if options.require_clean && fingerprint.dirty {
         bail!(
@@ -1031,17 +1034,6 @@ fn executable_platform_key(platform: &str) -> &'static str {
     } else {
         "linux"
     }
-}
-
-fn validate_artifact_version(id: &PackageId, version: &str) -> anyhow::Result<()> {
-    if version.is_empty()
-        || version == "."
-        || version == ".."
-        || version.contains(['/', '\\', ':', '\0'])
-    {
-        bail!("plugin `{id}` version {version:?} cannot be used in an artifact name");
-    }
-    Ok(())
 }
 
 fn make_executable(path: &Path) -> anyhow::Result<()> {

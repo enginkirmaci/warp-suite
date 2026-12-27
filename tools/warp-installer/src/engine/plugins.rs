@@ -17,10 +17,13 @@
 //! `[plugins.<name>]` in `suite.toml` picks exactly one source:
 //!
 //! - `path = "plugins/<name>"` (or an absolute local directory) is a package
-//!   directory beside the suite configuration;
+//!   directory beside the suite configuration; `tag` is rejected on it;
 //! - `repo = "owner/repo"` with `tag = "vX.Y.Z"` pins a plugin repository whose
 //!   checkout lives at `plugins/<name>`, mirroring an app pin's
-//!   `apps/<name>` checkout. Builds read that checkout and record the pin.
+//!   `apps/<name>` checkout. `warp-installer setup` clones and links it and
+//!   `warp-installer sync` fast-forwards it; builds read that checkout and
+//!   record the pin. Entry names are lowercase slugs so they are safe path
+//!   components.
 //!
 //! Every entry also carries `requires`, its package dependency declaration.
 //! The declaration must match the package manifest exactly (order aside); a
@@ -28,14 +31,31 @@
 //! resolve to the same plugin id are rejected before any packaging starts.
 //! Dependency cycles are deliberately not checked here: the publish and
 //! install paths (Tasks 8 and 9) resolve the dependency graph.
+//!
+//! # Package contents
+//!
+//! A plugin package in a git checkout is made of its trackable files only:
+//! ignored and untracked files, root `.git` metadata and nested `.git`
+//! entries are never packaged or fingerprinted, and `plugin.json` plus any
+//! declared executable must be tracked. A local directory outside git
+//! packages its regular files, still skipping any `.git` entry. Symlinks and
+//! other special entries are refused.
+//!
+//! # Artifact versions
+//!
+//! The manifest version becomes part of the platform archive name, so the
+//! Installer also refuses versions that cannot be a portable file name
+//! (path separators, Windows-hostile characters, trailing dots or spaces).
 
 use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use warpui_kit_platform::packages::{PackageId, PackageKind};
 
 use super::config::{PluginPin, Suite};
+use super::git;
 
 /// File name of the manifest at a plugin package's root.
 pub const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
@@ -271,13 +291,59 @@ impl SuitePlugin {
     }
 }
 
+/// A repository-pinned plugin entry, resolved to the linked checkout that
+/// `warp-installer setup` manages under `plugins/<name>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRepoPin {
+    /// The `[plugins.<name>]` entry name.
+    pub entry: String,
+    /// The repository pin from `suite.toml`.
+    pub repo: String,
+    /// The tag pin from `suite.toml`.
+    pub tag: String,
+    /// The linked checkout path inside the suite checkout.
+    pub checkout: PathBuf,
+}
+
 /// Resolve every `[plugins.<name>]` entry, validate its package manifest and
 /// suite declaration, and reject duplicate package ids.
 ///
 /// Entries are returned in suite-config table order (name order).
 pub fn suite_plugins(suite: &Suite) -> anyhow::Result<Vec<SuitePlugin>> {
-    let mut plugins = Vec::with_capacity(suite.config.plugins.len());
-    for (entry, pin) in &suite.config.plugins {
+    suite_plugins_for(suite, &[])
+}
+
+/// Resolve and validate only the named plugin entries, preserving the
+/// requested order. An empty name list validates every configured entry.
+///
+/// Builds use this to keep `--plugin <name>` independent of unrelated broken
+/// or unprovisioned plugin entries, while a full build still validates all of
+/// them. Duplicate package ids are rejected among the loaded entries.
+pub fn suite_plugins_for(suite: &Suite, names: &[String]) -> anyhow::Result<Vec<SuitePlugin>> {
+    let entries: Vec<(&String, &PluginPin)> = if names.is_empty() {
+        suite.config.plugins.iter().collect()
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(pin) = suite.config.plugins.get(name) else {
+                let known = suite
+                    .config
+                    .plugins
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("unknown plugin `{name}` (known: {known})");
+            };
+            if seen.insert(name.as_str()) {
+                entries.push((name, pin));
+            }
+        }
+        entries
+    };
+    let mut plugins = Vec::with_capacity(entries.len());
+    for (entry, pin) in entries {
         let source = resolve_source(&suite.root, entry, pin)?;
         let manifest = load_manifest(entry, &source)?;
         let requires = validate_pin_requires(entry, pin, &manifest)?;
@@ -292,6 +358,27 @@ pub fn suite_plugins(suite: &Suite) -> anyhow::Result<Vec<SuitePlugin>> {
     }
     validate_unique_ids(&plugins)?;
     Ok(plugins)
+}
+
+/// Resolve every repository-pinned plugin entry to its linked checkout.
+///
+/// Local package entries (`path`) need no provisioning and are not returned.
+/// All configured entries are shape-checked on the way through, so an invalid
+/// source or entry name fails setup before any checkout work starts.
+pub fn repo_pins(suite: &Suite) -> anyhow::Result<Vec<PluginRepoPin>> {
+    let mut pins = Vec::new();
+    for (entry, pin) in &suite.config.plugins {
+        match resolve_source(&suite.root, entry, pin)? {
+            PluginSource::Repo { repo, tag, dir } => pins.push(PluginRepoPin {
+                entry: entry.clone(),
+                repo,
+                tag,
+                checkout: dir,
+            }),
+            PluginSource::Directory { .. } => {}
+        }
+    }
+    Ok(pins)
 }
 
 /// Narrow loaded plugins to the named entries, preserving the requested order.
@@ -321,11 +408,45 @@ pub fn select_plugins<'a>(
 /// List the regular files that make up a plugin package, sorted and relative
 /// to the package root.
 ///
-/// A checked-out plugin repository's root `.git` directory is not package
-/// content. Symlinks and other special entries are refused: a package carries
-/// regular files only, so what is fingerprinted is exactly what is archived.
+/// In a git checkout only tracked files are package contents: ignored and
+/// untracked files, root `.git` files and nested `.git` metadata are excluded.
+/// A local directory outside git packages its regular files, skipping any
+/// `.git` entry. Symlinks and other special entries are refused, so what is
+/// fingerprinted is exactly what is archived.
 pub fn package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    fn visit(base: &Path, dir: &Path, root: bool, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    let mut files = if is_git_checkout(package_dir) {
+        tracked_package_files(package_dir)?
+    } else {
+        directory_package_files(package_dir)?
+    };
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn is_git_checkout(package_dir: &Path) -> bool {
+    git::is_repo(package_dir)
+}
+
+fn tracked_package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let output = git::git_checked(package_dir, &["ls-files", "-z", "--cached", "--", "."])?;
+    let mut files = Vec::new();
+    for raw in output.stdout.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let relative = git_path(raw);
+        if has_git_metadata(&relative) {
+            continue;
+        }
+        validate_tracked_package_file(package_dir, &relative)?;
+        files.push(relative);
+    }
+    Ok(files)
+}
+
+fn directory_package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    fn visit(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
         let mut entries = std::fs::read_dir(dir)
             .with_context(|| format!("read {}", dir.display()))?
             .collect::<Result<Vec<_>, _>>()
@@ -334,6 +455,9 @@ pub fn package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         for entry in entries {
             let path = entry.path();
             let name = entry.file_name();
+            if name == OsStr::new(".git") {
+                continue;
+            }
             let metadata = std::fs::symlink_metadata(&path)
                 .with_context(|| format!("inspect {}", path.display()))?;
             if metadata.file_type().is_symlink() {
@@ -343,11 +467,8 @@ pub fn package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
                     relative.display()
                 );
             }
-            if root && metadata.is_dir() && name == ".git" {
-                continue;
-            }
             if metadata.is_dir() {
-                visit(base, &path, false, out)?;
+                visit(base, &path, out)?;
             } else if metadata.is_file() {
                 let relative = path
                     .strip_prefix(base)
@@ -362,14 +483,125 @@ pub fn package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         }
         Ok(())
     }
-
     let mut files = Vec::new();
-    visit(package_dir, package_dir, true, &mut files)?;
-    files.sort();
+    visit(package_dir, package_dir, &mut files)?;
     Ok(files)
 }
 
+fn validate_tracked_package_file(package_dir: &Path, relative: &Path) -> anyhow::Result<()> {
+    let path = package_dir.join(relative);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "tracked plugin file {} is missing from the working tree",
+                relative.display()
+            );
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "plugin package contains symlink {}; packages carry regular files only",
+            relative.display()
+        );
+    }
+    if !metadata.is_file() {
+        bail!(
+            "plugin package entry {} is not a regular file",
+            relative.display()
+        );
+    }
+    Ok(())
+}
+
+fn has_git_metadata(relative: &Path) -> bool {
+    relative.components().any(|component| match component {
+        Component::Normal(part) => part == OsStr::new(".git"),
+        _ => false,
+    })
+}
+
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+    PathBuf::from(OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Check that the manifest and, when declared, the current platform's
+/// executable are part of the files that will be packaged. In a git checkout
+/// that means they must be tracked: ignored files never enter the archive.
+pub(crate) fn validate_package_members(
+    package_dir: &Path,
+    manifest: &PluginManifest,
+) -> anyhow::Result<()> {
+    let files = package_files(package_dir)?;
+    let listed: BTreeSet<String> = files.iter().map(|file| slash_relative(file)).collect();
+    let tracked = is_git_checkout(package_dir);
+    if !listed.contains(PLUGIN_MANIFEST_FILE) {
+        if tracked {
+            bail!("plugin.json is not tracked in the git package; add and commit it");
+        }
+        bail!("plugin package is missing plugin.json");
+    }
+    let platform = platform_key()?;
+    if let Some(executable) = manifest.executable_for(platform) {
+        let normalized = normalize_manifest_path(executable);
+        if !listed.contains(&normalized) {
+            if tracked {
+                bail!(
+                    "plugin executable {executable:?} is not tracked in the git package; add and commit it"
+                );
+            }
+            bail!("plugin package is missing declared executable {executable:?}");
+        }
+    }
+    Ok(())
+}
+
+fn slash_relative(relative: &Path) -> String {
+    relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn normalize_manifest_path(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Check that a plugin manifest version can be used in a platform artifact
+/// name on both Linux and Windows.
+pub fn validate_artifact_version(id: &PackageId, version: &str) -> anyhow::Result<()> {
+    let hostile = version.is_empty()
+        || version == "."
+        || version == ".."
+        || version.ends_with('.')
+        || version.ends_with(' ')
+        || version.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        });
+    if hostile {
+        bail!("plugin `{id}` version {version:?} cannot be used in an artifact name");
+    }
+    Ok(())
+}
+
 fn resolve_source(suite_root: &Path, entry: &str, pin: &PluginPin) -> anyhow::Result<PluginSource> {
+    validate_plugin_entry(entry)?;
     match (pin.path.as_deref(), pin.repo.as_deref()) {
         (Some(_), Some(_)) => {
             bail!("plugin `{entry}` sets both `path` and `repo`; pick one source")
@@ -378,6 +610,9 @@ fn resolve_source(suite_root: &Path, entry: &str, pin: &PluginPin) -> anyhow::Re
             "plugin `{entry}` has no source: set `path` to a package directory, or `repo` and `tag` for a pinned checkout"
         ),
         (Some(path), None) => {
+            if !pin.tag.trim().is_empty() {
+                bail!("plugin `{entry}` sets `tag` without `repo`; a path source is not pinned");
+            }
             if path.trim().is_empty() {
                 bail!("plugin `{entry}` has an empty `path`");
             }
@@ -416,12 +651,20 @@ fn load_manifest(entry: &str, source: &PluginSource) -> anyhow::Result<PluginMan
                 )
             }
             PluginSource::Repo { .. } => {
-                bail!("plugin `{entry}` checkout is missing: {}", dir.display())
+                bail!(
+                    "plugin `{entry}` checkout is missing: {}; run `warp-installer setup` to clone and link plugin checkouts",
+                    dir.display()
+                )
             }
         }
     }
-    PluginManifest::from_package(dir)
-        .with_context(|| format!("plugin `{entry}` package {}", dir.display()))
+    let manifest = PluginManifest::from_package(dir)
+        .with_context(|| format!("plugin `{entry}` package {}", dir.display()))?;
+    validate_package_members(dir, &manifest)
+        .with_context(|| format!("plugin `{entry}` package {}", dir.display()))?;
+    validate_artifact_version(&manifest.package_id(), &manifest.version)
+        .with_context(|| format!("plugin `{entry}` package {}", dir.display()))?;
+    Ok(manifest)
 }
 
 fn validate_pin_requires(
@@ -528,6 +771,25 @@ fn validate_plugin_id(id: &str) -> anyhow::Result<()> {
     {
         bail!(
             "plugin id must be a lowercase slug (a-z, 0-9, single hyphens), at most {MAX_PLUGIN_ID_LEN} characters"
+        );
+    }
+    Ok(())
+}
+
+fn validate_plugin_entry(entry: &str) -> anyhow::Result<()> {
+    if entry.is_empty() {
+        bail!("plugin entry name is required");
+    }
+    if entry.len() > MAX_PLUGIN_ID_LEN
+        || !entry
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || entry.starts_with('-')
+        || entry.ends_with('-')
+        || entry.contains("--")
+    {
+        bail!(
+            "plugin entry `{entry}` must be a lowercase slug (a-z, 0-9, single hyphens), at most {MAX_PLUGIN_ID_LEN} characters, with no path separators or `..`"
         );
     }
     Ok(())

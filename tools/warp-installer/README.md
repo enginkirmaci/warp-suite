@@ -1,7 +1,8 @@
 # warp-installer
 
-The delivery engine for warp-suite: clone and sync app checkouts, build and
-install payloads, publish and update team channels, and assemble releases.
+The delivery engine for warp-suite: clone and sync app and pinned plugin
+checkouts, build and install payloads, publish and update team channels, and
+assemble releases.
 
 Run `warp-installer --help` for the command list grouped by workflow (develop,
 release, publish, install), and `warp-installer --version` for the engine line.
@@ -13,20 +14,23 @@ the safety rules are in
 ## Setup and sync
 
 ```sh
-warp-installer setup  # Clone missing repositories and link app checkouts.
+warp-installer setup  # Clone missing repositories and link app/plugin checkouts.
 warp-installer setup --check  # Check app links and setup state without changing anything.
 warp-installer setup --dry-run  # Show setup operations without applying them.
-warp-installer sync  # Fast-forward the suite and linked app checkouts on main.
+warp-installer sync  # Fast-forward the suite, apps and pinned plugin checkouts on main.
 warp-installer sync --app warp-notes  # Fast-forward only Warp Notes.
+warp-installer sync --plugin pomodoro  # Fast-forward one pinned plugin checkout.
 warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.
 warp-installer sync --dry-run  # Show sync operations without updating checkouts.
 ```
 
-`setup` clones missing app repositories, links them under `apps/`, and repairs
-target and kit links. `sync` fast-forwards the warp-suite checkout itself and
-then every linked app checkout on `main`; `--app` narrows the run to the named
-apps. It never merges, rebases, resets or stashes, and leaves diverged or dirty
-trees alone.
+`setup` clones missing app repositories and repository-pinned plugin checkouts,
+links them under `apps/` and `plugins/`, and repairs app target and kit links.
+`sync` fast-forwards the warp-suite checkout itself and then every linked app
+and repository-pinned plugin checkout on `main`; `--app` and `--plugin` narrow
+the run to the named entries. It never merges, rebases, resets or stashes, and
+leaves diverged or dirty trees alone. Local `path` plugin packages are part of
+the suite checkout and have no separate checkout to sync.
 
 ## Builds and changed-only builds
 

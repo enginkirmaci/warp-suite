@@ -10,3 +10,8 @@ __pycache__/
 apps/*
 !apps/README.md
 apps-checkouts/
+# Repository-pinned plugin checkouts are machine-local, like apps/*. The
+# first-party manifest-only package stays tracked in this repository.
+plugins/*
+!plugins/pomodoro/
+!plugins/pomodoro/**

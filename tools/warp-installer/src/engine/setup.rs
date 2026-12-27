@@ -1,4 +1,4 @@
-//! Developer-machine setup and changed-app sync.
+//! Developer-machine setup and changed-app/plugin sync.
 
 use anyhow::{Context, bail};
 use std::path::{Path, PathBuf};
@@ -6,6 +6,7 @@ use std::process::Command;
 
 use super::config::Suite;
 use super::git::{self, SyncOutcome, SyncStatus};
+use super::plugins;
 use super::support::{canonicalize, output_of, require_success, text_of, write_text};
 
 #[derive(Clone, Debug)]
@@ -17,11 +18,13 @@ pub struct SetupOptions {
     pub replace_target: bool,
 }
 
-/// Clone missing app repositories, link the checkouts into `apps/`, point their
-/// `target/` at the shared cache and write their machine-local kit paths.
+/// Clone missing app repositories and repository-pinned plugin checkouts, link
+/// them into `apps/` and `plugins/`, point app `target/` directories at the
+/// shared cache and write the app-local kit paths.
 pub fn setup(root: &Path, options: &SetupOptions) -> anyhow::Result<()> {
     validate_toolchain(root)?;
     let suite = Suite::load(root)?;
+    let plugin_pins = plugins::repo_pins(&suite)?;
     let root = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let source = canonicalize(&options.source).unwrap_or_else(|_| options.source.clone());
     let shared_target = shared_target(&root);
@@ -31,6 +34,9 @@ pub fn setup(root: &Path, options: &SetupOptions) -> anyhow::Result<()> {
         std::fs::create_dir_all(root.join("apps")).context("create apps/")?;
         std::fs::create_dir_all(&shared_target)
             .with_context(|| format!("create {}", shared_target.display()))?;
+        if !plugin_pins.is_empty() {
+            std::fs::create_dir_all(root.join("plugins")).context("create plugins/")?;
+        }
     }
 
     for app in &suite.apps {
@@ -109,6 +115,61 @@ pub fn setup(root: &Path, options: &SetupOptions) -> anyhow::Result<()> {
             ),
             Err(error) => {
                 println!("error  {}/.cargo/config.toml: {error:#}", app.name);
+                errors += 1;
+            }
+        }
+    }
+
+    for pin in &plugin_pins {
+        let checkout = source.join(&pin.entry);
+        if !checkout.join(plugins::PLUGIN_MANIFEST_FILE).is_file() {
+            if options.check || options.dry_run {
+                println!(
+                    "{}   plugin:{}: checkout missing at {}",
+                    if options.clone_missing {
+                        "plan"
+                    } else {
+                        "missing"
+                    },
+                    pin.entry,
+                    checkout.display()
+                );
+                continue;
+            }
+            if options.clone_missing {
+                println!("clone  plugin:{} <- {}", pin.entry, pin.repo);
+                if let Err(error) = git::clone_repo(&pin.repo, &checkout) {
+                    println!("error  plugin:{}: {error:#}", pin.entry);
+                    errors += 1;
+                    continue;
+                }
+            } else {
+                println!(
+                    "missing plugin:{} (no checkout at {})",
+                    pin.entry,
+                    checkout.display()
+                );
+                continue;
+            }
+        }
+
+        match link_checkout(&root.join("plugins").join(&pin.entry), &checkout, options) {
+            Ok(changed) => println!(
+                "{} plugin:{} -> {}",
+                if changed {
+                    if options.dry_run || options.check {
+                        "plan"
+                    } else {
+                        "linked"
+                    }
+                } else {
+                    "ok"
+                },
+                pin.entry,
+                checkout.display()
+            ),
+            Err(error) => {
+                println!("error  plugin:{}: {error:#}", pin.entry);
                 errors += 1;
             }
         }
@@ -366,6 +427,76 @@ pub fn sync_apps(
         });
     }
     Ok(results)
+}
+
+/// Fast-forward every linked repository-pinned plugin checkout. Missing
+/// checkouts are reported, not cloned: cloning belongs to `setup`.
+///
+/// An empty name list syncs every repository-pinned plugin; explicit names
+/// may narrow the run. A `path`-sourced entry has no checkout to sync and is
+/// reported as skipped when explicitly selected.
+pub fn sync_plugins(
+    suite: &Suite,
+    names: &[String],
+    check: bool,
+    dry_run: bool,
+) -> anyhow::Result<Vec<CheckoutSync>> {
+    let pins = plugins::repo_pins(suite)?;
+    let mut results = Vec::new();
+    if names.is_empty() {
+        for pin in &pins {
+            results.push(sync_plugin_checkout(pin, check, dry_run));
+        }
+        return Ok(results);
+    }
+    for name in names {
+        if !suite.config.plugins.contains_key(name) {
+            let known = suite
+                .config
+                .plugins
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("unknown plugin `{name}` (known: {known})");
+        }
+        match pins.iter().find(|pin| &pin.entry == name) {
+            Some(pin) => results.push(sync_plugin_checkout(pin, check, dry_run)),
+            None => results.push(CheckoutSync {
+                name: format!("plugin:{name}"),
+                dir: None,
+                outcome: SyncOutcome {
+                    status: SyncStatus::Skipped,
+                    detail: "local package directory; nothing to sync".to_string(),
+                },
+            }),
+        }
+    }
+    Ok(results)
+}
+
+fn sync_plugin_checkout(pin: &plugins::PluginRepoPin, check: bool, dry_run: bool) -> CheckoutSync {
+    let link = &pin.checkout;
+    if !link.join(plugins::PLUGIN_MANIFEST_FILE).is_file() {
+        return CheckoutSync {
+            name: format!("plugin:{}", pin.entry),
+            dir: None,
+            outcome: SyncOutcome {
+                status: SyncStatus::Error,
+                detail: format!(
+                    "no linked checkout at {}; run `warp-installer setup`",
+                    link.display()
+                ),
+            },
+        };
+    }
+    let dir = canonicalize(link).unwrap_or_else(|_| link.clone());
+    let outcome = git::sync_checkout(&dir, check, dry_run);
+    CheckoutSync {
+        name: format!("plugin:{}", pin.entry),
+        dir: Some(dir),
+        outcome,
+    }
 }
 
 /// Print sync outcomes and return the number that need attention.

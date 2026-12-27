@@ -50,7 +50,8 @@ Two rules follow from the shared cache:
 
 The app directories must be siblings of `warp-suite` by default. `warp-installer
 setup --source <dir>` uses another parent directory; `setup` clones missing app
-repositories from `suite.toml` there unless `--no-clone` is given.
+repositories and repositories pinned by `[plugins.<name>] repo/tag` entries
+from `suite.toml` there unless `--no-clone` is given.
 
 ## Requirements
 
@@ -107,9 +108,12 @@ cargo metadata --no-deps --format-version 1 |
   python3 -c 'import json,sys; print("\n".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))'
 ```
 
-`setup` also creates `apps/<name>`, points each app's `target/` at the shared
+`setup` also creates `apps/<name>` and `plugins/<name>` links (the latter for
+repository-pinned plugin entries), points each app's `target/` at the shared
 cache, checks Git and the pinned Rust toolchain, and writes the app's
-`.cargo/config.toml`; the older manual link commands are gone. Step 4 must list
+`.cargo/config.toml`; the older manual link commands are gone. The first-party
+`plugins/pomodoro` package is tracked in this repository; `.gitignore` ignores
+other `plugins/*` checkouts, just like `apps/*`. Step 4 must list
 `warp-station`, `warp-station-core`, `warp-agent`,
 `warp-flow`, `warp-notes`, `warp-pomodoro`, `warp-scribe`, `warp-scribe-core`,
 `warp-snapit` and the seven `warpui-kit-*` crates.
@@ -123,11 +127,13 @@ cargo test -p warp-station -p warp-station-core
 cargo fmt --all                        # the whole linked workspace
 cargo clippy --locked --all-targets -p warp-agent -- -D warnings
 
-warp-installer sync                                   # pull the suite and the apps' main
+warp-installer sync                                   # pull the suite, apps and pinned plugins
 warp-installer sync --app warp-notes --check          # report, change nothing
+warp-installer sync --plugin <name> --dry-run         # one pinned plugin checkout, plan only
 warp-installer sync --dry-run
 warp-installer build --app warp-notes                 # suite-local build + package
-warp-installer build --changed                        # only apps whose fingerprint changed
+warp-installer build --plugin pomodoro                # one plugin package under dist/<platform>/plugins/<id>/
+warp-installer build --changed                        # only apps and plugins whose fingerprint changed
 warp-installer build --changed --dry-run              # report the same decision, build nothing
 warp-installer build --standalone --root ../warp-notes  # app-repo release build
 warp-installer install --local --app warp-notes        # install a built app into ~/.local
@@ -138,7 +144,8 @@ warp-installer status
 ```
 
 `warp-installer build` uses the suite checkout and writes
-`dist/<platform>/<app>/<archive>`; the standalone form writes flat assets under
+`dist/<platform>/<app>/<archive>` and
+`dist/<platform>/plugins/<id>/<archive>`; the standalone form writes flat assets under
 the app's own `dist/` and is what the reusable app release calls. Suite mode
 stages every bin target, copies the top-level `share/` and the desktop entry
 (keeping the `Exec=__WARP_SUITE_BIN__/...` placeholder for install time), runs
@@ -157,14 +164,22 @@ such an app on Windows through `warp-installer build --app <name>` or
 `warp-installer install --local --build --app <name>` rather than a bare
 suite-root `cargo build -p <name>`.
 
-`--changed` compares one fingerprint per app. The suite version line and
-`Cargo.lock` are not inputs, so an ordinary warp-suite commit rebuilds
+`--changed` compares one fingerprint per app and per configured plugin package.
+An app fingerprint is commit-based; a plugin fingerprint covers the package
+contents and `plugin.json` metadata, the platform and the plugin packaging
+version. For a git checkout a plugin package is its tracked files only, so
+ignored/untracked files and `.git` metadata are never packaged and `plugin.json`
+plus a declared executable must be tracked. The suite version line and
+`Cargo.lock` are not app inputs, so an ordinary warp-suite commit rebuilds
 nothing; a kit source or kit release version change rebuilds the apps whose
 kit closure includes it. The full contract, and every other delivery command,
 is in [`delivery.md`](delivery.md).
 
-`sync` fast-forwards the warp-suite checkout itself and then the linked apps on
-`main`; `--app` narrows the run to the named apps. It never merges, rebases,
+`sync` fast-forwards the warp-suite checkout itself and then the linked app
+checkouts and repository-pinned plugin checkouts on `main`; `--app` and
+`--plugin` narrow the run to the named entries. A `path`-sourced plugin is a
+directory in the suite checkout and has no separate checkout to sync. `sync`
+never merges, rebases,
 resets or stashes: an uncommitted tree, a feature branch or diverged history is
 reported and left alone. `--check` only fetches and reports; `--dry-run` prints
 the git operations. `warp-installer channel publish` runs the same app sync

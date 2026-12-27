@@ -85,7 +85,9 @@ source for release-shaped publishing.
 
 `build --changed` and `channel publish` compute one fingerprint per app and
 build only when the fingerprint, the build record and (for a publish) the
-channel manifest disagree. The fingerprint covers:
+channel manifest disagree. Plugin packages have their own content-based
+fingerprints in the same build record (see [Plugin packages](#plugin-packages)).
+An app fingerprint covers:
 
 - the app commit and whether the app checkout is dirty;
 - the host platform and the engine's `FINGERPRINT_VERSION`;
@@ -137,15 +139,30 @@ Each `[plugins.<name>]` entry names exactly one source:
   `plugin:pomodoro` package is the manifest-only directory
   `plugins/pomodoro`: it is app-backed, declares no executable, and relies on
   Station's built-in Pomodoro adapter with `app:warp-pomodoro` as its package
-  dependency.
+  dependency. A `path` entry is not a pin, so setting `tag` on it is rejected.
 - `repo` with `tag` pins a plugin repository whose checkout lives at
   `plugins/<name>` in the suite checkout, mirroring an app pin's `apps/<name>`
-  checkout. Builds read that checkout; no clone happens during a build.
+  checkout. `warp-installer setup` clones a missing checkout to the sibling
+  source directory and links it; `warp-installer sync` fast-forwards it, and
+  `--plugin <name>` narrows the sync run to named plugin entries. Builds read
+  the linked checkout; no clone happens during a build. `.gitignore` ignores
+  other `plugins/*` checkouts and keeps the tracked first-party
+  `plugins/pomodoro` package visible. Entry names are lowercase slugs so they
+  are safe path components.
 
 `requires` repeats the canonical package ids in the package's `plugin.json`
 (order aside); the build refuses a missing, self-referential, duplicated or
 mismatched requirement, a duplicate plugin id, and any manifest or executable
 that fails the Station plugin-manifest rules.
+
+For a git checkout, a plugin package is its **tracked files only**: ignored
+and untracked files, a root `.git` file and nested `.git` metadata are never
+packaged or fingerprinted, and `plugin.json` plus any declared executable must
+be tracked. A local non-git package directory packages its regular files while
+still skipping `.git` entries. Symlinks are refused. The manifest version also
+becomes part of the archive name, so path separators, Windows-hostile
+characters and trailing dots or spaces are rejected before both `--dry-run`
+and a real build.
 
 ```sh
 warp-installer build                      # all apps and all configured plugins
@@ -162,11 +179,13 @@ Plugin packaging writes `dist/<platform>/plugins/<id>/`:
 
 `build --changed` records plugin fingerprints (keyed by suite entry name) in
 `.build/warp-suite-build.json`'s `plugins` map. A plugin fingerprint is a hash
-of the package contents and manifest metadata, the host platform and the
-plugin packaging version; unlike an app fingerprint it is not tied to a
-repository commit, so a commit elsewhere in the suite does not repackage an
-unchanged plugin. Reference builds still refuse a dirty package checkout
-unless `--allow-dirty` is passed.
+of the packaged files and manifest metadata, the host platform and the plugin
+packaging version; unlike an app fingerprint it is not tied to a repository
+commit, so a commit elsewhere in the suite does not repackage an unchanged
+plugin. Reference builds still refuse a dirty package checkout unless
+`--allow-dirty` is passed. `build --plugin <name>` validates only the selected
+plugin entries; a full build validates every configured entry and a missing
+repo checkout tells the user to run `warp-installer setup`.
 
 ## Version lines and who moves them
 

@@ -73,6 +73,25 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+fn git_head(dir: &Path) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "{}", text(&output));
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn repo_spec(path: &Path) -> String {
+    if cfg!(windows) {
+        format!("file:///{}", path.to_string_lossy().replace('\\', "/"))
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 #[cfg(unix)]
 fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -526,10 +545,9 @@ fn suite_rejects_invalid_plugin_sources() {
     );
     let error = plugins::suite_plugins(&Suite::load(&missing_checkout).expect("load"))
         .expect_err("missing checkout");
-    assert!(
-        format!("{error:#}").contains("checkout is missing"),
-        "{error:#}"
-    );
+    let message = format!("{error:#}");
+    assert!(message.contains("checkout is missing"), "{message}");
+    assert!(message.contains("warp-installer setup"), "{message}");
 
     let no_requires = tmp.path().join("no-requires");
     write_suite(&no_requires, "[plugins.demo]\npath = \"plugins/demo\"\n");
@@ -546,6 +564,36 @@ fn suite_rejects_invalid_plugin_sources() {
         format!("{error:#}").contains("invalid package id"),
         "{error:#}"
     );
+
+    let tag_on_path = tmp.path().join("tag-on-path");
+    write_suite(
+        &tag_on_path,
+        "[plugins.demo]\npath = \"plugins/demo\"\ntag = \"v0.1.0\"\nrequires = []\n",
+    );
+    let error = plugins::suite_plugins(&Suite::load(&tag_on_path).expect("load"))
+        .expect_err("tag on a path source");
+    assert!(
+        format!("{error:#}").contains("sets `tag` without `repo`"),
+        "{error:#}"
+    );
+
+    for (name, key) in [
+        ("bad-slash", "../escape"),
+        ("bad-dot", "nested/entry"),
+        ("bad-upper", "Demo"),
+        ("bad-leading", "-demo"),
+    ] {
+        let bad_entry = tmp.path().join(name);
+        write_suite(
+            &bad_entry,
+            &format!("[plugins.\"{key}\"]\npath = \"plugins/demo\"\nrequires = []\n"),
+        );
+        let error = plugins::suite_plugins(&Suite::load(&bad_entry).expect("load"))
+            .expect_err("unsafe plugin entry name");
+        let message = format!("{error:#}");
+        assert!(message.contains("plugin entry"), "{message}");
+        assert!(message.contains("lowercase slug"), "{message}");
+    }
 }
 
 #[test]
@@ -1242,4 +1290,516 @@ fn cli_build_rejects_invalid_plugin_packages_and_requirements() {
     assert!(!output.status.success(), "{rendered}");
     assert!(rendered.contains("more than once"), "{rendered}");
     assert!(rendered.contains("app:warp-pomodoro"), "{rendered}");
+}
+
+#[test]
+fn plugin_selector_only_validates_selected_entries_and_missing_checkout_points_to_setup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[plugins.missing]\nrepo = \"example/missing\"\ntag = \"v0.1.0\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        ),
+    );
+    write(
+        &root.join("plugins/pomodoro/plugin.json"),
+        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+    );
+    let root_text = root.to_str().expect("utf8 root");
+
+    let selected = run(
+        &home,
+        &[
+            "build",
+            "--plugin",
+            "pomodoro",
+            "--allow-dirty",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&selected);
+    assert!(selected.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("built        plugin:pomodoro:"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("missing"), "{rendered}");
+
+    let missing = run(
+        &home,
+        &[
+            "build",
+            "--plugin",
+            "missing",
+            "--allow-dirty",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&missing);
+    assert!(!missing.status.success(), "{rendered}");
+    assert!(rendered.contains("checkout is missing"), "{rendered}");
+    assert!(rendered.contains("warp-installer setup"), "{rendered}");
+
+    // A full build still validates every configured plugin.
+    let full = run(
+        &home,
+        &["build", "--changed", "--dry-run", "--root", root_text],
+    );
+    let rendered = text(&full);
+    assert!(!full.status.success(), "{rendered}");
+    assert!(rendered.contains("checkout is missing"), "{rendered}");
+    assert!(rendered.contains("warp-installer setup"), "{rendered}");
+}
+
+#[test]
+fn setup_clones_links_and_syncs_a_repo_pinned_plugin_checkout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let origin = tmp.path().join("plugin-origin");
+    write(
+        &origin.join("plugin.json"),
+        &app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string(),
+    );
+    git(&origin, &["init", "--quiet", "-b", "main"]);
+    git(&origin, &["config", "user.email", "test@example.com"]);
+    git(&origin, &["config", "user.name", "Test"]);
+    git(&origin, &["config", "commit.gpgsign", "false"]);
+    git(&origin, &["add", "-A"]);
+    git(&origin, &["commit", "--quiet", "-m", "initial"]);
+
+    let source = tmp.path().join("Developments");
+    let root = source.join("warp-suite");
+    write_suite(
+        &root,
+        &format!(
+            "[plugins.demo]\nrepo = {:?}\ntag = \"v0.1.0\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            repo_spec(&origin)
+        ),
+    );
+    let root_text = root.to_str().expect("utf8 root");
+    let source_text = source.to_str().expect("utf8 source");
+    let checkout = source.join("demo");
+    let link = root.join("plugins/demo");
+
+    let dry = run(
+        tmp.path(),
+        &[
+            "setup",
+            "--root",
+            root_text,
+            "--source",
+            source_text,
+            "--dry-run",
+        ],
+    );
+    let rendered = text(&dry);
+    assert!(dry.status.success(), "{rendered}");
+    assert!(rendered.contains("plan"), "{rendered}");
+    assert!(rendered.contains("plugin:demo"), "{rendered}");
+    assert!(rendered.contains("checkout missing"), "{rendered}");
+    assert!(!checkout.exists(), "dry run must not clone");
+    assert!(!link.exists(), "dry run must not link");
+
+    let no_clone = run(
+        tmp.path(),
+        &[
+            "setup",
+            "--root",
+            root_text,
+            "--source",
+            source_text,
+            "--no-clone",
+        ],
+    );
+    let rendered = text(&no_clone);
+    assert!(no_clone.status.success(), "{rendered}");
+    assert!(rendered.contains("missing plugin:demo"), "{rendered}");
+    assert!(!checkout.exists(), "--no-clone must not clone");
+    assert!(!link.exists(), "--no-clone must not link");
+
+    let setup = run(
+        tmp.path(),
+        &["setup", "--root", root_text, "--source", source_text],
+    );
+    let rendered = text(&setup);
+    assert!(setup.status.success(), "{rendered}");
+    assert!(rendered.contains("clone  plugin:demo"), "{rendered}");
+    assert!(rendered.contains("linked plugin:demo"), "{rendered}");
+    assert!(checkout.join("plugin.json").is_file());
+    assert!(checkout.join(".git").is_dir());
+    assert!(link.is_symlink(), "plugins/demo must be a link");
+    assert_eq!(
+        fs::canonicalize(&link).expect("link target"),
+        fs::canonicalize(&checkout).expect("checkout")
+    );
+
+    let again = run(
+        tmp.path(),
+        &["setup", "--root", root_text, "--source", source_text],
+    );
+    let rendered = text(&again);
+    assert!(again.status.success(), "{rendered}");
+    assert!(rendered.contains("ok plugin:demo"), "{rendered}");
+
+    let built = run(
+        tmp.path(),
+        &[
+            "build",
+            "--plugin",
+            "demo",
+            "--allow-dirty",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&built);
+    assert!(built.status.success(), "{rendered}");
+    assert!(rendered.contains("built        plugin:demo:"), "{rendered}");
+
+    let mut updated = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    updated["description"] = json!("updated plugin");
+    write(&origin.join("plugin.json"), &updated.to_string());
+    git(&origin, &["add", "-A"]);
+    git(&origin, &["commit", "--quiet", "-m", "update"]);
+    let before = git_head(&checkout);
+    assert_ne!(before, git_head(&origin));
+
+    let check = run(
+        tmp.path(),
+        &["sync", "--root", root_text, "--plugin", "demo", "--check"],
+    );
+    let rendered = text(&check);
+    assert!(!check.status.success(), "{rendered}");
+    assert!(rendered.contains("plugin:demo"), "{rendered}");
+    assert!(rendered.contains("behind"), "{rendered}");
+    assert_eq!(git_head(&checkout), before);
+
+    let sync_dry = run(
+        tmp.path(),
+        &["sync", "--root", root_text, "--plugin", "demo", "--dry-run"],
+    );
+    let rendered = text(&sync_dry);
+    assert!(sync_dry.status.success(), "{rendered}");
+    assert!(rendered.contains("plugin:demo"), "{rendered}");
+    assert!(rendered.contains("plan"), "{rendered}");
+    assert_eq!(git_head(&checkout), before);
+
+    let synced = run(
+        tmp.path(),
+        &["sync", "--root", root_text, "--plugin", "demo"],
+    );
+    let rendered = text(&synced);
+    assert!(synced.status.success(), "{rendered}");
+    assert!(rendered.contains("plugin:demo"), "{rendered}");
+    assert!(rendered.contains("updated"), "{rendered}");
+    assert_eq!(git_head(&checkout), git_head(&origin));
+    let synced_manifest = PluginManifest::from_package(&checkout).expect("synced plugin manifest");
+    assert_eq!(synced_manifest.description, "updated plugin");
+
+    // A path-sourced entry has nothing to fast-forward.
+    let local_root = tmp.path().join("local-suite");
+    write_suite(
+        &local_root,
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+    );
+    write(
+        &local_root.join("plugins/pomodoro/plugin.json"),
+        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+    );
+    let skipped = run(
+        tmp.path(),
+        &[
+            "sync",
+            "--root",
+            local_root.to_str().expect("utf8 root"),
+            "--plugin",
+            "pomodoro",
+        ],
+    );
+    let rendered = text(&skipped);
+    assert!(skipped.status.success(), "{rendered}");
+    assert!(rendered.contains("plugin:pomodoro"), "{rendered}");
+    assert!(rendered.contains("skipped"), "{rendered}");
+    assert!(rendered.contains("local package directory"), "{rendered}");
+}
+
+#[test]
+fn git_checkout_packages_only_tracked_files_and_requires_a_tracked_executable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:warp-pomodoro\"]\n",
+    );
+    let dir = root.join("plugins/demo");
+    write(
+        &dir.join("plugin.json"),
+        &app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string(),
+    );
+    write(&dir.join("templates/kept.txt"), "kept");
+    git(&dir, &["init", "--quiet", "-b", "main"]);
+    git(&dir, &["config", "user.email", "test@example.com"]);
+    git(&dir, &["config", "user.name", "Test"]);
+    git(&dir, &["config", "commit.gpgsign", "false"]);
+    write(&dir.join(".git/info/exclude"), "ignored.txt\n");
+    git(&dir, &["add", "plugin.json", "templates/kept.txt"]);
+    git(&dir, &["commit", "--quiet", "-m", "initial"]);
+    write(&dir.join("ignored.txt"), "not package content");
+
+    let suite = Suite::load(&root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite)
+        .expect("ignored files do not invalidate a tracked package")
+        .remove(0);
+    let clean = build::fingerprint_plugin(&plugin).expect("fingerprint");
+    assert!(!clean.dirty, "ignored file must not mark the package dirty");
+    let built = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: true,
+        },
+    )
+    .expect("reference build with an ignored file");
+    let unpacked = tmp.path().join("unpacked");
+    let payload = extract_plugin_archive(&built.archive, &unpacked);
+    assert_eq!(
+        support::walk_files(&payload, &[]).expect("walk payload"),
+        vec![
+            PathBuf::from("plugin.json"),
+            PathBuf::from("templates/kept.txt")
+        ]
+    );
+    assert!(!payload.join("ignored.txt").exists());
+
+    write(&dir.join("ignored.txt"), "changed ignored content");
+    let unchanged =
+        build::fingerprint_plugin(&plugins::suite_plugins(&suite).expect("plugins").remove(0))
+            .expect("fingerprint");
+    assert_eq!(unchanged.value, clean.value);
+
+    let exe_root = tmp.path().join("exe-suite");
+    write_suite(
+        &exe_root,
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = []\n",
+    );
+    let exe_dir = exe_root.join("plugins/demo");
+    let executable = if cfg!(windows) {
+        "demo.exe"
+    } else {
+        "bin/demo"
+    };
+    write(
+        &exe_dir.join("plugin.json"),
+        &json!({
+            "schema_version": 1,
+            "id": "demo",
+            "name": "Demo",
+            "version": "0.1.0",
+            "requires": [],
+            "executable": executable_json(platform_key(), executable)
+        })
+        .to_string(),
+    );
+    write(&exe_dir.join(executable), "binary");
+    #[cfg(unix)]
+    make_executable(&exe_dir.join(executable));
+    git(&exe_dir, &["init", "--quiet", "-b", "main"]);
+    git(&exe_dir, &["config", "user.email", "test@example.com"]);
+    git(&exe_dir, &["config", "user.name", "Test"]);
+    git(&exe_dir, &["config", "commit.gpgsign", "false"]);
+    write(&exe_dir.join(".git/info/exclude"), "bin/\n");
+    git(&exe_dir, &["add", "--", "plugin.json"]);
+    git(&exe_dir, &["commit", "--quiet", "-m", "initial"]);
+    let suite = Suite::load(&exe_root).expect("load suite");
+    let error = plugins::suite_plugins(&suite).expect_err("ignored executable");
+    let message = format!("{error:#}");
+    assert!(message.contains("not tracked"), "{message}");
+    assert!(message.contains(executable), "{message}");
+}
+
+#[test]
+fn local_plugin_directory_skips_git_metadata_files_and_directories() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:warp-pomodoro\"]\n",
+    );
+    let dir = root.join("plugins/demo");
+    write(
+        &dir.join("plugin.json"),
+        &app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string(),
+    );
+    write(&dir.join(".git"), "gitdir: /nonexistent\n");
+    write(&dir.join("nested/.git/config"), "[core]\n");
+    write(&dir.join("assets/keep.txt"), "keep");
+    let suite = Suite::load(&root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite)
+        .expect("local package")
+        .remove(0);
+    let built = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: false,
+        },
+    )
+    .expect("build local package");
+    let unpacked = tmp.path().join("unpacked");
+    let payload = extract_plugin_archive(&built.archive, &unpacked);
+    assert_eq!(
+        support::walk_files(&payload, &[]).expect("walk payload"),
+        vec![
+            PathBuf::from("assets/keep.txt"),
+            PathBuf::from("plugin.json")
+        ]
+    );
+}
+
+#[test]
+fn artifact_versions_reject_windows_hostile_names_in_dry_run_and_build() {
+    let id = package_id("plugin:demo");
+    for version in [
+        "1.0.0.", "1.0.0 ", "1.0.0?", "1.0.0*", "1.0.0:", "1.0.0/1", "1.0.0\\1", "1.0.0|1",
+        "1.0.0<1", "1.0.0>1", "1.0.0\"1", "1.0.0\n1",
+    ] {
+        let error = plugins::validate_artifact_version(&id, version).expect_err(version);
+        assert!(
+            format!("{error:#}").contains("cannot be used in an artifact name"),
+            "{version:?}: {error:#}"
+        );
+    }
+    plugins::validate_artifact_version(&id, "1.0.0-beta.1").expect("normal version");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:warp-pomodoro\"]\n",
+    );
+    let mut manifest = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    manifest["version"] = json!("1.0.0.");
+    write(
+        &root.join("plugins/demo/plugin.json"),
+        &manifest.to_string(),
+    );
+    let suite = Suite::load(&root).expect("load suite");
+    let error = plugins::suite_plugins(&suite).expect_err("bad artifact version");
+    assert!(
+        format!("{error:#}").contains("cannot be used in an artifact name"),
+        "{error:#}"
+    );
+    let root_text = root.to_str().expect("utf8 root");
+    for args in [
+        ["build", "--changed", "--dry-run", "--root", root_text],
+        ["build", "--changed", "--allow-dirty", "--root", root_text],
+    ] {
+        let output = run(&home, &args);
+        let rendered = text(&output);
+        assert!(!output.status.success(), "{rendered}");
+        assert!(
+            rendered.contains("cannot be used in an artifact name"),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn cli_build_without_selectors_builds_apps_and_plugins_together() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("suite");
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"apps/demo\"]\n",
+    );
+    write(
+        &root.join("suite.toml"),
+        concat!(
+            "[suite]\nversion = \"0.1.0\"\n",
+            "[apps.demo]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        ),
+    );
+    let app = root.join("apps/demo");
+    write(
+        &app.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(&app.join("src/main.rs"), "fn main() {}\n");
+    write(
+        &app.join("app.toml"),
+        "[app]\npackage = \"demo\"\ndisplay_name = \"Demo\"\n",
+    );
+    write(&app.join("version.toml"), "version = \"0.1.0\"\n");
+    write(
+        &app.join("packaging/linux/demo.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/demo\n",
+    );
+    write(&app.join("packaging/linux/icons/demo-16.png"), "png");
+    git(&app, &["init", "--quiet", "-b", "main"]);
+    git(&app, &["config", "user.email", "test@example.com"]);
+    git(&app, &["config", "user.name", "Test"]);
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "--quiet", "-m", "initial"]);
+    write(
+        &root.join("plugins/pomodoro/plugin.json"),
+        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+    );
+    let root_text = root.to_str().expect("utf8 root");
+
+    let built = run(
+        &home,
+        &["build", "--changed", "--allow-dirty", "--root", root_text],
+    );
+    let rendered = text(&built);
+    assert!(built.status.success(), "{rendered}");
+    assert!(
+        rendered.contains(&format!("built        demo: 0.1.0 [{}]", host_platform())),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "built        plugin:pomodoro: 1.0.0 [{}]",
+            host_platform()
+        )),
+        "{rendered}"
+    );
+    let app_archive = if cfg!(windows) {
+        root.join("dist")
+            .join(host_platform())
+            .join("demo")
+            .join("demo-0.1.0-windows-x64.zip")
+    } else {
+        root.join("dist")
+            .join(host_platform())
+            .join("demo")
+            .join("demo-0.1.0-linux.tar.gz")
+    };
+    let plugin_archive = root
+        .join("dist")
+        .join(host_platform())
+        .join("plugins")
+        .join("pomodoro")
+        .join(archive_name("pomodoro", "1.0.0"));
+    assert!(app_archive.is_file(), "missing {}", app_archive.display());
+    assert!(
+        plugin_archive.is_file(),
+        "missing {}",
+        plugin_archive.display()
+    );
+    let record: Value = serde_json::from_str(
+        &fs::read_to_string(root.join(".build/warp-suite-build.json")).expect("read record"),
+    )
+    .expect("record json");
+    assert!(record["apps"]["demo"].is_string(), "{record}");
+    assert!(record["plugins"]["pomodoro"].is_string(), "{record}");
 }
