@@ -28,10 +28,6 @@ tag = "v0.1.149"
 repo = "enginkirmaci/warp-notes"
 tag = "v0.1.71"
 
-[apps.warp-pomodoro]
-repo = "enginkirmaci/warp-pomodoro"
-tag = "v0.2.50"
-
 [apps.warp-flow]
 repo = "enginkirmaci/warp-flow"
 tag = "v0.1.176"
@@ -50,12 +46,15 @@ tag = "v0.1.72"
 # package's dependency declaration:
 #   - `path` is a package directory containing plugin.json, relative to this
 #     suite checkout (or an absolute local directory);
+#   - `app` + `path` names a package directory inside an existing
+#     `[apps.<name>]` checkout (`apps/<app>/<path>`); setup provisions the app
+#     checkout, so the plugin needs no separate checkout;
 #   - `repo` + `tag` pins a plugin repository whose checkout lives at
 #     `plugins/<name>`, mirroring the `apps/<name>` checkout model.
 # `requires` must match the `requires` in the package's plugin.json. The
-# first-party Pomodoro plugin is app-backed: it ships only its manifest and
-# relies on Station's built-in adapter, with the `app:warp-pomodoro` package
-# installed as its dependency.
+# first-party Pomodoro plugin is a native plugin built from the Station app
+# checkout's `plugins/pomodoro` Cargo package; it has no package dependencies.
 [plugins.pomodoro]
+app = "warp-station"
 path = "plugins/pomodoro"
-requires = ["app:warp-pomodoro"]
+requires = []

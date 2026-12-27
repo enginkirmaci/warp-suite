@@ -377,7 +377,7 @@ fn installs_and_uninstalls_a_combined_bundle_through_the_cli() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path();
-    let seeded_packages = r#"{"schema_version":1,"packages":{"app:warp-pomodoro":{"id":"app:warp-pomodoro","kind":"app","name":"Warp Pomodoro","version":"0.2.50","platform":"linux-x64","source":{"kind":"channel","channel":"stable"},"installed":true,"files":[],"executable":null,"install_dir":null,"requires":[]}},"local_sources":{}}"#;
+    let seeded_packages = r#"{"schema_version":1,"packages":{"app:demo":{"id":"app:demo","kind":"app","name":"Demo App","version":"0.2.50","platform":"linux-x64","source":{"kind":"channel","channel":"stable"},"installed":true,"files":[],"executable":null,"install_dir":null,"requires":[]}},"local_sources":{}}"#;
     write_file(&home.join(".warp/packages.json"), seeded_packages);
     let bundle = tmp.path().join("bundle");
     fs::create_dir_all(bundle.join("bin")).expect("mkdir");

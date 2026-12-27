@@ -1746,6 +1746,10 @@ fn publish_local(
             .manifest
             .executable_for(plugin_platform_key(platform))
             .map(str::to_string);
+        let library = plugin
+            .manifest
+            .library_for(plugin_platform_key(platform))
+            .map(str::to_string);
         let package = PluginPackageInfo {
             id: plugin.id.clone(),
             entry: plugin.entry.clone(),
@@ -1760,6 +1764,7 @@ fn publish_local(
             digest,
             requires: plugin.requires.clone(),
             executable,
+            library,
             window: plugin.manifest.window,
             fingerprint: fingerprint.value.clone(),
             commit: fingerprint.commit.clone(),
@@ -1816,6 +1821,33 @@ fn verify_local_plugin_artifact(
     );
     if packaged != plugin.manifest {
         bail!("{guidance}");
+    }
+    if plugin.manifest.is_native() {
+        let relative = plugin
+            .manifest
+            .library_for(plugin_platform_key(host_platform()))
+            .ok_or_else(|| anyhow!("native plugin `{}` has no host library path", plugin.id))?;
+        let mut expected = vec![
+            plugins::PLUGIN_MANIFEST_FILE.to_string(),
+            plugins::normalize_manifest_path(relative),
+        ];
+        expected.sort();
+        let mut payload_files = support::walk_files(payload, &[])?
+            .iter()
+            .map(|file| file.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        payload_files.sort();
+        if payload_files != expected {
+            bail!("{guidance} (files differ)");
+        }
+        let source_manifest = fs::read(plugin.dir().join(plugins::PLUGIN_MANIFEST_FILE))
+            .with_context(|| format!("read package manifest for `{}`", plugin.id))?;
+        let packaged_manifest = fs::read(payload.join(plugins::PLUGIN_MANIFEST_FILE))
+            .with_context(|| format!("read artifact manifest for `{}`", plugin.id))?;
+        if source_manifest != packaged_manifest {
+            bail!("{guidance} (contents differ)");
+        }
+        return Ok(());
     }
     let slash = |files: &[PathBuf]| {
         let mut listed = files
@@ -3940,11 +3972,11 @@ mod tests {
         write(
             &suite_root.join("suite.toml"),
             "[suite]\nversion = \"0.1.0\"\n\
-             [plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+             [plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         );
         write(
             &suite_root.join("plugins/pomodoro/plugin.json"),
-            r#"{"schema_version":1,"id":"pomodoro","name":"Pomodoro","version":"1.0.0","requires":["app:warp-pomodoro"]}"#,
+            r#"{"schema_version":1,"id":"pomodoro","name":"Pomodoro","version":"1.0.0","requires":["app:base"]}"#,
         );
         let remote = tmp.path().join("channel.git");
         init_bare(&remote);
@@ -4002,7 +4034,7 @@ mod tests {
         assert_eq!(entry.name, "Pomodoro");
         assert_eq!(
             entry.requires,
-            vec![PackageId::app("warp-pomodoro").expect("app id")]
+            vec![PackageId::app("base").expect("app id")]
         );
         assert_eq!(entry.executable, None);
         assert!(

@@ -4061,8 +4061,14 @@ fn read_local_plugin_package(
     if id.kind() != PackageKind::Plugin {
         bail!("a `local-plugin` source can only install plugin packages, not `{id}`");
     }
-    let manifest = plugins::PluginManifest::from_package(folder)
+    let manifest = plugins::PluginManifest::from_source_package(folder)
         .with_context(|| format!("validate local plugin package {}", folder.display()))?;
+    if manifest.is_native() {
+        bail!(
+            "local plugin package {} declares a native library; native plugins install only from a channel or suite bundle, not a `local-plugin` source",
+            folder.display()
+        );
+    }
     if manifest.id == "pomodoro" {
         bail!("`plugin:pomodoro` is the first-party plugin and cannot use a `local-plugin` source");
     }

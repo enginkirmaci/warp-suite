@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use warpui_kit_platform::packages::PackageId;
 
+use super::build::{self, BuildOptions};
 use super::config::Suite;
 use super::facts;
 use super::git;
@@ -142,11 +143,12 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
     // copied into each platform bundle that the plugin supports, and the
     // package index owns exactly the files under `plugins/<id>/`.
     for plugin in &configured_plugins {
-        if let Some(entry) = stage_bundle_plugin(plugin, "linux-x64", &linux_bundle)? {
+        if let Some(entry) = stage_bundle_plugin(&suite, plugin, "linux-x64", &linux_bundle)? {
             linux_packages.push(entry);
         }
         if windows_seen
-            && let Some(entry) = stage_bundle_plugin(plugin, "windows-x64", &windows_bundle)?
+            && let Some(entry) =
+                stage_bundle_plugin(&suite, plugin, "windows-x64", &windows_bundle)?
         {
             windows_packages.push(entry);
         }
@@ -178,7 +180,9 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
     for plugin in &configured_plugins {
         let pin = match &plugin.source {
             plugins::PluginSource::Repo { tag, .. } => tag.clone(),
-            plugins::PluginSource::Directory { .. } => plugin.manifest.version.clone(),
+            plugins::PluginSource::Directory { .. } | plugins::PluginSource::App { .. } => {
+                plugin.manifest.version.clone()
+            }
         };
         revisions.push_str(&format!("plugin {} {}\n", plugin.entry, pin));
     }
@@ -407,6 +411,7 @@ fn slash_relative_path(relative: &Path) -> String {
 /// platforms only is left out of this bundle; a declared executable that is
 /// missing from the package is an error.
 fn stage_bundle_plugin(
+    suite: &Suite,
     plugin: &plugins::SuitePlugin,
     platform: &str,
     bundle: &Path,
@@ -416,6 +421,9 @@ fn stage_bundle_plugin(
     } else {
         "linux"
     };
+    if plugin.manifest.is_native() {
+        return stage_native_bundle_plugin(suite, plugin, platform, platform_key, bundle);
+    }
     let executable = match plugin.manifest.executable_for(platform_key) {
         Some(executable) => Some(executable.to_string()),
         None if plugin.manifest.executable.is_empty() => None,
@@ -468,6 +476,132 @@ fn stage_bundle_plugin(
         requires: plugin.requires.clone(),
         executable,
     }))
+}
+
+/// Stage a native plugin into a platform bundle from its built payload under
+/// `dist/<platform>/plugins/<id>/`. The host platform is built on demand when
+/// no payload exists; another platform's payload must already have been built
+/// on that platform (or copied into its dist directory).
+fn stage_native_bundle_plugin(
+    suite: &Suite,
+    plugin: &plugins::SuitePlugin,
+    platform: &str,
+    platform_key: &str,
+    bundle: &Path,
+) -> anyhow::Result<Option<package::BundlePackage>> {
+    let Some(declared_library) = plugin.manifest.library_for(platform_key) else {
+        return Ok(None);
+    };
+    let archive_name = package::archive_name(plugin.id.name(), &plugin.manifest.version, platform)?;
+    let payload_name = archive_name
+        .strip_suffix(".zip")
+        .or_else(|| archive_name.strip_suffix(".tar.gz"))
+        .unwrap_or(&archive_name);
+    let payload_dir =
+        build::plugin_dist_dir(&suite.root, plugin.id.name(), platform).join(payload_name);
+    if !payload_dir.is_dir() {
+        if platform == super::support::host_platform() {
+            build::build_suite_plugin(
+                suite,
+                plugin,
+                &BuildOptions {
+                    require_clean: false,
+                },
+            )
+            .with_context(|| format!("build native plugin `{}` for suite assembly", plugin.id))?;
+        } else {
+            bail!(
+                "native plugin `{}` has no built {platform} payload at {}; build it on a {platform} host with `warp-installer build --plugin {}` before assembling this bundle",
+                plugin.id,
+                payload_dir.display(),
+                plugin.entry
+            );
+        }
+    }
+    verify_native_plugin_payload(plugin, platform_key, &payload_dir)?;
+
+    let id = plugin.id.name();
+    let destination_root = bundle.join("plugins").join(id);
+    let files = plugins::package_files(&payload_dir)?;
+    let mut owned = Vec::with_capacity(files.len());
+    for relative in &files {
+        let relative = slash_relative_path(relative);
+        copy_file(
+            &payload_dir.join(&relative),
+            &destination_root.join(&relative),
+        )?;
+        owned.push(format!("plugins/{id}/{relative}"));
+    }
+    owned.sort();
+    let library_relative = plugins::normalize_manifest_path(declared_library);
+    if !owned
+        .iter()
+        .any(|file| file == &format!("plugins/{id}/{library_relative}"))
+    {
+        bail!(
+            "native plugin `{}` payload is missing its declared {platform_key} library {declared_library:?}",
+            plugin.id
+        );
+    }
+    Ok(Some(package::BundlePackage {
+        id: plugin.id.clone(),
+        kind: plugin.id.kind(),
+        name: plugin.manifest.name.clone(),
+        version: plugin.manifest.version.clone(),
+        platform: platform.to_string(),
+        files: owned,
+        requires: plugin.requires.clone(),
+        executable: None,
+    }))
+}
+
+/// Verify a staged native plugin payload for one platform before it enters a
+/// bundle: the manifest matches the configured source exactly and the payload
+/// contains only `plugin.json` plus the declared platform library.
+fn verify_native_plugin_payload(
+    plugin: &plugins::SuitePlugin,
+    platform_key: &str,
+    payload_dir: &Path,
+) -> anyhow::Result<()> {
+    let packaged =
+        plugins::PluginManifest::from_source_package(payload_dir).with_context(|| {
+            format!(
+                "validate native plugin `{}` payload at {}",
+                plugin.id,
+                payload_dir.display()
+            )
+        })?;
+    if packaged != plugin.manifest {
+        bail!(
+            "native plugin `{}` staged payload manifest does not match the configured source; rebuild it with `warp-installer build --plugin {}`",
+            plugin.id,
+            plugin.entry
+        );
+    }
+    let library = packaged.library_for(platform_key).ok_or_else(|| {
+        anyhow::anyhow!(
+            "native plugin `{}` has no {platform_key} library",
+            plugin.id
+        )
+    })?;
+    packaged.library_path_for(platform_key, payload_dir)?;
+    let mut expected = vec![
+        plugins::PLUGIN_MANIFEST_FILE.to_string(),
+        plugins::normalize_manifest_path(library),
+    ];
+    expected.sort();
+    let mut actual = plugins::package_files(payload_dir)?
+        .iter()
+        .map(|file| slash_relative_path(file))
+        .collect::<Vec<_>>();
+    actual.sort();
+    if actual != expected {
+        bail!(
+            "native plugin `{}` staged payload must contain only plugin.json and {library:?}",
+            plugin.id
+        );
+    }
+    Ok(())
 }
 
 fn finish_index(

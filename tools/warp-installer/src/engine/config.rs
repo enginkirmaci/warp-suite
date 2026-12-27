@@ -49,13 +49,19 @@ pub struct AppPin {
 /// A plugin entry names exactly one source:
 ///
 /// - `path` is a package directory containing `plugin.json` and the package
-///   contents. A relative path resolves against the suite checkout (so
-///   `path = "plugins/pomodoro"` is the first-party package kept in this
-///   repository); an absolute path names a local package directory.
+///   contents. A relative path resolves against the suite checkout;
+///   an absolute path names a local package directory.
+/// - `app` with `path` names a package directory inside an existing
+///   `[apps.<app>]` checkout (`apps/<app>/<path>`). The path is relative, must
+///   stay inside that checkout and is provided by `warp-installer setup` along
+///   with the app; no separate plugin checkout is needed. The first-party
+///   Pomodoro plugin uses `app = "warp-station"` and `path = "plugins/pomodoro"`.
 /// - `repo` with `tag` pins a plugin package repository. Like an app pin, its
 ///   checkout lives at `plugins/<entry name>` inside the suite checkout; the
 ///   build reads the package from there. The tag is carried by the pin and the
 ///   checkout provides the bytes (no clone happens during a build).
+///
+/// `app` and `repo` are mutually exclusive, and an app source requires `path`.
 ///
 /// `requires` is the entry's dependency declaration and must match the
 /// canonical `requires` list in the package's `plugin.json`; build rejects a
@@ -64,6 +70,9 @@ pub struct AppPin {
 pub struct PluginPin {
     #[serde(default)]
     pub path: Option<String>,
+    /// The `[apps.<name>]` checkout whose package directory `path` names.
+    #[serde(default)]
+    pub app: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]

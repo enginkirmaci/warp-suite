@@ -1,11 +1,11 @@
 //! The family's one alert chime: a short bell a desktop app plays when
 //! something it surfaced is worth hearing.
 //!
-//! This started in warp-pomodoro, where a finished phase is useless as a
-//! silent toast (the app's whole job is reaching a person who is looking
-//! somewhere else). Warp Agent needs the same bell for a turn that finished or
-//! an agent waiting on an answer, and the suite keeps collapsing second copies
-//! of exactly this shape — so the player lives here now and both apps call
+//! A finished phase is useless as a silent toast when the app's whole job is
+//! reaching a person who is looking somewhere else. Warp Agent needs the same
+//! bell for a turn that finished or an agent waiting on an answer, and the
+//! suite keeps collapsing second copies of exactly this shape — so the player
+//! lives here now and both apps call
 //! [`play_detached`].
 //!
 //! What the module owns:

@@ -462,14 +462,26 @@ pub fn sync_plugins(
         }
         match pins.iter().find(|pin| &pin.entry == name) {
             Some(pin) => results.push(sync_plugin_checkout(pin, check, dry_run)),
-            None => results.push(CheckoutSync {
-                name: format!("plugin:{name}"),
-                dir: None,
-                outcome: SyncOutcome {
-                    status: SyncStatus::Skipped,
-                    detail: "local package directory; nothing to sync".to_string(),
-                },
-            }),
+            None => {
+                let detail = if suite
+                    .config
+                    .plugins
+                    .get(name)
+                    .is_some_and(|pin| pin.app.is_some())
+                {
+                    "app-sourced plugin; sync the app checkout instead".to_string()
+                } else {
+                    "local package directory; nothing to sync".to_string()
+                };
+                results.push(CheckoutSync {
+                    name: format!("plugin:{name}"),
+                    dir: None,
+                    outcome: SyncOutcome {
+                        status: SyncStatus::Skipped,
+                        detail,
+                    },
+                })
+            }
         }
     }
     Ok(results)

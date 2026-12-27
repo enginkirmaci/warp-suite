@@ -11,13 +11,14 @@ consumer rules are in [`docs/agents/domain.md`](docs/agents/domain.md).
 | Term | What it means here |
 | --- | --- |
 | **suite** | This repository: the kit sources plus the release pin table. It is not a second source of truth for app code. |
-| **app** | One product of the family — warp-station, warp-agent, warp-flow, warp-notes, warp-pomodoro, warp-snapit. Each lives in its own repository and is linked locally at `apps/<name>`. |
+| **app** | One product of the family — warp-station, warp-agent, warp-flow, warp-notes, warp-snapit, warp-scribe. Each lives in its own repository and is linked locally at `apps/<name>`. |
 | **kit** | One of the seven shared `warpui-kit-*` crates under `kits/`, members of the root workspace: the app-facing building blocks for GPUI, markdown, diffs, pickers, platform paths and build facts. |
 | **linked workspace** | The root cargo workspace while `apps/*` symlinks exist — kits plus whatever apps are linked. CI builds it kit-only. |
 | **pin table** | `suite.toml`: the newest published kit tag and one tag per app. A suite release names exactly those tags. |
 | **bootstrap** | `warpui_kit_core::bootstrap::init`, the one startup sequence every app runs before its first window (text size, palette, scale, motion). |
 | **ramp** | The current palette, read through the kit helpers. The only source of colours and accents; app code holds no colour, font family or font size literal. |
-| **door** | A token-authenticated loopback NDJSON interface an app publishes (`ipc.port` + `ipc.token` under `~/.warp/<app>/`) so its siblings can drive it. warp-agent's, warp-pomodoro's and warp-flow's doors are contracts. |
+| **door** | A token-authenticated loopback NDJSON interface an app publishes (`ipc.port` + `ipc.token` under `~/.warp/<app>/`) so its siblings can drive it. warp-agent's and warp-flow's doors are contracts. |
+| **native plugin** | A trusted first-party plugin package installed from a channel or suite bundle whose manifest declares `library` + `abi_version`; the host loads its platform library into its own process from a private cache copy. |
 | **harness** | A coding-agent runtime the app can run a chat on, named by a stable wire id (`opencode`, `opencode-v2`, `dsh`). The app reaches it through an adapter, never through its own protocol. |
 | **adapter** | The app-side implementation for one harness protocol: process lifecycle, transport and translation into the app's event stream. |
 | **connection** | How the app reaches a harness: it spawns and owns a process (*managed*), or attaches to a service someone else runs (*attached*). |

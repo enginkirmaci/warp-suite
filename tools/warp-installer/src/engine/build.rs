@@ -39,6 +39,8 @@ pub const LOCAL_PUBLISH_FINGERPRINT: &str = "warp-suite-local-publish-v1";
 /// are content-addressed separately from app builds: an app commit or kit
 /// change must not make an unchanged plugin package look different.
 pub const PLUGIN_FINGERPRINT_VERSION: &str = "warp-suite-plugin-packages-v1";
+/// The native plugin build rules hashed into a native plugin fingerprint.
+pub const PLUGIN_NATIVE_BUILD_RULES: &str = "warp-suite-native-plugin-build-v1";
 
 #[derive(Clone, Debug)]
 pub struct SourceFingerprint {
@@ -109,6 +111,9 @@ pub struct PluginPackageInfo {
     /// The current platform's executable path relative to the package, when
     /// the plugin is standalone; `None` for an app-backed plugin.
     pub executable: Option<String>,
+    /// The current platform's library path relative to the package, when the
+    /// plugin is native; `None` for a process or app-backed plugin.
+    pub library: Option<String>,
     /// Whether the plugin presents a window.
     pub window: bool,
     /// Content fingerprint recorded by changed-only builds.
@@ -491,10 +496,15 @@ fn hash_file(hasher: &mut Sha256, label: &str, path: &Path) -> anyhow::Result<()
 }
 
 fn rustc_version() -> anyhow::Result<String> {
+    rustc_version_in(Path::new("."))
+}
+
+fn rustc_version_in(dir: &Path) -> anyhow::Result<String> {
     let output = support::output_of(
         {
             let mut command = Command::new("rustc");
             command.arg("--version");
+            command.current_dir(dir);
             command
         },
         "rustc --version",
@@ -893,8 +903,36 @@ pub fn fingerprint_plugin(plugin: &SuitePlugin) -> anyhow::Result<SourceFingerpr
     for (platform, path) in &plugin.manifest.executable {
         hash_text(&mut hasher, &format!("plugin-executable-{platform}"), path);
     }
+    if plugin.manifest.is_native() {
+        hash_text(
+            &mut hasher,
+            "plugin-native-rules",
+            PLUGIN_NATIVE_BUILD_RULES,
+        );
+        hash_text(
+            &mut hasher,
+            "plugin-abi-version",
+            &plugin
+                .manifest
+                .abi_version
+                .map(|version| version.to_string())
+                .unwrap_or_default(),
+        );
+        for (platform, path) in &plugin.manifest.library {
+            hash_text(&mut hasher, &format!("plugin-library-{platform}"), path);
+        }
+        hash_text(&mut hasher, "rustc", &rustc_version_in(&plugin.suite_root)?);
+        let toolchain = plugin.suite_root.join("rust-toolchain.toml");
+        if toolchain.is_file() {
+            hash_file(&mut hasher, "rust-toolchain.toml", &toolchain)?;
+        }
+    }
 
-    let files = plugins::package_files(plugin.dir())?;
+    let files = if plugin.manifest.is_native() {
+        native_source_files(plugin.dir(), &plugin.manifest)?
+    } else {
+        plugins::package_files(plugin.dir())?
+    };
     let listing = files
         .iter()
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
@@ -936,8 +974,9 @@ pub fn build_suite_plugin(
 ) -> anyhow::Result<PluginPackageInfo> {
     let platform = host_platform();
     // Re-read the package so a build never archives a directory whose manifest
-    // or executable changed after the suite was loaded.
-    let manifest = PluginManifest::from_package(plugin.dir())
+    // or executable changed after the suite was loaded. A native library is
+    // produced by this build and is not expected in the source tree yet.
+    let manifest = PluginManifest::from_source_package(plugin.dir())
         .with_context(|| format!("plugin `{}` package {}", plugin.id, plugin.dir().display()))?;
     if manifest != plugin.manifest {
         bail!(
@@ -945,7 +984,7 @@ pub fn build_suite_plugin(
             plugin_id = plugin.id
         );
     }
-    plugins::validate_package_members(plugin.dir(), &manifest)
+    plugins::validate_source_package_members(plugin.dir(), &manifest)
         .with_context(|| format!("plugin `{}` package {}", plugin.id, plugin.dir().display()))?;
     plugins::validate_artifact_version(&plugin.id, &manifest.version)?;
     let fingerprint = fingerprint_plugin(plugin)?;
@@ -966,7 +1005,11 @@ pub fn build_suite_plugin(
         .unwrap_or(&archive_name)
         .to_string();
     let payload_dir = out_dir.join(&payload_name);
-    copy_plugin_package(plugin.dir(), &payload_dir)?;
+    if manifest.is_native() {
+        build_native_plugin_payload(suite, plugin, &manifest, platform, &payload_dir)?;
+    } else {
+        copy_plugin_package(plugin.dir(), &payload_dir)?;
+    }
 
     let archive = out_dir.join(&archive_name);
     if platform == "windows-x64" {
@@ -981,6 +1024,9 @@ pub fn build_suite_plugin(
     let format = package::archive_format(platform)?.to_string();
     let executable = manifest
         .executable_for(executable_platform_key(platform))
+        .map(str::to_string);
+    let library = manifest
+        .library_for(executable_platform_key(platform))
         .map(str::to_string);
 
     Ok(PluginPackageInfo {
@@ -997,6 +1043,7 @@ pub fn build_suite_plugin(
         digest,
         requires: manifest.requires,
         executable,
+        library,
         window: manifest.window,
         fingerprint: fingerprint.value,
         commit: fingerprint.commit,
@@ -1009,6 +1056,166 @@ fn copy_plugin_package(source_dir: &Path, payload_dir: &Path) -> anyhow::Result<
         let source = source_dir.join(&relative);
         let destination = payload_dir.join(&relative);
         copy_file(&source, &destination)?;
+    }
+    Ok(())
+}
+
+/// Regular source files that produce a native plugin library, used by the
+/// content fingerprint. The build target directory, git metadata and any
+/// pre-existing declared library outputs are not build inputs.
+fn native_source_files(
+    source_dir: &Path,
+    manifest: &PluginManifest,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let library_paths: BTreeSet<String> = manifest
+        .library
+        .values()
+        .map(|path| plugins::normalize_manifest_path(path))
+        .collect();
+    let files = walk_files(source_dir, &["target", ".git"])?;
+    Ok(files
+        .into_iter()
+        .filter(|relative| {
+            let normalized = relative.to_string_lossy().replace('\\', "/");
+            !library_paths.contains(&normalized)
+        })
+        .collect())
+}
+
+fn native_cargo_metadata(suite: &Suite, manifest_path: &Path) -> anyhow::Result<Metadata> {
+    let mut command = Command::new("cargo");
+    command.current_dir(&suite.root);
+    command
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--locked",
+            "--manifest-path",
+        ])
+        .arg(manifest_path);
+    let output = support::output_of(command, "cargo metadata")?;
+    let output = support::require_success(output, "cargo metadata")?;
+    serde_json::from_slice(&output.stdout).context("parse cargo metadata JSON")
+}
+
+fn cdylib_file_name(target: &str, platform: &str) -> String {
+    if platform == "windows-x64" {
+        format!("{target}.dll")
+    } else {
+        format!("lib{target}.so")
+    }
+}
+
+/// Build a native plugin's single cdylib target for the host platform with the
+/// suite's pinned toolchain and shared target directory, then stage only
+/// `plugin.json` and the declared platform library in the payload.
+fn build_native_plugin_payload(
+    suite: &Suite,
+    plugin: &SuitePlugin,
+    manifest: &PluginManifest,
+    platform: &str,
+    payload_dir: &Path,
+) -> anyhow::Result<()> {
+    let platform_key = executable_platform_key(platform);
+    let relative = manifest.library_for(platform_key).ok_or_else(|| {
+        anyhow::anyhow!(
+            "native plugin `{}` has no {platform_key} library",
+            plugin.id
+        )
+    })?;
+    let source_dir = plugin.dir();
+    let cargo_toml = source_dir.join("Cargo.toml");
+    if !cargo_toml.is_file() {
+        bail!(
+            "native plugin `{}` has no Cargo.toml at {}",
+            plugin.id,
+            cargo_toml.display()
+        );
+    }
+    // A plugin source inside an app checkout may be reached through the
+    // suite's `apps/<app>` link. Cargo locates the workspace from the manifest
+    // path as spelled, so canonicalize it: the app's own nested package must
+    // not look like a member of the suite workspace.
+    let cargo_toml = support::canonicalize(&cargo_toml).unwrap_or(cargo_toml);
+    let metadata = native_cargo_metadata(suite, &cargo_toml)
+        .with_context(|| format!("inspect Cargo package for plugin `{}`", plugin.id))?;
+    if metadata.packages.len() != 1 {
+        bail!(
+            "native plugin `{}` source {} must be one Cargo package with exactly one cdylib target (found {} packages)",
+            plugin.id,
+            source_dir.display(),
+            metadata.packages.len()
+        );
+    }
+    let package = &metadata.packages[0];
+    let cdylibs: Vec<&Target> = package
+        .targets
+        .iter()
+        .filter(|target| target.kind.iter().any(|kind| kind == "cdylib"))
+        .collect();
+    if cdylibs.len() != 1 {
+        bail!(
+            "native plugin `{}` must define exactly one cdylib target (found {})",
+            plugin.id,
+            cdylibs.len()
+        );
+    }
+    let target_name = &cdylibs[0].name;
+    let built_name = cdylib_file_name(target_name, platform);
+    let declared_name = Path::new(relative)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if declared_name != built_name {
+        bail!(
+            "native plugin `{}` declares {platform_key} library {relative:?}, but cdylib target `{target_name}` builds {built_name:?}; make the manifest library path end in {built_name:?}",
+            plugin.id
+        );
+    }
+
+    let target_dir = suite.root.join(".build").join("target");
+    fs::create_dir_all(&target_dir).with_context(|| format!("create {}", target_dir.display()))?;
+    let mut command = Command::new("cargo");
+    command.current_dir(&suite.root);
+    command
+        .args(["build", "--release", "--locked", "--manifest-path"])
+        .arg(&cargo_toml)
+        .arg("--target-dir")
+        .arg(&target_dir);
+    run_streaming(
+        command,
+        &format!("cargo build for native plugin {}", plugin.id),
+    )?;
+
+    let built = target_dir.join("release").join(&built_name);
+    if !built.is_file() {
+        bail!(
+            "native plugin `{}` build did not produce {}",
+            plugin.id,
+            built.display()
+        );
+    }
+    fs::create_dir_all(payload_dir).with_context(|| format!("create {}", payload_dir.display()))?;
+    copy_file(
+        &source_dir.join(plugins::PLUGIN_MANIFEST_FILE),
+        &payload_dir.join(plugins::PLUGIN_MANIFEST_FILE),
+    )?;
+    let destination = payload_dir.join(Path::new(&plugins::normalize_manifest_path(relative)));
+    copy_file(&built, &destination)?;
+    let packaged = PluginManifest::from_package(payload_dir).with_context(|| {
+        format!(
+            "validate native plugin `{}` payload at {}",
+            plugin.id,
+            payload_dir.display()
+        )
+    })?;
+    if &packaged != manifest {
+        bail!(
+            "native plugin `{}` payload manifest does not match the source manifest",
+            plugin.id
+        );
     }
     Ok(())
 }

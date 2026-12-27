@@ -10,7 +10,6 @@
 //! ├── station/     warp-station: settings, repo and model caches, prompts
 //! ├── agent/       warp-agent: settings, chat state, the door endpoint
 //! ├── notes/       warp-notes: its own settings
-//! ├── pomodoro/    warp-pomodoro: its settings, history and live snapshot
 //! └── snapit/      the SnapIt settings and layouts Warp Station reads
 //! ~/notes/         the notes store, one folder per repository
 //! ```

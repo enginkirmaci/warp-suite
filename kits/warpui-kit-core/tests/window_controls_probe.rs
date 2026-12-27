@@ -129,7 +129,7 @@ fn the_tooltip_helper_is_the_family_one(_cx: &mut TestAppContext) {
 /// The zoom word follows the **geometry**, not just the platform flag.
 ///
 /// A compositor can report `maximized` for a window it has floated: Hyprland
-/// did it for a live 760×720 Pomodoro card, and the control called itself
+/// did it for a live 760×720 card window, and the control called itself
 /// "Restore" on a window that never left its box. The helper therefore takes
 /// the flag *and* the coverage, so the word, the tooltip and the glyph can
 /// only claim a maximized window that actually fills a display.

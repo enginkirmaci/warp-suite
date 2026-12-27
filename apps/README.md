@@ -9,7 +9,6 @@ apps/warp-agent    -> ../../warp-agent
 apps/warp-flow     -> ../../warp-flow
 apps/warp-notes    -> ../../warp-notes
 apps/warp-snapit   -> ../../warp-snapit
-apps/warp-pomodoro -> ../../warp-pomodoro
 apps/warp-scribe   -> ../../warp-scribe
 ```
 

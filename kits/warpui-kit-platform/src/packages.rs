@@ -1020,10 +1020,7 @@ mod tests {
         assert_eq!(app.name(), "warp-notes");
         assert_eq!(app.to_string(), "app:warp-notes");
         assert_eq!("app:warp-notes".parse::<PackageId>().unwrap(), app);
-        assert_eq!(
-            PackageId::app("warp-pomodoro").unwrap(),
-            id("app:warp-pomodoro")
-        );
+        assert_eq!(PackageId::app("demo").unwrap(), id("app:demo"));
 
         // The reserved `pomodoro` rule belongs to local plugin manifests, not
         // to registry references, so the first-party plugin id stays valid.
@@ -1391,9 +1388,9 @@ mod tests {
         assert!(file.installed(&id("app:warp-notes")).is_none());
         assert_eq!(file.installed_packages().count(), 0);
 
-        let installed = app("app:warp-pomodoro");
+        let installed = app("app:demo");
         file.insert(installed.clone()).unwrap();
-        assert_eq!(file.installed(&id("app:warp-pomodoro")), Some(&installed));
+        assert_eq!(file.installed(&id("app:demo")), Some(&installed));
         assert_eq!(
             file.installed_packages().collect::<Vec<_>>(),
             vec![&installed]
@@ -1435,7 +1432,7 @@ mod tests {
         assert!(err.to_string().contains("itself"), "{err}");
 
         let mut twice = app("app:warp-notes");
-        twice.requires = vec![id("app:warp-pomodoro"), id("app:warp-pomodoro")];
+        twice.requires = vec![id("app:demo"), id("app:demo")];
         let err = file.insert(twice).unwrap_err();
         assert!(err.to_string().contains("more than once"), "{err}");
 
@@ -1784,7 +1781,7 @@ mod tests {
         let path = registry_file(&dir);
         let mut file = PackagesFile::default();
         file.insert(app("app:warp-notes")).unwrap();
-        file.insert(app("app:warp-pomodoro")).unwrap();
+        file.insert(app("app:demo")).unwrap();
         registry.save(&file).unwrap();
 
         let mut saved = saved_json(&path);
@@ -1799,14 +1796,14 @@ mod tests {
             })
             .unwrap();
         assert!(updated.installed(&id("app:warp-notes")).is_none());
-        assert!(updated.installed(&id("app:warp-pomodoro")).is_some());
+        assert!(updated.installed(&id("app:demo")).is_some());
 
         let saved = saved_json(&path);
         assert!(
             saved["packages"].get("app:warp-notes").is_none(),
             "a removed record must not return as an unknown field: {saved}"
         );
-        assert!(saved["packages"].get("app:warp-pomodoro").is_some());
+        assert!(saved["packages"].get("app:demo").is_some());
         assert_eq!(
             saved["future_registry_field"].as_bool(),
             Some(true),
@@ -2226,7 +2223,7 @@ mod tests {
         let before = fs::read_to_string(&path).unwrap();
 
         let result = registry.update(|file| {
-            file.insert(app("app:warp-pomodoro"))?;
+            file.insert(app("app:demo"))?;
             anyhow::bail!("simulated install failure");
         });
         assert!(result.is_err());

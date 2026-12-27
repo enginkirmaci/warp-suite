@@ -842,8 +842,8 @@ pub fn zoom_control_in_render(window: &mut gpui::Window, retry_pending: &mut boo
     /// How often the answer may be re-taken from the compositor. A title bar
     /// draws in bursts, so this is what keeps one `hyprctl` (~3 ms) per two
     /// seconds instead of one per frame — while still noticing a window the
-    /// user floats or tiles later. Apps with a tick read the state themselves
-    /// (warp-pomodoro does); this is for the ones that do not.
+    /// user floats or tiles later. Apps with a tick read the state themselves;
+    /// this is for the ones that do not.
     const REPOLL: Duration = Duration::from_secs(2);
 
     /// The instant the answer was taken, and the answer itself.
@@ -906,8 +906,8 @@ pub fn probe_window_floating() -> Option<bool> {
 
 /// Whether a compositor client class is this process's own window.
 ///
-/// Every suite app sets `app_id` to its binary stem (`warp-pomodoro`,
-/// `warp-notes`, …), which the compositor reports as the client class. A
+/// Every suite app sets `app_id` to its binary stem (`warp-notes`,
+/// `warp-flow`, …), which the compositor reports as the client class. A
 /// secondary marker lets an app whose class differs still match: the process
 /// name, when it is the same stem.
 #[cfg(target_os = "linux")]
@@ -925,8 +925,8 @@ fn class_matches_own_binary(class: &str) -> bool {
 ///
 /// There is no portable query for it: GPUI exposes the maximized flag and the
 /// bounds, not the floating state. Hyprland's own IPC is the family's existing
-/// route for that (warp-pomodoro already talks to it for the mini card), and a
-/// session without it — a stock Wayland compositor, X11 — simply answers
+/// route for that, and a session without it — a stock Wayland compositor,
+/// X11 — simply answers
 /// "not floating" and keeps the control.
 #[cfg(target_os = "linux")]
 fn wayland_floating() -> Option<bool> {

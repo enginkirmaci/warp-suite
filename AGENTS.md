@@ -96,7 +96,7 @@ table and each app's CI carry the pair. The full text is in
 [`README.md#cross-app-contracts`](README.md#cross-app-contracts), which is the
 only copy — this file keeps the index: the app registry, the Warp Agent
 runtime/companion CLI and protocol-4 door, warp-flow's door, SnapIt settings,
-the notes store, Pomodoro, the per-user `~/.warp` layout, settings and caches,
+the notes store, the Pomodoro native plugin, the per-user `~/.warp` layout, settings and caches,
 the shared `ui.json`, and version facts.
 
 ## GPUI Kit app conventions

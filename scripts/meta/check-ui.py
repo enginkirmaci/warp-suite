@@ -41,7 +41,6 @@ APP_FAMILY_LINKS = (
     "apps/warp-agent/src/ui/window.rs",
     "apps/warp-notes/src/ui/notes/titlebar/bar.rs",
     "apps/warp-flow/src/ui/chrome.rs",
-    "apps/warp-pomodoro/src/ui/window.rs",
     "apps/warp-scribe/src/ui/window.rs",
 )
 

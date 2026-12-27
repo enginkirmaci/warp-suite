@@ -19,8 +19,11 @@ Currently in the suite:
 | warp-snapit | [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | Rust port of the SnapIt zone snapper (Windows-only, portable zip) |
 | warp-flow | [warp-flow](https://github.com/enginkirmaci/warp-flow) | Workflow engine — a request to merged code through harness sessions on Warp Agent's CLI-owned runtime (Rust/GPUI) |
 | warp-notes | [warp-notes](https://github.com/enginkirmaci/warp-notes) | Per-repo markdown notes with a live editor (Rust/GPUI) |
-| warp-pomodoro | [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | Pomodoro focus timer with a live Station rail page, a countdown ring and a mini always-on-top card (Rust/GPUI) |
 | warp-scribe | [warp-scribe](https://github.com/enginkirmaci/warp-scribe) | Tray-first dictation at the cursor with a live overlay, History, Settings and (Linux) an fcitx5 addon (Rust/GPUI); its Windows slice (GUI + console client, native Windows backends) ships in the pinned release |
+
+Pomodoro is no longer a separate app: it is the first-party native
+`plugin:pomodoro` package, built from the Station checkout's
+`plugins/pomodoro` Cargo crate and loaded by Warp Station.
 
 The C#/.NET SnapIt repo ([enginkirmaci/SnapIt](https://github.com/enginkirmaci/SnapIt))
 stays excluded — the Rust port above is the suite's zone snapper.
@@ -48,10 +51,6 @@ the runs board.
 and a highlighted code block.
 
 ![Warp Notes](docs/screenshots/warp-notes.png)
-
-**Warp Pomodoro** — the countdown ring in the middle of a work session.
-
-![Warp Pomodoro](docs/screenshots/warp-pomodoro.png)
 
 Warp SnapIt is Windows-only, so it has no capture here; its
 [repository](https://github.com/enginkirmaci/warp-snapit) carries the portable
@@ -242,7 +241,7 @@ warp-installer update --channel team --only-missing  # leaves retired installs a
 warp-installer update --channel team --adopt # adopt unmanaged installs
 warp-installer update --channel team --app warp-notes --dry-run
 warp-installer packages list --installed     # installed packages and their sources
-warp-installer packages on plugin:pomodoro   # install a plugin and its app dependency
+warp-installer packages on plugin:pomodoro   # install the native Pomodoro plugin package
 warp-installer packages off app:warp-notes
 warp-installer status
 warp-installer uninstall --app warp-notes
@@ -358,14 +357,14 @@ cargo build --release -p warp-installer
 `setup` clones every missing app repository and repository-pinned plugin
 checkout named in `suite.toml` to the sibling directory (or `--source DIR`),
 checks Git and the pinned Rust toolchain, creates `apps/<name>` links and
-`plugins/<name>` links for pinned plugin entries (the first-party
-`plugins/pomodoro` package is tracked in this repository), links each app's
-`target/` at `.build/target`, and writes each app's gitignored
+`plugins/<name>` links for pinned plugin entries, links each app's `target/`
+at `.build/target`, and writes each app's gitignored
 `.cargo/config.toml` with the local kit paths. `--check` reports, `--dry-run`
 prints, `--no-clone` only links, and `--replace-target` moves a real app
 `target/` aside. Run `python3 scripts/meta/version.py install-hooks` and each
 app's `python3 scripts/version.py install-hooks` once to enable the version
-pre-commit hooks.
+pre-commit hooks. App-sourced plugins such as `plugin:pomodoro` live inside
+their app checkout and need no separate plugin checkout.
 
 Daily work:
 
@@ -481,18 +480,25 @@ sources needs `--source`. Installing is not activation: the Installer never
 writes Warp Station's activation settings, and it has no GUI.
 
 Plugins go through the same lifecycle as apps. `plugin.json` (schema version 1)
-declares `requires` and, for a standalone plugin, `executable`; an app-backed
-plugin such as the first-party `plugin:pomodoro` omits the executable and
-requires `app:warp-pomodoro`, which `packages on plugin:pomodoro` (or channel
-`update`) installs automatically. Plugin sources live in `suite.toml` as
-`[plugins.<name>]` (`path`, or `repo` + `tag` provisioned by `setup`/`sync`).
-Builds use `build --plugin <name>` and the same `--changed` fingerprints; a
-channel's `plugins` section and `artifacts/plugins/...` tag namespace are
-separate from app artifacts; `suite assemble` puts plugins under
-`plugins/<id>/` in the combined bundles and records their file ownership in
-`package-index.json`; `install --bundle` puts them under
-`~/.warp/station/plugins/<id>/` and preserves
-`~/.warp/station/plugin-data/<id>/` across `off` and uninstall.
+declares `requires` and one runtime source: `executable` for a process plugin,
+`library` + `abi_version: 1` for a native plugin, or neither with a non-empty
+`requires` for an app-backed package. The first-party `plugin:pomodoro` is a
+native plugin (`library` + `abi_version: 1`, empty `requires`, no `window`):
+the Installer builds its single `cdylib` Cargo target with the suite toolchain
+and packages only `plugin.json` and the current platform's library. Plugin
+sources live in `suite.toml` as `[plugins.<name>]` (`path`, `app` + `path`
+inside an existing app checkout, or `repo` + `tag` provisioned by
+`setup`/`sync`). Builds use `build --plugin <name>` and the same `--changed`
+fingerprints (native fingerprints cover Cargo files, sources, toolchain and
+build rules); a channel's `plugins` section and `artifacts/plugins/...` tag
+namespace are separate from app artifacts; `suite assemble` puts plugins under
+`plugins/<id>/` in the combined bundles (using built native payloads under
+`dist/<platform>/plugins/<id>/` and building the host platform on demand) and
+records their file ownership in `package-index.json`; `install --bundle` puts
+them under `~/.warp/station/plugins/<id>/` and preserves
+`~/.warp/station/plugin-data/<id>/` across `off` and uninstall. A local folder
+source (`local-plugin`, including Station's Add plugin flow) rejects native
+`library` manifests; process plugins keep that flow.
 
 Installer-installed apps and plugins are recorded in the shared
 `~/.warp/packages.json`; Warp Station's Add plugin flow is the one Station
@@ -534,11 +540,15 @@ the console companion `warp-agent-cli` beside it, which clients resolve through
 `warp-installer build` in the suite home writes `dist/<platform>/<app>/`; the
 standalone form (used by app releases) writes flat assets under the app's
 `dist/`. The channel publisher builds in suite mode and reads the payload and
-fingerprint; the combined suite assembler never runs cargo. Configured plugin
-packages use the same engine: `plugin.json` and the package's tracked files are
-staged under `dist/<platform>/plugins/<id>/`, published to the channel's
-`plugins` section, and assembled into the combined bundles under
-`plugins/<id>/` with package-index entries (see
+fingerprint; the combined suite assembler never rebuilds an app, and for a
+native plugin it uses the built payload under
+`dist/<platform>/plugins/<id>/` (building the host platform on demand when that
+payload is absent). Configured process-plugin packages stage `plugin.json` and
+their tracked package files; native plugin packages stage only `plugin.json`
+and the built library at its declared path under
+`dist/<platform>/plugins/<id>/`. Both publish to the channel's `plugins`
+section and are assembled into the combined bundles under `plugins/<id>/`
+with package-index entries (see
 [`docs/agents/delivery.md`](docs/agents/delivery.md#plugin-packages)).
 
 ## Layout
@@ -547,7 +557,7 @@ staged under `dist/<platform>/plugins/<id>/`, published to the channel's
 |---|---|
 | `AGENTS.md` | suite-wide agent instructions (pins, gates, contracts, traps) |
 | `apps/<name>` | local links to the sibling app checkouts (gitignored), created by `warp-installer setup` |
-| `plugins/<name>` | local links to repository-pinned plugin checkouts (gitignored); `plugins/pomodoro/` is the tracked first-party plugin package |
+| `plugins/<name>` | local links to repository-pinned plugin checkouts (gitignored); app-sourced packages live inside their app checkout |
 | `plans/` | suite-level plans and proposals (kits, release, cross-app contracts), one file per topic; app plans live in the app repository |
 | `docs/agents/` | the agent playbook: design system, app recipe, testing, settings, delivery, versioning, setup |
 | `docs/adr/` | the family's contract decisions (the door protocol, the worktree rule); app decisions live in the app's `docs/adr/` |
@@ -745,28 +755,21 @@ together. When one changes, update the other side in the **same** commit.
   `--repo` — plus `--note` when a hit names one. Standalone launches root at
   the shared store. Missing warp-notes binary = the notes surfaces fail with
   a toast, nothing else breaks.
-- **Pomodoro timer** (`~/.warp/pomodoro`):
-  [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) owns
-  `settings.json`, `history.json` and the live `state.json` snapshot, and while
-  it runs it publishes the family's token-authenticated door (`ipc.port` +
-  `ipc.token`) with `ping`, `status`, `start`, `pause`, `reset`, `skip` and
-  `focus`. Its `ping` answers `protocol: 1`, deliberately not the family door's
-  `4`: the framing is shared and the two command vocabularies are not, so a
-  client that reads one number for both must fail rather than mis-route a
-  command. Warp Station's rail page is the only client: it polls `status` once
-  a second while it is on screen, falls back to `state.json` when the app is
-  closed, starts a session by launching `warp-pomodoro --start`, and never
-  toasts over a closed app. A second launch forwards `focus` and exits. The
-  durations, the long-break cycle, auto-start, notifications, the alert sound
-  and the window mode (full dashboard or mini card) live in the app's own
-  settings; Warp Station activates Pomodoro through the first-party
-  `plugin:pomodoro` package (requiring `app:warp-pomodoro`) in Settings →
-  Plugins, with the legacy `pomodoro.enable_pomodoro` value as fallback/default,
-  and launches the binary named by the app registry.
+- **Pomodoro timer** (native `plugin:pomodoro`):
+  the retired separate `warp-pomodoro` app is gone; its timer, settings and
+  history live in Station's `plugins/pomodoro` crate and the Installer-built
+  native library. Station loads the library into its own process from a
+  private cache copy, draws the generic native plugin screen on the Pomodoro
+  rail page, and keeps timer data in
+  `~/.warp/station/plugin-data/pomodoro/`. The first-party `plugin:pomodoro`
+  package has no app dependency; Station activates it in Settings → Plugins
+  with the legacy `pomodoro.enable_pomodoro` value as fallback/default. Old
+  `~/.warp/pomodoro/` files are not read, migrated or deleted.
 - **Per-user layout** (`~/.warp`): every app's own data sits in its own
   folder — `station/` (including installed plugins in `station/plugins/<id>/`
-  and their data in `station/plugin-data/<id>/`), `agent/`, `notes/`,
-  `pomodoro/`, `scribe/` — beside the SnapIt settings in `snapit/`, the shared
+  and their data in `station/plugin-data/<id>/`, plus disposable native load
+  copies in `station/plugin-cache/<id>/`), `agent/`, `notes/`, `scribe/` —
+  beside the SnapIt settings in `snapit/`, the shared
   `ui.json`, the app registry (`apps.json`, written only by the
   `warp-installer` engine), the shared package registry (`packages.json`), the
   Installer's local channel configuration (`channels.json`) and its

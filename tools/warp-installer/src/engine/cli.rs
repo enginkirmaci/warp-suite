@@ -102,7 +102,7 @@ Examples:
   warp-installer update --channel team  # Install team artifacts that differ from the installed state.
   warp-installer build --changed --dry-run  # Report which apps would rebuild without starting a build.
   warp-installer packages list --kind plugin  # Show plugin packages from every known source.
-  warp-installer packages on plugin:pomodoro  # Install a plugin package and its app dependency.
+  warp-installer packages on plugin:pomodoro  # Install a plugin package and any missing dependencies.
   warp-installer --version  # Print the delivery engine version.
 "
 }
@@ -549,6 +549,9 @@ fn print_plugin_package(info: &build::PluginPackageInfo) {
     println!("  requires   {requires}");
     if let Some(executable) = &info.executable {
         println!("  executable {executable}");
+    }
+    if let Some(library) = &info.library {
+        println!("  library    {library}");
     }
     println!("  archive    {} ({})", info.archive.display(), info.digest);
 }

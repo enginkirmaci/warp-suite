@@ -6,11 +6,13 @@
 //! [`PackageId`] grammar from `warpui-kit-platform`.
 //!
 //! A plugin package is a directory (or a checkout) whose root carries
-//! `plugin.json` and, when it is standalone, its platform executables and
-//! assets. An app-backed plugin omits `executable` and declares a non-empty
-//! `requires` list; the first-party `plugin:pomodoro` package is app-backed
-//! and requires `app:warp-pomodoro`, while the reserved `pomodoro` id remains a
-//! valid package id here (the local-install reservation is Station's rule).
+//! `plugin.json` and, when it is a process plugin, its platform executables
+//! and assets. A native plugin declares `library` paths and `abi_version`; it
+//! is built from a Cargo cdylib package into a payload containing only the
+//! manifest and the current platform's library. An app-backed plugin omits
+//! `executable` and `library` and declares a non-empty `requires` list. The
+//! reserved `pomodoro` id remains a valid package id here (the local-install
+//! reservation is Station's rule).
 //!
 //! # Suite configuration
 //!
@@ -18,6 +20,10 @@
 //!
 //! - `path = "plugins/<name>"` (or an absolute local directory) is a package
 //!   directory beside the suite configuration; `tag` is rejected on it;
+//! - `app = "<app>"` with `path = "<relative dir>"` names a package directory
+//!   inside an existing `[apps.<app>]` checkout at `apps/<app>/<path>`. The
+//!   path must stay inside that checkout, and `warp-installer setup` already
+//!   provisions the app checkout; no separate plugin checkout is needed.
 //! - `repo = "owner/repo"` with `tag = "vX.Y.Z"` pins a plugin repository whose
 //!   checkout lives at `plugins/<name>`, mirroring an app pin's
 //!   `apps/<name>` checkout. `warp-installer setup` clones and links it and
@@ -34,12 +40,14 @@
 //!
 //! # Package contents
 //!
-//! A plugin package in a git checkout is made of its trackable files only:
-//! ignored and untracked files, root `.git` metadata and nested `.git`
+//! A process plugin package in a git checkout is made of its trackable files
+//! only: ignored and untracked files, root `.git` metadata and nested `.git`
 //! entries are never packaged or fingerprinted, and `plugin.json` plus any
-//! declared executable must be tracked. A local directory outside git
-//! packages its regular files, still skipping any `.git` entry. Symlinks and
-//! other special entries are refused.
+//! declared executable must be tracked. A native plugin source is a Cargo
+//! package instead: the Installer builds its single cdylib target and packages
+//! only `plugin.json` and the declared current-platform library. A local
+//! directory outside git packages its regular files, still skipping any `.git`
+//! entry. Symlinks and other special entries are refused.
 //!
 //! # Artifact versions
 //!
@@ -61,6 +69,8 @@ use super::git;
 pub const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
 /// The manifest schema version this build understands.
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
+/// The native plugin ABI version this build understands.
+pub const PLUGIN_ABI_VERSION: u32 = 1;
 /// Longest plugin id accepted, in ASCII bytes.
 pub const MAX_PLUGIN_ID_LEN: usize = 40;
 
@@ -79,11 +89,18 @@ pub struct PluginManifest {
     /// Package version used in artifact names and package records.
     pub version: String,
     /// Relative executable paths keyed by the platform keys `linux` and
-    /// `windows`. Empty for an app-backed plugin. When `executable` is
+    /// `windows`. Empty for a native or app-backed plugin. When `executable` is
     /// declared, the current platform's key is always present after parsing.
     pub executable: BTreeMap<String, String>,
+    /// Relative native library paths keyed by the platform keys `linux` and
+    /// `windows`. Empty for a process or app-backed plugin. When `library` is
+    /// declared, the current platform's key is always present after parsing.
+    pub library: BTreeMap<String, String>,
+    /// Native plugin ABI version; present exactly when `library` is declared.
+    pub abi_version: Option<u32>,
     /// Canonical package ids this plugin requires, in manifest order. Empty
-    /// for a self-contained plugin; non-empty whenever `executable` is absent.
+    /// for a self-contained plugin; non-empty when neither `executable` nor
+    /// `library` is declared.
     pub requires: Vec<PackageId>,
     /// Whether the plugin presents a window.
     pub window: bool,
@@ -108,6 +125,10 @@ struct RawManifest {
     #[serde(default)]
     executable: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    library: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    abi_version: Option<u32>,
+    #[serde(default)]
     requires: Option<Vec<String>>,
     #[serde(default)]
     window: bool,
@@ -115,9 +136,11 @@ struct RawManifest {
 
 impl PluginManifest {
     /// Parse and validate a manifest from JSON. This checks structure, ids,
-    /// requirements, path shape and, when declared, the current platform's
-    /// executable entry; use [`Self::from_package`] to also require a declared
-    /// executable file to exist on disk.
+    /// requirements, runtime-source exclusivity, path shape and, when declared,
+    /// the current platform's executable or library entry; use
+    /// [`Self::from_package`] to also require a declared executable or library
+    /// file to exist in an installed package, or [`Self::from_source_package`]
+    /// for a build source whose native library is produced by the build.
     pub fn parse(json: &str) -> anyhow::Result<Self> {
         let raw: RawManifest =
             serde_json::from_str(json).map_err(|err| anyhow!("invalid plugin.json: {err}"))?;
@@ -139,24 +162,59 @@ impl PluginManifest {
         let description = raw.description.unwrap_or_default().trim().to_string();
 
         let requires = validate_requirements(raw.requires, &id)?;
-        let executable = match raw.executable {
-            Some(executable) => {
+        let mut executable = BTreeMap::new();
+        let mut library = BTreeMap::new();
+        let mut abi_version = None;
+        match (raw.executable, raw.library) {
+            (Some(_), Some(_)) => {
+                bail!("plugin.json cannot declare both executable and library");
+            }
+            (Some(entries), None) => {
+                if raw.abi_version.is_some() {
+                    bail!("plugin.json declares abi_version without library");
+                }
                 let platform = platform_key()?;
-                if !executable.contains_key(platform) {
+                if !entries.contains_key(platform) {
                     bail!("plugin.json has no executable for {platform}");
                 }
-                for (platform, path) in &executable {
+                for (platform, path) in &entries {
                     validate_executable_path(platform, path)?;
                 }
-                executable
+                executable = entries;
             }
-            None => {
-                if requires.is_empty() {
-                    bail!("plugin.json must declare an executable or a non-empty requires list");
+            (None, Some(entries)) => {
+                let version = raw
+                    .abi_version
+                    .ok_or_else(|| anyhow!("plugin.json declares library without abi_version"))?;
+                if version != PLUGIN_ABI_VERSION {
+                    bail!(
+                        "plugin.json abi_version {version} is not supported (expected {PLUGIN_ABI_VERSION})"
+                    );
                 }
-                BTreeMap::new()
+                if raw.window {
+                    bail!("plugin.json window: true is not allowed for a native library plugin");
+                }
+                let platform = platform_key()?;
+                if !entries.contains_key(platform) {
+                    bail!("plugin.json has no library for {platform}");
+                }
+                for (platform, path) in &entries {
+                    validate_library_path(platform, path)?;
+                }
+                library = entries;
+                abi_version = Some(version);
             }
-        };
+            (None, None) => {
+                if raw.abi_version.is_some() {
+                    bail!("plugin.json declares abi_version without library");
+                }
+                if requires.is_empty() {
+                    bail!(
+                        "plugin.json must declare an executable or a non-empty requires list, or a native library with abi_version"
+                    );
+                }
+            }
+        }
 
         Ok(Self {
             schema_version,
@@ -165,16 +223,32 @@ impl PluginManifest {
             description,
             version,
             executable,
+            library,
+            abi_version,
             requires,
             window: raw.window,
         })
     }
 
-    /// Read `plugin.json` from `package_dir`, validate it and, when the
-    /// manifest declares an executable, require the current platform's
-    /// executable to exist inside the package. App-backed manifests omit
-    /// `executable` and load without one.
+    /// Read `plugin.json` from an installed package directory (`package_dir`),
+    /// validate it and require the current platform's declared executable or
+    /// library to exist inside the package. App-backed manifests omit both and
+    /// load without a runtime file.
+    ///
+    /// Plugin build sources use [`Self::from_source_package`] instead: a native
+    /// library is produced by the build and is not expected in the source tree.
     pub fn from_package(package_dir: &Path) -> anyhow::Result<Self> {
+        let manifest = Self::from_source_package(package_dir)?;
+        if !manifest.library.is_empty() {
+            manifest.library_path(package_dir)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Read and validate `plugin.json` from a plugin build source. A declared
+    /// process executable must exist, but a declared native library may be
+    /// produced later by the native build.
+    pub fn from_source_package(package_dir: &Path) -> anyhow::Result<Self> {
         let manifest_path = package_dir.join(PLUGIN_MANIFEST_FILE);
         let json = std::fs::read_to_string(&manifest_path)
             .with_context(|| format!("cannot read {}", manifest_path.display()))?;
@@ -226,6 +300,44 @@ impl PluginManifest {
         Ok(resolved)
     }
 
+    /// Resolve the current platform's native library inside `package_dir`. The
+    /// path must stay inside the package even after symlinks are resolved and
+    /// must be a regular file; Unix execute bits are not required.
+    pub fn library_path(&self, package_dir: &Path) -> anyhow::Result<PathBuf> {
+        let platform = platform_key()?;
+        self.library_path_for(platform, package_dir)
+    }
+
+    /// Resolve the native library declared for `platform` inside
+    /// `package_dir`. Suite assembly uses this to verify a staged payload for
+    /// the platform it is building, even on another host.
+    pub fn library_path_for(&self, platform: &str, package_dir: &Path) -> anyhow::Result<PathBuf> {
+        let relative = self
+            .library
+            .get(platform)
+            .ok_or_else(|| anyhow!("plugin manifest has no library for {platform}"))?;
+
+        let root = package_dir.canonicalize().map_err(|err| {
+            anyhow!(
+                "cannot resolve plugin package {}: {err}",
+                package_dir.display()
+            )
+        })?;
+        let resolved = package_dir
+            .join(relative)
+            .canonicalize()
+            .map_err(|err| anyhow!("plugin library {relative:?} is missing: {err}"))?;
+        if !resolved.starts_with(&root) {
+            bail!("plugin library {relative:?} resolves outside the package");
+        }
+        let metadata = std::fs::metadata(&resolved)
+            .map_err(|err| anyhow!("plugin library {relative:?} cannot be read: {err}"))?;
+        if !metadata.is_file() {
+            bail!("plugin library {relative:?} is not a file");
+        }
+        Ok(resolved)
+    }
+
     /// The canonical `plugin:<id>` package id for this manifest.
     pub fn package_id(&self) -> PackageId {
         PackageId::plugin(&self.id).expect("plugin id is validated during parsing")
@@ -234,6 +346,16 @@ impl PluginManifest {
     /// The executable relative path declared for `platform`, when any.
     pub fn executable_for(&self, platform: &str) -> Option<&str> {
         self.executable.get(platform).map(String::as_str)
+    }
+
+    /// The declared library relative path for `platform`, when any.
+    pub fn library_for(&self, platform: &str) -> Option<&str> {
+        self.library.get(platform).map(String::as_str)
+    }
+
+    /// Whether this manifest describes a native library plugin.
+    pub fn is_native(&self) -> bool {
+        !self.library.is_empty()
     }
 }
 
@@ -244,6 +366,17 @@ pub enum PluginSource {
     /// local directory.
     Directory {
         /// The resolved package directory.
+        path: PathBuf,
+    },
+    /// A package directory inside an existing app checkout
+    /// (`apps/<app>/<path>`), provisioned with the app by `warp-installer
+    /// setup`.
+    App {
+        /// The `[apps.<name>]` entry that owns the checkout.
+        app: String,
+        /// The app checkout root at `apps/<app>`.
+        checkout: PathBuf,
+        /// The resolved package directory inside the checkout.
         path: PathBuf,
     },
     /// A plugin repository pinned by tag, checked out at `plugins/<name>` in
@@ -262,7 +395,7 @@ impl PluginSource {
     /// The package directory this source resolves to.
     pub fn dir(&self) -> &Path {
         match self {
-            Self::Directory { path } => path,
+            Self::Directory { path } | Self::App { path, .. } => path,
             Self::Repo { dir, .. } => dir,
         }
     }
@@ -274,6 +407,9 @@ pub struct SuitePlugin {
     /// The `[plugins.<name>]` entry name, used as the build selector and build
     /// record key.
     pub entry: String,
+    /// The suite checkout that configured this entry; native fingerprints use
+    /// its pinned toolchain.
+    pub suite_root: PathBuf,
     /// The resolved package source.
     pub source: PluginSource,
     /// The validated package manifest.
@@ -344,12 +480,13 @@ pub fn suite_plugins_for(suite: &Suite, names: &[String]) -> anyhow::Result<Vec<
     };
     let mut plugins = Vec::with_capacity(entries.len());
     for (entry, pin) in entries {
-        let source = resolve_source(&suite.root, entry, pin)?;
+        let source = resolve_source(suite, entry, pin)?;
         let manifest = load_manifest(entry, &source)?;
         let requires = validate_pin_requires(entry, pin, &manifest)?;
         let id = manifest.package_id();
         plugins.push(SuitePlugin {
             entry: entry.clone(),
+            suite_root: suite.root.clone(),
             source,
             manifest,
             id,
@@ -407,20 +544,20 @@ pub fn validate_plugin_cycles(plugins: &[SuitePlugin]) -> anyhow::Result<()> {
 
 /// Resolve every repository-pinned plugin entry to its linked checkout.
 ///
-/// Local package entries (`path`) need no provisioning and are not returned.
-/// All configured entries are shape-checked on the way through, so an invalid
-/// source or entry name fails setup before any checkout work starts.
+/// Path-sourced and app-sourced entries need no provisioning and are not
+/// returned. All configured entries are shape-checked on the way through, so
+/// an invalid source or entry name fails setup before any checkout work starts.
 pub fn repo_pins(suite: &Suite) -> anyhow::Result<Vec<PluginRepoPin>> {
     let mut pins = Vec::new();
     for (entry, pin) in &suite.config.plugins {
-        match resolve_source(&suite.root, entry, pin)? {
+        match resolve_source(suite, entry, pin)? {
             PluginSource::Repo { repo, tag, dir } => pins.push(PluginRepoPin {
                 entry: entry.clone(),
                 repo,
                 tag,
                 checkout: dir,
             }),
-            PluginSource::Directory { .. } => {}
+            PluginSource::Directory { .. } | PluginSource::App { .. } => {}
         }
     }
     Ok(pins)
@@ -580,11 +717,29 @@ fn git_path(bytes: &[u8]) -> PathBuf {
 }
 
 /// Check that the manifest and, when declared, the current platform's
-/// executable are part of the files that will be packaged. In a git checkout
-/// that means they must be tracked: ignored files never enter the archive.
+/// executable or library are part of the files that will be packaged. In a git
+/// checkout that means they must be tracked: ignored files never enter the
+/// archive. Used for installed payloads and standalone package directories.
 pub(crate) fn validate_package_members(
     package_dir: &Path,
     manifest: &PluginManifest,
+) -> anyhow::Result<()> {
+    validate_package_members_inner(package_dir, manifest, true)
+}
+
+/// Check a plugin build source's package members. A native library is produced
+/// by the build, so it is not required in the source tree.
+pub(crate) fn validate_source_package_members(
+    package_dir: &Path,
+    manifest: &PluginManifest,
+) -> anyhow::Result<()> {
+    validate_package_members_inner(package_dir, manifest, false)
+}
+
+fn validate_package_members_inner(
+    package_dir: &Path,
+    manifest: &PluginManifest,
+    require_library: bool,
 ) -> anyhow::Result<()> {
     let files = package_files(package_dir)?;
     let listed: BTreeSet<String> = files.iter().map(|file| slash_relative(file)).collect();
@@ -605,6 +760,17 @@ pub(crate) fn validate_package_members(
                 );
             }
             bail!("plugin package is missing declared executable {executable:?}");
+        }
+    }
+    if require_library && let Some(library) = manifest.library_for(platform) {
+        let normalized = normalize_manifest_path(library);
+        if !listed.contains(&normalized) {
+            if tracked {
+                bail!(
+                    "plugin library {library:?} is not tracked in the git package; add and commit it"
+                );
+            }
+            bail!("plugin package is missing declared library {library:?}");
         }
     }
     Ok(())
@@ -645,14 +811,61 @@ pub fn validate_artifact_version(id: &PackageId, version: &str) -> anyhow::Resul
     Ok(())
 }
 
-fn resolve_source(suite_root: &Path, entry: &str, pin: &PluginPin) -> anyhow::Result<PluginSource> {
+fn resolve_source(suite: &Suite, entry: &str, pin: &PluginPin) -> anyhow::Result<PluginSource> {
+    let suite_root = &suite.root;
     validate_plugin_entry(entry)?;
+    if pin.app.is_some() && pin.repo.is_some() {
+        bail!("plugin `{entry}` sets both `app` and `repo`; pick one source");
+    }
+    if let Some(app) = pin.app.as_deref() {
+        let app = app.trim();
+        if app.is_empty() {
+            bail!("plugin `{entry}` has an empty `app`");
+        }
+        if !pin.tag.trim().is_empty() {
+            bail!("plugin `{entry}` sets `tag` without `repo`; an app source is not pinned");
+        }
+        if !suite.config.apps.contains_key(app) {
+            let known = suite
+                .config
+                .apps
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("plugin `{entry}` names unknown app `{app}` (known: {known})");
+        }
+        let Some(path) = pin.path.as_deref() else {
+            bail!("plugin `{entry}` sets `app` without `path`; path is required for an app source");
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            bail!("plugin `{entry}` has an empty `path`");
+        }
+        if !is_safe_relative_path(path) {
+            bail!("plugin `{entry}` path {path:?} must stay inside the app `{app}` checkout");
+        }
+        let checkout = suite_root.join("apps").join(app);
+        let package_dir = checkout.join(path);
+        if let (Ok(checkout_root), Ok(package_root)) = (
+            support_canonicalize(&checkout),
+            support_canonicalize(&package_dir),
+        ) && !package_root.starts_with(&checkout_root)
+        {
+            bail!("plugin `{entry}` path {path:?} escapes the app `{app}` checkout");
+        }
+        return Ok(PluginSource::App {
+            app: app.to_string(),
+            checkout,
+            path: package_dir,
+        });
+    }
     match (pin.path.as_deref(), pin.repo.as_deref()) {
         (Some(_), Some(_)) => {
             bail!("plugin `{entry}` sets both `path` and `repo`; pick one source")
         }
         (None, None) => bail!(
-            "plugin `{entry}` has no source: set `path` to a package directory, or `repo` and `tag` for a pinned checkout"
+            "plugin `{entry}` has no source: set `path` to a package directory, `app` and `path` for a package in an app checkout, or `repo` and `tag` for a pinned checkout"
         ),
         (Some(path), None) => {
             if !pin.tag.trim().is_empty() {
@@ -701,11 +914,27 @@ fn load_manifest(entry: &str, source: &PluginSource) -> anyhow::Result<PluginMan
                     dir.display()
                 )
             }
+            PluginSource::App {
+                app,
+                checkout,
+                path: _,
+            } => {
+                if !checkout.is_dir() {
+                    bail!(
+                        "plugin `{entry}` app checkout `{app}` is missing: {}; run `warp-installer setup` to clone and link app checkouts",
+                        checkout.display()
+                    );
+                }
+                bail!(
+                    "plugin `{entry}` package directory is missing: {} in app `{app}`; run `warp-installer setup` if the app checkout is not provisioned",
+                    dir.display()
+                );
+            }
         }
     }
-    let manifest = PluginManifest::from_package(dir)
+    let manifest = PluginManifest::from_source_package(dir)
         .with_context(|| format!("plugin `{entry}` package {}", dir.display()))?;
-    validate_package_members(dir, &manifest)
+    validate_source_package_members(dir, &manifest)
         .with_context(|| format!("plugin `{entry}` package {}", dir.display()))?;
     validate_artifact_version(&manifest.package_id(), &manifest.version)
         .with_context(|| format!("plugin `{entry}` package {}", dir.display()))?;
@@ -848,6 +1077,20 @@ fn validate_executable_path(platform: &str, path: &str) -> anyhow::Result<()> {
         bail!("plugin executable for {platform} must stay inside the package: {path:?}");
     }
     Ok(())
+}
+
+fn validate_library_path(platform: &str, path: &str) -> anyhow::Result<()> {
+    if path.trim().is_empty() {
+        bail!("plugin library for {platform} must not be empty");
+    }
+    if !is_safe_relative_path(path) {
+        bail!("plugin library for {platform} must stay inside the package: {path:?}");
+    }
+    Ok(())
+}
+
+fn support_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    super::support::canonicalize(path)
 }
 
 /// Validate a relative executable path carried by a channel plugin entry. The

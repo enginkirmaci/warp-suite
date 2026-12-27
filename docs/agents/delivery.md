@@ -135,51 +135,74 @@ Plugin packages are configured beside the apps in
 
 ```toml
 [plugins.pomodoro]
+app = "warp-station"
 path = "plugins/pomodoro"
-requires = ["app:warp-pomodoro"]
+requires = []
 ```
 
 Each `[plugins.<name>]` entry names exactly one source:
 
 - `path` is a package directory containing `plugin.json`, relative to the
-  suite checkout (or an absolute local directory). The first-party
-  `plugin:pomodoro` package is the manifest-only directory
-  `plugins/pomodoro`: it is app-backed, declares no executable, and relies on
-  Station's built-in Pomodoro adapter with `app:warp-pomodoro` as its package
-  dependency. A `path` entry is not a pin, so setting `tag` on it is rejected.
+  suite checkout (or an absolute local directory). A `path` entry is not a pin,
+  so setting `tag` on it is rejected.
+- `app` with `path` names a package directory inside an existing
+  `[apps.<app>]` checkout at `apps/<app>/<path>`. The path must be relative and
+  stay inside the checkout; `app` and `repo` are mutually exclusive and an app
+  source requires `path`. The first-party `plugin:pomodoro` package lives at
+  `plugins/pomodoro` inside the Station checkout and is built from there;
+  `warp-installer setup` already provisions the Station checkout, so no
+  separate Pomodoro checkout exists. A missing app checkout tells the user to
+  run `warp-installer setup`.
 - `repo` with `tag` pins a plugin repository whose checkout lives at
   `plugins/<name>` in the suite checkout, mirroring an app pin's `apps/<name>`
   checkout. `warp-installer setup` clones a missing checkout to the sibling
   source directory and links it; `warp-installer sync` fast-forwards it, and
   `--plugin <name>` narrows the sync run to named plugin entries. Builds read
   the linked checkout; no clone happens during a build. `.gitignore` ignores
-  other `plugins/*` checkouts and keeps the tracked first-party
-  `plugins/pomodoro` package visible. Entry names are lowercase slugs so they
-  are safe path components.
+  `plugins/*` checkouts and keeps no first-party package in this repository.
+  Entry names are lowercase slugs so they are safe path components.
 
 `requires` repeats the canonical package ids in the package's `plugin.json`
 (order aside); the build refuses a missing, self-referential, duplicated or
 mismatched requirement, a duplicate plugin id, and any manifest or executable
-that fails the Station plugin-manifest rules.
+or native library that fails the Station plugin-manifest rules.
 
 A plugin package root carries `plugin.json` (schema version 1). Its `requires`
 lists canonical `app:`/`plugin:` package ids (no self-reference, no duplicates;
 the engine rejects dependency cycles before publishing or installing).
-`executable` is optional: when present, the current platform's entry is
-required and must resolve inside the package to an executable file; when it is
-absent, `requires` must be non-empty and the package is **app-backed**, with
-its runtime supplied by Station's built-in adapter. The first-party
-`plugin:pomodoro` package is app-backed. The full manifest contract is in
-[`settings-schema.md#plugin-manifest`](settings-schema.md#plugin-manifest).
+The runtime source is exactly one of:
 
-For a git checkout, a plugin package is its **tracked files only**: ignored
-and untracked files, a root `.git` file and nested `.git` metadata are never
-packaged or fingerprinted, and `plugin.json` plus any declared executable must
-be tracked. A local non-git package directory packages its regular files while
-still skipping `.git` entries. Symlinks are refused. The manifest version also
-becomes part of the archive name, so path separators, Windows-hostile
-characters and trailing dots or spaces are rejected before both `--dry-run`
-and a real build.
+- `executable`, a process plugin: the current platform's entry is required,
+  must resolve inside the package and must be executable on Unix;
+- `library` plus `abi_version`, a native plugin: `abi_version` is required and
+  only `1` is accepted, `window: true` is rejected, `requires` may be empty,
+  and the current platform's library path is required and must resolve inside
+  the package as a regular file (Unix execute bits are not required);
+- neither runtime file, a legacy **app-backed** package: `requires` must be
+  non-empty. Station registers no built-in adapters, so this form is currently
+  not runnable; native library plugins are the supported in-process runtime.
+
+The first-party `plugin:pomodoro` package is a native plugin with
+`library`, `abi_version: 1` and no `requires` dependency. The full manifest
+contract is in [`settings-schema.md#plugin-manifest`](settings-schema.md#plugin-manifest).
+
+For a process plugin in a git checkout, a plugin package is its **tracked
+files only**: ignored and untracked files, a root `.git` file and nested `.git`
+metadata are never packaged or fingerprinted, and `plugin.json` plus any
+declared executable must be tracked. A local non-git package directory
+packages its regular files while still skipping `.git` entries. Symlinks are
+refused. The manifest version also becomes part of the archive name, so path
+separators, Windows-hostile characters and trailing dots or spaces are rejected
+before both `--dry-run` and a real build.
+
+A native plugin source is a Cargo package with its own `Cargo.toml`,
+`Cargo.lock` and exactly one `cdylib` target (an additional `rlib` target is
+fine). The Installer builds it for the host platform in release mode with
+`--locked`, using the suite's pinned toolchain and shared `.build/target`
+directory. The built library filename must match the basename of the
+manifest's current-platform `library` path. The source manifest does not need
+the library file to exist before the build; the library is checked after the
+build and in installed payloads.
 
 ```sh
 warp-installer build                      # all apps and all configured plugins
@@ -191,18 +214,24 @@ Plugin packaging writes `dist/<platform>/plugins/<id>/`:
 
 - `<id>-<version>-linux.tar.gz` (top-level payload directory) or
   `<id>-<version>-windows-x64.zip` (flat payload), with `plugin.json` at the
-  package root plus any assets and, for a standalone plugin, its executables;
+  package root plus any assets and, for a process plugin, its executables;
 - the staged payload directory of the same base name beside the archive.
+
+For a native plugin the payload contains **only** `plugin.json` and the
+current platform's library at its declared relative path; source files,
+`Cargo.toml`, `Cargo.lock` and `target/` are never packaged.
 
 `build --changed` records plugin fingerprints (keyed by suite entry name) in
 `.build/warp-suite-build.json`'s `plugins` map. A plugin fingerprint is a hash
 of the packaged files and manifest metadata, the host platform and the plugin
 packaging version; unlike an app fingerprint it is not tied to a repository
 commit, so a commit elsewhere in the suite does not repackage an unchanged
-plugin. Reference builds still refuse a dirty package checkout unless
-`--allow-dirty` is passed. `build --plugin <name>` validates only the selected
-plugin entries; a full build validates every configured entry and a missing
-repo checkout tells the user to run `warp-installer setup`.
+plugin. A native plugin fingerprint also covers its `Cargo.toml`,
+`Cargo.lock`, source files, pinned toolchain and native build rules. Reference
+builds still refuse a dirty package checkout unless `--allow-dirty` is passed.
+`build --plugin <name>` validates only the selected plugin entries; a full
+build validates every configured entry and a missing repo or app checkout tells
+the user to run `warp-installer setup`.
 
 ### Publishing, updating and bundling plugins
 
@@ -241,7 +270,12 @@ repo checkout tells the user to run `warp-installer setup`.
 - `suite assemble` stages each configured plugin into every platform bundle it
   supports, under `plugins/<id>/`, and adds a package-index entry that owns
   those `plugins/<id>/...` files (plus the platform executable when declared).
-  Shared or colliding bundle files stay unowned. `REVISIONS.txt` records
+  Native plugins are staged from their built payload under
+  `dist/<platform>/plugins/<id>/`; the host platform is built on demand when
+  that payload is absent, while another platform's payload must have been
+  built on that platform and staged there before assembly. The native payload
+  in the bundle contains only `plugin.json` and the platform library; shared
+  or colliding bundle files stay unowned. `REVISIONS.txt` records
   `plugin <entry> <tag or manifest version>`.
 - `install --bundle` on an indexed bundle installs plugins to
   `~/.warp/station/plugins/<id>/`, records them in `~/.warp/packages.json` and
@@ -299,7 +333,10 @@ Sources and what `on` / `off` do:
 | `local-plugin` | plugin only | folder recorded as a `local-plugin` source | reinstall from the folder | remove the installed copy; source record and data stay |
 
 None of the `packages` commands takes `--root`; suite-local builds are read from
-the current directory's warp-suite checkout.
+the current directory's warp-suite checkout. A `local-plugin` source rejects a
+native `library` manifest (the Station Add plugin flow rejects it too); native
+plugins install only from a channel or suite bundle, while process plugins keep
+working from a local folder.
 
 - **Source selection.** With one available source, `on` selects it
   automatically. Multiple available sources are an ambiguity error listing
@@ -318,9 +355,9 @@ the current directory's warp-suite checkout.
   refuses while another installed package requires the target and names the
   dependents; there is no cascade. Turning a dependent off never removes its
   dependency; switch the dependent off first, then the package it required.
-  `plugin:pomodoro` requires `app:warp-pomodoro`, so `packages on
-  plugin:pomodoro` installs the app package too and `packages off
-  app:warp-pomodoro` refuses while the plugin is installed.
+  An app-backed plugin installs its app dependencies first and keeps them when
+  the plugin is turned off later; the first-party native `plugin:pomodoro`
+  package has no dependencies.
 - **Idempotence.** `on` of an installed package prints `already installed` with
   its version and source and changes no package state (a pending legacy
   channel-state migration may still be recorded once); change source by turning

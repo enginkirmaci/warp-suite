@@ -8532,30 +8532,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "warp-pomodoro"
-version = "0.2.52"
-dependencies = [
- "anyhow",
- "chrono",
- "gpui",
- "gpui-kit",
- "gpui_platform",
- "raw-window-handle",
- "rust-embed",
- "serde",
- "serde_json",
- "tauri-winrt-notification 0.7.3",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "warpui-kit-build",
- "warpui-kit-core",
- "warpui-kit-markdown",
- "warpui-kit-platform",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "warp-scribe"
 version = "0.1.72"
 dependencies = [
@@ -8626,7 +8602,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station"
-version = "0.1.208"
+version = "0.1.210"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8653,7 +8629,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.208"
+version = "0.1.210"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8661,6 +8637,7 @@ dependencies = [
  "futures-util",
  "git2",
  "libc",
+ "libloading",
  "reqwest 0.13.5",
  "serde",
  "serde_json",

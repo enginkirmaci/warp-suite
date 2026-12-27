@@ -401,7 +401,7 @@ mod tests {
             version: "1.0.0".into(),
             platform: "linux-x64".into(),
             files: vec!["plugins/pomodoro/plugin.json".into()],
-            requires: vec!["app:warp-pomodoro".parse().expect("requirement")],
+            requires: vec!["app:base".parse().expect("requirement")],
             executable: None,
         }
     }
@@ -426,7 +426,7 @@ mod tests {
         let plugin = &saved["packages"][1];
         assert_eq!(plugin["id"], "plugin:pomodoro");
         assert_eq!(plugin["kind"], "plugin");
-        assert_eq!(plugin["requires"], json!(["app:warp-pomodoro"]));
+        assert_eq!(plugin["requires"], json!(["app:base"]));
         assert_eq!(plugin["executable"], serde_json::Value::Null);
 
         assert_eq!(

@@ -45,7 +45,6 @@ pub enum AppId {
     Notes,
     Flow,
     Snapit,
-    Pomodoro,
     Scribe,
 }
 
@@ -58,7 +57,6 @@ impl AppId {
             AppId::Notes => "notes",
             AppId::Flow => "flow",
             AppId::Snapit => "snapit",
-            AppId::Pomodoro => "pomodoro",
             AppId::Scribe => "scribe",
         }
     }
@@ -81,7 +79,7 @@ pub struct SuiteApp {
     pub binary: &'static str,
     /// The app's own repository, which carries its LICENSE.
     pub repo: &'static str,
-    /// The license the app's repository ships: `GPL-3.0` for the six GPL
+    /// The license the app's repository ships: `GPL-3.0` for the five GPL
     /// apps, `MIT` for Warp Scribe.
     pub license: &'static str,
     /// The copyright line this app's Legal card and the list colophon show.
@@ -90,7 +88,7 @@ pub struct SuiteApp {
 
 impl SuiteApp {
     /// The element-id stem: `station`, `agent`, `notes`, `flow`, `snapit`,
-    /// `pomodoro`, `scribe`.
+    /// `scribe`.
     pub fn key(&self) -> &'static str {
         self.id.key()
     }
@@ -103,7 +101,7 @@ impl SuiteApp {
 }
 
 /// The family, in the list's order.
-pub const SUITE: [SuiteApp; 7] = [
+pub const SUITE: [SuiteApp; 6] = [
     SuiteApp {
         id: AppId::Station,
         name: "Warp Station",
@@ -172,20 +170,6 @@ pub const SUITE: [SuiteApp; 7] = [
         hosted: true,
         binary: "warp-snapit",
         repo: "https://github.com/enginkirmaci/warp-snapit",
-        license: "GPL-3.0",
-        copyright: COPYRIGHT,
-    },
-    SuiteApp {
-        id: AppId::Pomodoro,
-        name: "Warp Pomodoro",
-        short: "Pomodoro",
-        role: "Focus timer",
-        blurb: "Work and break lengths, a long-break cycle and today's count in one \
-                small window. Station's rail shows the live timer and starts or pauses it.",
-        runtime: "Rust · GPUI",
-        hosted: false,
-        binary: "warp-pomodoro",
-        repo: "https://github.com/enginkirmaci/warp-pomodoro",
         license: "GPL-3.0",
         copyright: COPYRIGHT,
     },
@@ -300,7 +284,7 @@ pub fn selected_member(members: &[Member], selected: AppId, current: AppId) -> O
         .or_else(|| members.first())
 }
 
-/// The suite's GPL-3.0 defaults: the six GPL apps carry these on their
+/// The suite's GPL-3.0 defaults: the five GPL apps carry these on their
 /// [`SuiteApp`] rows, and the shared kits are MIT. About's colophon and Legal
 /// card read the selected member's row instead; Warp Scribe's row carries MIT.
 /// The constants stay for existing callers outside About and for
@@ -472,7 +456,6 @@ fn glyph_bytes(id: AppId) -> &'static [u8] {
         AppId::Notes => include_bytes!("../assets/glyphs/notes.svg"),
         AppId::Flow => include_bytes!("../assets/glyphs/flow.svg"),
         AppId::Snapit => include_bytes!("../assets/glyphs/snapit.svg"),
-        AppId::Pomodoro => include_bytes!("../assets/glyphs/pomodoro.svg"),
         AppId::Scribe => include_bytes!("../assets/glyphs/scribe.svg"),
     }
 }
@@ -484,7 +467,6 @@ fn mark_bytes(id: AppId) -> &'static [u8] {
         AppId::Notes => include_bytes!("../assets/marks/notes.svg"),
         AppId::Flow => include_bytes!("../assets/marks/flow.svg"),
         AppId::Snapit => include_bytes!("../assets/marks/snapit.svg"),
-        AppId::Pomodoro => include_bytes!("../assets/marks/pomodoro.svg"),
         AppId::Scribe => include_bytes!("../assets/marks/scribe.svg"),
     }
 }
@@ -498,7 +480,6 @@ fn mark_second_bytes(id: AppId) -> Option<&'static [u8]> {
         AppId::Notes => Some(include_bytes!("../assets/marks/notes-second.svg")),
         AppId::Flow => Some(include_bytes!("../assets/marks/flow-second.svg")),
         AppId::Snapit => Some(include_bytes!("../assets/marks/snapit-second.svg")),
-        AppId::Pomodoro => Some(include_bytes!("../assets/marks/pomodoro-second.svg")),
         AppId::Scribe => Some(include_bytes!("../assets/marks/scribe-second.svg")),
     }
 }
@@ -1189,7 +1170,6 @@ mod tests {
             AppId::Notes,
             AppId::Flow,
             AppId::Snapit,
-            AppId::Pomodoro,
             AppId::Scribe,
         ] {
             let bytes = glyph_bytes(id);
@@ -1218,7 +1198,6 @@ mod tests {
             AppId::Agent,
             AppId::Notes,
             AppId::Flow,
-            AppId::Pomodoro,
             AppId::Scribe,
         ] {
             let glyph = std::str::from_utf8(glyph_bytes(id)).expect("utf-8");
@@ -1261,7 +1240,7 @@ mod tests {
         assert_eq!(members[1].released, None);
     }
 
-    /// The About screen names each app's own licence: the six GPL apps stay
+    /// The About screen names each app's own licence: the five GPL apps stay
     /// GPL-3.0 and Warp Scribe is MIT. `about::LICENSE` stays the GPL-3.0
     /// default existing callers compile and read against.
     #[test]
@@ -1272,7 +1251,6 @@ mod tests {
             AppId::Notes,
             AppId::Flow,
             AppId::Snapit,
-            AppId::Pomodoro,
         ] {
             let app = app(id);
             assert_eq!(app.license, "GPL-3.0", "{id:?}");

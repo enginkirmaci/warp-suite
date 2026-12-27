@@ -21,7 +21,6 @@ pub const SUITE_APPS: &[&str] = &[
     "warp-agent",
     "warp-flow",
     "warp-notes",
-    "warp-pomodoro",
     "warp-snapit",
     "warp-scribe",
 ];

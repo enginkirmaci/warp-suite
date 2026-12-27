@@ -50,7 +50,6 @@ fn all_members() -> Vec<Member> {
         member(AppId::Notes, "0.1.4", "ca22cdd", None),
         member(AppId::Flow, "0.1.0", "f10a4ce", None),
         member(AppId::Snapit, "0.1.4", "2b7f3c5", None),
-        member(AppId::Pomodoro, "0.2.5", "2ec12a8", None),
         member(AppId::Scribe, "0.1.13", "9f3c2a1", None),
     ]
 }
@@ -127,7 +126,7 @@ fn the_clipboard_line_is_one_line() {
 }
 
 #[test]
-fn the_suite_is_the_seven_members_in_order() {
+fn the_suite_is_the_six_members_in_order() {
     let ids: Vec<AppId> = about::SUITE.iter().map(|app| app.id).collect();
     assert_eq!(
         ids,
@@ -137,16 +136,13 @@ fn the_suite_is_the_seven_members_in_order() {
             AppId::Notes,
             AppId::Flow,
             AppId::Snapit,
-            AppId::Pomodoro,
             AppId::Scribe
         ]
     );
     let keys: Vec<&str> = about::SUITE.iter().map(|app| app.key()).collect();
     assert_eq!(
         keys,
-        vec![
-            "station", "agent", "notes", "flow", "snapit", "pomodoro", "scribe"
-        ]
+        vec!["station", "agent", "notes", "flow", "snapit", "scribe"]
     );
     // Flow is a window of its own, and its license lives in its repository.
     let flow = about::app(AppId::Flow);
@@ -190,7 +186,7 @@ fn the_suite_is_the_seven_members_in_order() {
     );
 }
 
-/// The legal labels follow the selected member: the six GPL apps still show
+/// The legal labels follow the selected member: the five GPL apps still show
 /// GPL-3.0, while Warp Scribe shows MIT in both the Legal card and the list
 /// colophon. The fake Build stamps the row the render path sees.
 #[test]
@@ -202,7 +198,6 @@ fn the_suite_keeps_each_apps_own_licence() {
         AppId::Notes,
         AppId::Flow,
         AppId::Snapit,
-        AppId::Pomodoro,
     ] {
         let app = about::app(id);
         assert_eq!(app.license, "GPL-3.0", "{id:?}");
@@ -343,7 +338,6 @@ fn every_member_has_a_row_and_the_current_app_is_the_primary(cx: &mut TestAppCon
         "about-row-notes",
         "about-row-flow",
         "about-row-snapit",
-        "about-row-pomodoro",
         "about-row-scribe",
     ] {
         cx.debug_bounds(key).expect(key);
@@ -378,7 +372,6 @@ fn only_installed_members_have_rows(cx: &mut TestAppContext) {
         "about-row-agent",
         "about-row-flow",
         "about-row-snapit",
-        "about-row-pomodoro",
         "about-row-scribe",
     ] {
         assert!(
@@ -390,7 +383,6 @@ fn only_installed_members_have_rows(cx: &mut TestAppContext) {
         "about-version-agent",
         "about-version-flow",
         "about-version-snapit",
-        "about-version-pomodoro",
         "about-version-scribe",
     ] {
         assert!(

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "native-demo",
+  "name": "Native Demo",
+  "description": "Native plugin test fixture",
+  "version": "0.1.0",
+  "library": {
+    "linux": "lib/libfixture_native_plugin.so",
+    "windows": "lib/fixture_native_plugin.dll"
+  },
+  "abi_version": 1
+}

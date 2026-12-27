@@ -1,0 +1,12 @@
+[package]
+name = "fixture_native_plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# The fixture lives inside the warp-suite workspace tree; an empty [workspace]
+# makes it the independent package it stands in for.
+[workspace]

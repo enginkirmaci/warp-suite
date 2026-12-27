@@ -1,8 +1,8 @@
 # The family design
 
 What a warpui-kit app looks like and where each part comes from. Everything
-lives in `warpui-kit-core`, so the GPUI apps — Warp Station, warp-agent,
-warp-notes and Warp Pomodoro — draw the same colors, the same type at the same
+lives in `warpui-kit-core`, so the GPUI apps — Warp Station, warp-agent and
+warp-notes — draw the same colors, the same type at the same
 sizes, and scale the same way. (`apps/warp-snapit` is the exception: a Windows-only Win32
 binary that does not link the kit.) This file is the design source of truth for
 the suite; the constants themselves are
@@ -403,13 +403,13 @@ must agree:
   live job in the order it started, with the repository, folder or pass it
   belongs to; the last job landing closes the panel. The panel reads the same
   list the chip counts (`Store::running_jobs`), so the two cannot disagree.
-  A single-job window skips the panel: Warp Pomodoro's chip states the pass
-  (spinner, phase word, clock) and the window itself is that job's detail.
+  A single-job window skips the panel: its chip states the pass (spinner,
+  phase word, clock) and the window itself is that job's detail.
 - **A title does not invent work.** It repeats a count the app already has
   (`Store::activity`, the tile's `running`) and shows nothing at zero. One
   live job names itself (`Generating alpha`); several count (`2 running`).
   A paused-but-not-idle state may keep the words in the OS title while the
-  chip drops (paused is not work to spin over) — Pomodoro's `Paused 12:34`.
+  chip drops (paused is not work to spin over) — for example, `Paused 12:34`.
 
 ## Controls
 
@@ -480,14 +480,14 @@ mockup, and use the shared helper where one exists.
      mark bare, with **no** `brand_ground()` tile — then
      `shell::wordmark(id)`: `warp` in `text()` and the app's word in
      `accent_ink()`, one lowercase token with no hyphen (`warpstation`,
-     `warpflow`, `warppomodoro`). The word comes from `AppId::key()`, never a
+     `warpflow`). The word comes from `AppId::key()`, never a
      literal, so a bar cannot name an app it is not. The About screen keeps
      its two-tone tiled marks; only the bar is bare. A repository-scoped Notes
      bar drops the wordmark but keeps the mark: the scope chip, the up verb and
      the family row together need that width at the 1180 window.
   2. **Family row.** `shell::family_links(current, show_tooltips)` draws every
      windowed sibling in suite order (`station`, `agent`, `notes`, `flow`,
-     `pomodoro`, `scribe`), minus the app drawing the bar. SnapIt is hosted and
+     `scribe`), minus the app drawing the bar. SnapIt is hosted and
      has no window, so it is not a link. `family_links_with` adds an
      availability filter and a caller-owned launch action for an app that gates
      or routes a sibling itself (Warp Station does this for Agent and Notes).
@@ -537,8 +537,8 @@ mockup, and use the shared helper where one exists.
   detail head (`head_icon`) and warp-notes' note head (`…`) are this one.
   The list heads' smaller quiet verbs are theirs, not this shape.
 - **Compact icon verb:** 26 square, 6 radius, `icon_small` 16, quiet hover.
-  Pomodoro's stepper/mini controls, Notes' list-head verbs and Station's diff
-  header use this tier. Dense row and tab verbs are 22–24 with `icon_tiny` 14.
+  Notes' list-head verbs and Station's diff header use this tier. Dense row
+  and tab verbs are 22–24 with `icon_tiny` 14.
 - **Segmented control:** a trough 34 to 36 high, padding 3, radius 8, on
   `well()` (the shared pickers add a `hairline()` or `line()` edge); segments 28
   to 30 high, radius 6, `font_row_meta`, active on `raised()` with `text()`, the
@@ -791,7 +791,7 @@ Every GPUI app carries **About above Settings** at the bottom of the rail, and
 every one of them draws the same screen from `warpui_kit_core::about`:
 
 - the suite table (`about::SUITE`) is the family order: Warp Station, Warp
-  Agent, Warp Notes, Warp Flow, SnapIt, Warp Pomodoro and Warp Scribe. A new
+  Agent, Warp Notes, Warp Flow, SnapIt and Warp Scribe. A new
   app appends its `AppId` variant, row, mark/glyph and licence there; the About
   list reads that order, and a titlebar's family row keeps the same relative
   order for the siblings it can launch;

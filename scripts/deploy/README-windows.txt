@@ -7,7 +7,6 @@ This bundle contains the warp-suite desktop apps:
   apps\warp-agent\warp-agent.exe
   apps\warp-flow\warp-flow.exe
   apps\warp-notes\warp-notes.exe
-  apps\warp-pomodoro\warp-pomodoro.exe
   apps\warp-snapit\warp-snapit.exe
   apps\warp-scribe\warp-scribe.exe       GUI app: tray, overlay, main window
 

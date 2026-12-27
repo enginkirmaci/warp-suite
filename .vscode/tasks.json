@@ -34,15 +34,6 @@
             "problemMatcher": "$rustc"
         },
         {
-            "label": "cargo build (warp-pomodoro)",
-            "type": "shell",
-            "command": "cargo",
-            "args": ["build", "-p", "warp-pomodoro"],
-            "options": { "cwd": "${workspaceFolder}" },
-            "group": "build",
-            "problemMatcher": "$rustc"
-        },
-        {
             "label": "cargo build (warp-flow)",
             "type": "shell",
             "command": "cargo",

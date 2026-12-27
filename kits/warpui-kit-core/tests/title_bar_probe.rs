@@ -191,7 +191,6 @@ fn the_wordmark_speaks_the_app_id(cx: &mut TestAppContext) {
     // the id is the only source of the word; a hardcoded string would be a
     // second source of truth that can drift from app id, binary and class
     assert_eq!(AppId::Station.key(), "station");
-    assert_eq!(AppId::Pomodoro.key(), "pomodoro");
     assert_eq!(AppId::Scribe.key(), "scribe");
 }
 
@@ -235,7 +234,7 @@ fn family_links_are_the_windowed_siblings_in_suite_order(cx: &mut TestAppContext
     visual.run_until_parked();
     visual.update(|window, cx| drop(window.draw(cx)));
 
-    let order = ["agent", "notes", "flow", "pomodoro", "scribe"];
+    let order = ["agent", "notes", "flow", "scribe"];
     let mut last = -1.0_f32;
     for key in order {
         let selector: &'static str = Box::leak(format!("station-launch-{key}").into_boxed_str());

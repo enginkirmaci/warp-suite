@@ -2,10 +2,11 @@ name: suite-release
 
 # Assembles one combined suite release from the app releases pinned in
 # suite.toml. It never builds an app: each app was built and published in its
-# own repository at its pinned tag. It builds the warp-installer engine for
-# Linux and Windows, downloads the pinned app assets, verifies their checksums,
-# merges the Linux bundles and portable Windows zips plus the engine into one
-# Linux tarball and one Windows ZIP, and publishes the suite release.
+# own repository at its pinned tag. It builds the warp-installer engine and the
+# configured native plugin packages for Linux and Windows, downloads the pinned
+# app assets, verifies their checksums, merges the Linux bundles and portable
+# Windows zips plus the engine and native plugin payloads into one Linux tarball
+# and one Windows ZIP, and publishes the suite release.
 #
 # All app repositories are public; GITHUB_TOKEN is enough.
 
@@ -81,8 +82,87 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  plugin-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the warp-installer engine
+        run: cargo build --release -p warp-installer
+
+      - name: Link the pinned Station app checkout
+        run: |
+          repo=$(python3 scripts/meta/manifest.py pin warp-station repo)
+          tag=$(python3 scripts/meta/manifest.py pin warp-station tag)
+          source="$RUNNER_TEMP/app-repos"
+          mkdir -p "$source"
+          git clone --depth 1 --branch "$tag" "https://github.com/$repo.git" "$source/warp-station"
+          ./.build/target/release/warp-installer setup --no-clone --source "$source"
+
+      - name: Build the native plugin package
+        run: ./.build/target/release/warp-installer build --plugin pomodoro
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-plugin-linux
+          path: dist/linux-x64/plugins
+          if-no-files-found: error
+          compression-level: 0
+
+  plugin-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the warp-installer engine
+        run: cargo build --release -p warp-installer
+
+      - name: Link the pinned Station app checkout
+        shell: pwsh
+        run: |
+          $repo = python3 scripts/meta/manifest.py pin warp-station repo
+          $tag = python3 scripts/meta/manifest.py pin warp-station tag
+          $source = Join-Path $env:RUNNER_TEMP "app-repos"
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
+          git clone --depth 1 --branch $tag "https://github.com/$repo.git" (Join-Path $source "warp-station")
+          & .\.build\target\release\warp-installer.exe setup --no-clone --source $source
+
+      - name: Build the native plugin package
+        shell: pwsh
+        run: .\.build\target\release\warp-installer.exe build --plugin pomodoro
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-plugin-windows
+          path: dist/windows-x64/plugins
+          if-no-files-found: error
+          compression-level: 0
+
   assemble:
-    needs: [helper-linux, helper-windows]
+    needs: [helper-linux, helper-windows, plugin-linux, plugin-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -98,6 +178,17 @@ jobs:
         with:
           name: warp-installer-windows
           path: artifacts/helper
+
+      - name: Download the native plugin payloads
+        uses: actions/download-artifact@v8
+        with:
+          name: native-plugin-linux
+          path: dist/linux-x64/plugins
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-plugin-windows
+          path: dist/windows-x64/plugins
 
       - name: Check the suite version and the tag
         run: |
@@ -152,7 +243,8 @@ jobs:
           body: |
             One Linux tarball and one Windows ZIP, assembled from the app
             releases pinned in `suite.toml` plus the `warp-installer` engine
-            built from this repository; no app is rebuilt here.
+            and native plugin packages built from this repository; no app is
+            rebuilt here.
 
             A clean team machine that only needs the updater can download the
             standalone helper from this release instead of the combined
@@ -171,7 +263,7 @@ jobs:
             Windows: extract `warp-suite-<version>-windows-x64.zip` and run
             `install.cmd`, or run the apps directly from the extracted
             `apps\` folder. The ZIP contains Warp Station, Warp Agent, Warp
-            Flow, Warp Notes, Warp Pomodoro and Warp SnapIt, plus Warp
+            Flow, Warp Notes and Warp SnapIt, plus Warp
             Scribe (GUI and console client), the `warp-installer.exe` engine
             at the bundle root (with a `warp-suite.exe` compatibility alias
             for existing app builds), and install/uninstall entry points.

@@ -40,9 +40,10 @@ current-schema rules that must not drift.
 | `~/.warp/agent/runs/*.json` | warp-agent runtime host | durable runtime-owned run records |
 | `~/.warp/agent/ipc.port`, `ipc.token` | warp-agent runtime host | private (`0600`) loopback door endpoint |
 | `~/.warp/notes/settings.json` | warp-notes | versioned window state |
-| `~/.warp/pomodoro/settings.json` | warp-pomodoro | versioned settings |
-| `~/.warp/pomodoro/history.json` | warp-pomodoro | versioned session history |
-| `~/.warp/pomodoro/state.json` | warp-pomodoro | regenerable live snapshot |
+| `~/.warp/station/plugin-data/pomodoro/settings.json` | plugin:pomodoro | versioned plugin settings |
+| `~/.warp/station/plugin-data/pomodoro/history.json` | plugin:pomodoro | completed focus sessions |
+| `~/.warp/station/plugin-data/pomodoro/state.json` | plugin:pomodoro | live session state (phase, remaining, cycle, running, local date) |
+| `~/.warp/station/plugin-cache/pomodoro/` | warp-station | disposable private library load copies |
 | `~/.warp/scribe/settings.json` | warp-scribe | versioned settings |
 | `~/.warp/scribe/history.json` | warp-scribe | versioned transcript history with metadata |
 | `~/.warp/scribe/onboarding.json` | warp-scribe | onboarding completion marker |
@@ -86,8 +87,8 @@ no `PATH` or sibling-folder fallback.
 ```
 
 - Keys are the suite binary stems (`warp-station`, `warp-agent`, `warp-flow`,
-  `warp-notes`, `warp-pomodoro`, `warp-snapit`, `warp-scribe`); values are
-  absolute executable paths.
+  `warp-notes`, `warp-snapit`, `warp-scribe`); values are absolute executable
+  paths. Pomodoro is a native Station plugin now, not a suite app binary.
 - The `warp-installer` engine is the only writer. The combined installer, channel
   updater, development `register` command and portable first-run path call
   `register`, `ensure` or `set`; apps read the file through
@@ -120,14 +121,17 @@ is never rewritten or guessed around.
       "id": "plugin:pomodoro",
       "kind": "plugin",
       "name": "Pomodoro",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "platform": "linux-x64",
       "source": { "kind": "suite", "bundle": "/home/me/warp-suite-0.2.231-linux" },
       "installed": true,
-      "files": ["/home/me/.warp/station/plugins/pomodoro/plugin.json"],
+      "files": [
+        "/home/me/.warp/station/plugins/pomodoro/lib/libpomodoro.so",
+        "/home/me/.warp/station/plugins/pomodoro/plugin.json"
+      ],
       "executable": null,
       "install_dir": "/home/me/.warp/station/plugins/pomodoro",
-      "requires": ["app:warp-pomodoro"]
+      "requires": []
     }
   },
   "local_sources": {
@@ -149,7 +153,9 @@ is never rewritten or guessed around.
   `local-plugin` (`folder`). `channel` and `suite` install either kind;
   `local-build` only apps; `local-plugin` only plugins. `plugin:pomodoro` is the
   first-party id and never has a `local-plugin` source; a local plugin manifest
-  also cannot claim the reserved `pomodoro` id.
+  also cannot claim the reserved `pomodoro` id, and any local plugin manifest
+  declaring a native `library` is rejected (native plugins install only from a
+  channel or suite bundle).
 - `local_sources` is keyed by canonical id and retains the reinstallable local
   source after an installed record is removed; it holds `local-build` and
   `local-plugin` entries only. A local record must have a matching
@@ -239,10 +245,10 @@ to a tombstone.
     "pomodoro": {
       "linux-x64": {
         "name": "Pomodoro",
-        "version": "1.0.0",
-        "requires": ["app:warp-pomodoro"],
+        "version": "2.0.0",
+        "requires": [],
         "format": "tar.gz",
-        "archive": "pomodoro-1.0.0-linux.tar.gz",
+        "archive": "pomodoro-2.0.0-linux.tar.gz",
         "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         "size": 1234,
         "tag": "artifacts/plugins/pomodoro/linux-x64/0000000000000000000000000000000000000000000000000000000000000000",
@@ -270,7 +276,9 @@ to a tombstone.
 
 Entries also carry `fingerprint`, `commit`, optional `kit`, `source_available`,
 `display_name`, `gui_bin`/`bins` for apps and optional `executable` for a
-standalone plugin (package-relative; omitted for an app-backed plugin). App
+standalone process plugin (package-relative; omitted for an app-backed or
+native library plugin, whose payload carries `plugin.json` and the library at
+its manifest path). The channel entry schema is unchanged by native plugins. App
 artifacts are tagged `artifacts/<app>/<platform>/<sha256hex>`; plugin artifacts
 use a separate namespace, `artifacts/plugins/<plugin>/<platform>/<sha256hex>`,
 so an app and a plugin never collide. Each package retains its newest three
@@ -311,7 +319,11 @@ without this file is a legacy bundle.
 validates the same rules without linking Station's core crate.
 Fields: `id` (lowercase slug, at most 40 characters), `name`, `version`,
 optional `description`, optional `window` (boolean, default false), `requires`
-and optional `executable` keyed `linux`/`windows`.
+and one runtime source:
+
+- `executable` keyed `linux`/`windows` for a process plugin;
+- `library` keyed `linux`/`windows` plus `abi_version` for a native plugin;
+- neither runtime file for an app-backed package.
 
 - `requires` is an array of canonical `app:`/`plugin:` ids; no self-reference and
   no duplicates. The Installer rejects dependency cycles at publish and install
@@ -320,11 +332,20 @@ and optional `executable` keyed `linux`/`windows`.
   current platform's entry required when the map is declared, and the declared
   file present in the package (and executable on Unix). Linux and Windows entries
   can coexist in one manifest.
-- `executable` absent requires a non-empty `requires`: the package is
-  **app-backed** and its runtime comes from Station's built-in adapter. The
-  first-party `plugin:pomodoro` package (`plugins/pomodoro/plugin.json`) is
-  app-backed and declares `requires: ["app:warp-pomodoro"]`. A manifest may
-  declare both an executable and `requires`.
+- `library` and `executable` are mutually exclusive. `library` is an object
+  keyed `linux`/`windows` with relative paths inside the package; the current
+  platform's entry is required. `abi_version` is required with `library`, only
+  `1` is accepted, and `window: true` is rejected for native plugins. In an
+  installed package the current platform's library must be a regular file
+  inside the package (resolved symlinks included); Unix execute bits are not
+  required. Native `requires` may be empty, and the payload contains only
+  `plugin.json` and the current platform's library.
+- `executable` and `library` both absent requires a non-empty `requires`: the
+  legacy **app-backed** form. Station registers no built-in adapters, so such a
+  package is visible but cannot be enabled. The first-party `plugin:pomodoro`
+  package (`plugins/pomodoro` inside the Station checkout) is a native plugin
+  with `library`, `abi_version: 1` and an empty `requires` list. A process
+  manifest may declare both an executable and `requires`.
 - Unknown fields are ignored for forward compatibility; the schema version stays
   1.
 
@@ -411,10 +432,11 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
 - `pomodoro`: `enable_pomodoro` (true; legacy compatibility fallback). Pomodoro
   is activated through the installed first-party `plugin:pomodoro` package in
   Settings → Plugins when `plugins.enabled.pomodoro` is present; otherwise this
-  legacy value (default true) applies. The section routes the rail page and
-  launch; the executable path comes from `~/.warp/apps.json`, and the timer's
-  own durations, long-break cycle, auto-start and notification settings live in
-  `~/.warp/pomodoro/settings.json`.
+  legacy value (default true) applies. The rail page is the generic native
+  plugin screen; the timer's durations, long-break cycle, auto-start,
+  notification and sound settings live in
+  `~/.warp/station/plugin-data/pomodoro/settings.json`, not in Station settings
+  or `~/.warp/apps.json`.
 - `general`: `start_minimized` (false), `start_at_boot` (false),
   `notes_store_path` (""), `show_tooltips` (true), `text_size` (null),
   `reduce_motion` (false).
@@ -523,39 +545,36 @@ harness entries stay on disk but out of the pickers.
 `notes_scope`, `window_box`. The note paths are relative to the notes store
 root; `recent` is newest-first, `pinned` is the quick-open/tree pin list, and
 `store_path` is the standalone launch's chosen store (`--store` wins).
-`window_box` is `null` or `{x, y, w, h}` in window pixels (the shape
-warp-pomodoro's `bounds_*` uses): a side under 640×480 is dropped on load —
+`window_box` is `null` or `{x, y, w, h}` in window pixels (the family
+window-box shape): a side under 640×480 is dropped on load —
 the same floor is the live window's `window_min_size` — a side above 16384 is
 clamped, and a box no display still overlaps opens centred at 1500×960
 instead. Every window samples its own rect on the store poll and writes it
 only when it moved, so two windows sharing the file are last-writer-wins.
 
-## warp-pomodoro settings
+## Pomodoro plugin data
 
-`schema_version`, `work_minutes` (25), `short_break_minutes` (5),
-`long_break_minutes` (15), `long_break_every` (4, clamped to 1..=12),
-`auto_start_breaks` (true), `auto_start_work` (false),
-`desktop_notifications` (true), `sound_enabled` (true), `sound_volume` (70;
-percent of the recorded amplitude, 0 = silent, clamped to 0..=100),
-`sound_path` (""; a WAV/OGG outside the app folder, empty = the bundled
-chime), `window_mode`
-(`full` default / `mini`), `always_on_top` (true; the mini card's pin),
-`bounds_full` / `bounds_mini` (null, or `{x, y, w, h}` in window pixels,
-clamped to at least 260×88 and dropped when the box is broken; the mini box
-is also dropped above 720×420, so a compositor-reported tiled size cannot
-become the card's box), `reduce_motion` (false; the ring draws no bloom and no
-pulse, and its words stay). Durations are whole minutes, 1..=1440 (a whole day
-is the ceiling). The app clamps on load so a hand-edited file never produces a
-zero-length phase or an unusable window. `window_mode`, the boxes and
-`reduce_motion` are UI state kept in the app's own versioned settings; the door
-and the `state.json` snapshot carry none of it.
+`~/.warp/station/plugin-data/pomodoro/` belongs to the first-party native
+`plugin:pomodoro` package. Station creates the directory and passes it to the
+plugin as `data_dir`; the plugin owns the file formats and the Installer never
+removes the directory on update, `packages off` or uninstall.
 
-## warp-pomodoro history
+- `settings.json`: `work_minutes` (25), `short_break_minutes` (5),
+  `long_break_minutes` (15), `long_break_every` (4, 1..=12),
+  `auto_start_breaks` (true), `auto_start_work` (false),
+  `desktop_notifications` (true) and `sound_enabled` (true). Durations are
+  whole minutes in 1..=1440. Custom sound path/volume, window mode,
+  always-on-top, window bounds, reduce-motion, ring animation and History
+  filters are gone.
+- `history.json`: completed Focus sessions, capped at the last 500, used for
+  Today and Last 7 days.
+- `state.json`: live phase/remaining/cycle/running/local-date session state,
+  written on state edges and clean `shutdown` (not on ordinary ticks).
 
-`schema_version`, `sessions[]`: `kind` (`work`/`short_break`/`long_break`),
-`started_at`, `ended_at` (RFC 3339 local) and `seconds`. Only completed work
-sessions are stored; the list is capped at the last 500. The seven-day counts
-in the station page come from `state.json`, never from parsing this file.
+`~/.warp/station/plugin-cache/pomodoro/` is Station's private copy of the
+installed library used for loading; it is disposable and swept on shutdown and
+startup. The retired `~/.warp/pomodoro/` files are not read, migrated, written
+or deleted by the plugin or Station.
 
 ## warp-scribe settings
 
@@ -586,16 +605,6 @@ text and metadata; `recordings/` holds only transient failed-take WAVs and is
 not user settings. Warp Scribe never reads or imports the old
 `omarchy-scribe` config/key/history/language files (owner decision,
 2026-12-16); old files are not read.
-
-## warp-station Pomodoro snapshot
-
-`~/.warp/pomodoro/state.json` is the app's live snapshot and Warp Station's
-fallback when the door is down. `schema_version`, `phase`
-(`work`/`short_break`/`long_break`), `running`, `remaining_seconds`,
-`phase_seconds`, `long_break_every`, `completed_in_cycle`, `today_work`,
-`week_work`, `updated_at` (RFC 3339) and `version`. Disposable by design: a
-missing or stale file reads as "app not running"; deleting it loses no state
-the app cannot rebuild from its settings and history.
 
 ## Shared `ui.json`
 

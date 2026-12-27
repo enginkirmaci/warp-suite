@@ -1764,6 +1764,15 @@ fn validate_bundle_plugin_package(
     } else {
         "linux"
     };
+    if let Some(library) = manifest.library_for(platform_key) {
+        let expected = format!("plugins/{id}/{}", plugins::normalize_manifest_path(library));
+        if !package.files.iter().any(|file| file == &expected) {
+            bail!(
+                "plugin package `{}` library in the package index does not match its manifest",
+                package.id
+            );
+        }
+    }
     let declared = manifest.executable_for(platform_key).map(|relative| {
         format!(
             "plugins/{id}/{}",
@@ -2412,7 +2421,6 @@ fn bundle_display_name(app: &str) -> String {
         "warp-agent" => Some("Warp Agent"),
         "warp-flow" => Some("Warp Flow"),
         "warp-notes" => Some("Warp Notes"),
-        "warp-pomodoro" => Some("Warp Pomodoro"),
         "warp-snapit" => Some("Warp SnapIt"),
         "warp-scribe" => Some("Warp Scribe"),
         _ => None,

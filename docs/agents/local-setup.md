@@ -43,7 +43,6 @@ Two rules follow from the shared cache:
 ├── warp-agent/
 ├── warp-flow/
 ├── warp-notes/
-├── warp-pomodoro/
 ├── warp-scribe/
 └── warp-snapit/
 ```
@@ -85,7 +84,6 @@ gh repo clone enginkirmaci/warp-station
 gh repo clone enginkirmaci/warp-agent
 gh repo clone enginkirmaci/warp-flow
 gh repo clone enginkirmaci/warp-notes
-gh repo clone enginkirmaci/warp-pomodoro
 gh repo clone enginkirmaci/warp-scribe
 gh repo clone enginkirmaci/warp-snapit
 
@@ -99,7 +97,7 @@ warp-installer setup
 
 # 3. install the version hook in this repo and in each app repo
 python3 scripts/meta/version.py install-hooks
-for app in warp-station warp-agent warp-flow warp-notes warp-pomodoro warp-scribe warp-snapit; do
+for app in warp-station warp-agent warp-flow warp-notes warp-scribe warp-snapit; do
   (cd "../$app" && python3 scripts/version.py install-hooks)
 done
 
@@ -112,10 +110,11 @@ cargo metadata --no-deps --format-version 1 |
 repository-pinned plugin entries), points each app's `target/` at the shared
 cache, checks Git and the pinned Rust toolchain, and writes the app's
 `.cargo/config.toml`; the older manual link commands are gone. The first-party
-`plugins/pomodoro` package is tracked in this repository; `.gitignore` ignores
-other `plugins/*` checkouts, just like `apps/*`. Step 4 must list
+`plugin:pomodoro` package is app-sourced from the Station checkout's
+`plugins/pomodoro` directory, so it needs no separate Pomodoro checkout;
+`.gitignore` ignores `plugins/*` checkouts, just like `apps/*`. Step 4 must list
 `warp-station`, `warp-station-core`, `warp-agent`,
-`warp-flow`, `warp-notes`, `warp-pomodoro`, `warp-scribe`, `warp-scribe-core`,
+`warp-flow`, `warp-notes`, `warp-scribe`, `warp-scribe-core`,
 `warp-snapit` and the seven `warpui-kit-*` crates.
 
 ## Daily commands

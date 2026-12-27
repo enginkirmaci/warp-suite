@@ -388,7 +388,7 @@ mod tests {
         executable(&root.join("warp-agent"));
         executable(&root.join("bin/warp-flow"));
         executable(&root.join("apps/warp-notes/warp-notes"));
-        executable(&root.join("warp-pomodoro/warp-pomodoro"));
+        executable(&root.join("warp-scribe/warp-scribe"));
 
         let found = scan_bundle(root);
         assert_eq!(found.get("warp-agent"), Some(&root.join("warp-agent")));
@@ -398,8 +398,8 @@ mod tests {
             Some(&root.join("apps/warp-notes/warp-notes"))
         );
         assert_eq!(
-            found.get("warp-pomodoro"),
-            Some(&root.join("warp-pomodoro/warp-pomodoro"))
+            found.get("warp-scribe"),
+            Some(&root.join("warp-scribe/warp-scribe"))
         );
         assert!(!found.contains_key("warp-station"));
     }

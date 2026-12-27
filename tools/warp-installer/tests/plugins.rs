@@ -112,6 +112,71 @@ fn app_backed_manifest(id: &str, requires: &[&str]) -> Value {
     })
 }
 
+fn fixture_crate_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_plugin")
+}
+
+fn native_library_path(platform: &str) -> &'static str {
+    if platform == "windows" {
+        "lib/fixture_native_plugin.dll"
+    } else {
+        "lib/libfixture_native_plugin.so"
+    }
+}
+
+fn current_library_path() -> &'static str {
+    native_library_path(platform_key())
+}
+
+fn other_platform() -> &'static str {
+    if cfg!(windows) {
+        "linux-x64"
+    } else {
+        "windows-x64"
+    }
+}
+
+fn other_platform_key() -> &'static str {
+    if cfg!(windows) { "linux" } else { "windows" }
+}
+
+fn native_library_json() -> Value {
+    json!({
+        "linux": native_library_path("linux"),
+        "windows": native_library_path("windows"),
+    })
+}
+
+fn native_manifest(id: &str, version: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "id": id,
+        "name": "Native Demo",
+        "description": "Native plugin test fixture",
+        "version": version,
+        "requires": [],
+        "library": native_library_json(),
+        "abi_version": 1,
+    })
+}
+
+fn write_native_crate(dir: &Path) {
+    for relative in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+        let source = fixture_crate_dir().join(relative);
+        let body = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("read {}: {error}", source.display()));
+        write(&dir.join(relative), &body);
+    }
+}
+
+fn write_native_plugin_source(dir: &Path, id: &str, version: &str) {
+    write_native_crate(dir);
+    write(
+        &dir.join("plugin.json"),
+        &native_manifest(id, version).to_string(),
+    );
+}
+
 fn executable_json(platform: &str, path: &str) -> Value {
     let mut executable = serde_json::Map::new();
     executable.insert(platform.to_string(), json!(path));
@@ -176,33 +241,33 @@ fn suite_config_accepts_plugins_beside_apps_and_keeps_app_only_files_compatible(
         &root.join("suite.toml"),
         concat!(
             "[suite]\nversion = \"0.2.0\"\n",
-            "[apps.warp-pomodoro]\nrepo = \"enginkirmaci/warp-pomodoro\"\ntag = \"v0.2.50\"\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[apps.base]\nrepo = \"enginkirmaci/base\"\ntag = \"v0.2.50\"\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         ),
     );
     write(
-        &root.join("apps/warp-pomodoro/app.toml"),
-        "[app]\npackage = \"warp-pomodoro\"\n",
+        &root.join("apps/base/app.toml"),
+        "[app]\npackage = \"base\"\n",
     );
     write(
-        &root.join("apps/warp-pomodoro/version.toml"),
+        &root.join("apps/base/version.toml"),
         "version = \"0.2.50\"\n",
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
 
     let suite = Suite::load(&root).expect("load suite");
     assert_eq!(suite.apps.len(), 1);
     let pin = suite.config.plugins.get("pomodoro").expect("plugin entry");
     assert_eq!(pin.path.as_deref(), Some("plugins/pomodoro"));
-    assert_eq!(pin.requires, vec![package_id("app:warp-pomodoro")]);
+    assert_eq!(pin.requires, vec![package_id("app:base")]);
     let loaded = plugins::suite_plugins(&suite).expect("load plugins");
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].entry, "pomodoro");
     assert_eq!(loaded[0].id, package_id("plugin:pomodoro"));
-    assert_eq!(loaded[0].requires, vec![package_id("app:warp-pomodoro")]);
+    assert_eq!(loaded[0].requires, vec![package_id("app:base")]);
 
     let app_only = tmp.path().join("app-only");
     write(&app_only.join("Cargo.toml"), "[workspace]\n");
@@ -215,55 +280,40 @@ fn suite_config_accepts_plugins_beside_apps_and_keeps_app_only_files_compatible(
 }
 
 #[test]
-fn first_party_pomodoro_is_a_configured_app_backed_plugin() {
+fn first_party_pomodoro_is_an_app_sourced_native_plugin() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let suite = Suite::load(&root).expect("load warp-suite");
+    assert!(
+        !suite.config.apps.contains_key("warp-pomodoro"),
+        "the retired warp-pomodoro app pin must be gone"
+    );
     let pin = suite
         .config
         .plugins
         .get("pomodoro")
         .expect("pomodoro plugin entry in suite.toml");
+    assert_eq!(pin.app.as_deref(), Some("warp-station"));
     assert_eq!(pin.path.as_deref(), Some("plugins/pomodoro"));
     assert!(pin.repo.is_none());
-    assert_eq!(pin.requires, vec![package_id("app:warp-pomodoro")]);
-
-    let loaded = plugins::suite_plugins(&suite).expect("load suite plugins");
-    let pomodoro = loaded
-        .iter()
-        .find(|plugin| plugin.id == package_id("plugin:pomodoro"))
-        .expect("plugin:pomodoro");
-    assert_eq!(pomodoro.manifest.id, "pomodoro");
-    assert_eq!(pomodoro.manifest.name, "Pomodoro");
-    assert_eq!(pomodoro.manifest.version, "1.0.0");
-    assert_eq!(
-        pomodoro.manifest.requires,
-        vec![package_id("app:warp-pomodoro")]
-    );
-    assert!(pomodoro.manifest.executable.is_empty());
-    assert!(pomodoro.manifest.window);
-    assert!(root.join("plugins/pomodoro/plugin.json").is_file());
-    let in_place = PluginManifest::from_package(&root.join("plugins/pomodoro"))
-        .expect("first-party plugin.json validates");
-    assert_eq!(in_place, pomodoro.manifest);
+    assert!(pin.requires.is_empty());
 }
 
 #[test]
 fn manifest_accepts_app_backed_standalone_and_first_party_pomodoro() {
-    let app_backed =
-        PluginManifest::parse(&app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string())
-            .expect("app-backed manifest");
+    let app_backed = PluginManifest::parse(&app_backed_manifest("demo", &["app:base"]).to_string())
+        .expect("app-backed manifest");
     assert_eq!(app_backed.schema_version, 1);
     assert_eq!(app_backed.id, "demo");
     assert_eq!(app_backed.name, "Pomodoro");
     assert_eq!(app_backed.description, "Focus timer");
     assert_eq!(app_backed.version, "1.0.0");
     assert!(app_backed.executable.is_empty());
-    assert_eq!(app_backed.requires, vec![package_id("app:warp-pomodoro")]);
+    assert_eq!(app_backed.requires, vec![package_id("app:base")]);
     assert!(app_backed.window);
     assert_eq!(app_backed.package_id(), package_id("plugin:demo"));
 
     let pomodoro =
-        PluginManifest::parse(&app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string())
+        PluginManifest::parse(&app_backed_manifest("pomodoro", &["app:base"]).to_string())
             .expect("first-party pomodoro manifest");
     assert_eq!(pomodoro.package_id(), package_id("plugin:pomodoro"));
 
@@ -279,23 +329,20 @@ fn manifest_accepts_app_backed_standalone_and_first_party_pomodoro() {
     assert!(!standalone.window);
     assert_eq!(standalone.description, "");
 
-    let mut both = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut both = app_backed_manifest("demo", &["app:base"]);
     both["executable"] = json!({"linux": "bin/demo", "windows": "demo.exe"});
     let both = PluginManifest::parse(&both.to_string()).expect("executable and requires");
-    assert_eq!(both.requires, vec![package_id("app:warp-pomodoro")]);
+    assert_eq!(both.requires, vec![package_id("app:base")]);
     assert!(!both.executable.is_empty());
 
     let mut extra = app_backed_manifest("demo", &["plugin:pomodoro"]);
-    extra["requires"] = json!(["app:warp-pomodoro", "plugin:pomodoro"]);
+    extra["requires"] = json!(["app:base", "plugin:pomodoro"]);
     extra["future_field"] = json!({"anything": [1, 2, 3]});
     extra["window"] = json!(false);
     let extra = PluginManifest::parse(&extra.to_string()).expect("unknown fields ignored");
     assert_eq!(
         extra.requires,
-        vec![
-            package_id("app:warp-pomodoro"),
-            package_id("plugin:pomodoro")
-        ]
+        vec![package_id("app:base"), package_id("plugin:pomodoro")]
     );
     assert!(!extra.window);
 }
@@ -305,15 +352,12 @@ fn manifest_matches_the_task_6_validation_rules() {
     let current = platform_key();
     let other = if cfg!(windows) { "linux" } else { "windows" };
 
-    let mut schema = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut schema = app_backed_manifest("demo", &["app:base"]);
     schema["schema_version"] = json!(2);
     invalid_manifest(schema, "schema_version 2 is not supported");
 
     invalid_manifest(
-        without(
-            app_backed_manifest("demo", &["app:warp-pomodoro"]),
-            "schema_version",
-        ),
+        without(app_backed_manifest("demo", &["app:base"]), "schema_version"),
         "missing schema_version",
     );
 
@@ -326,44 +370,41 @@ fn manifest_matches_the_task_6_validation_rules() {
         "bad--id",
         long_id.as_str(),
     ] {
-        let mut value = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+        let mut value = app_backed_manifest("demo", &["app:base"]);
         value["id"] = json!(id);
         invalid_manifest(value, "plugin id must be a lowercase slug");
     }
     for id in ["", "   "] {
-        let mut value = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+        let mut value = app_backed_manifest("demo", &["app:base"]);
         value["id"] = json!(id);
         invalid_manifest(value, "plugin id");
     }
 
     invalid_manifest(
-        without(app_backed_manifest("demo", &["app:warp-pomodoro"]), "name"),
+        without(app_backed_manifest("demo", &["app:base"]), "name"),
         "plugin name is required",
     );
-    let mut blank_name = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut blank_name = app_backed_manifest("demo", &["app:base"]);
     blank_name["name"] = json!("  ");
     invalid_manifest(blank_name, "plugin name is required");
     invalid_manifest(
-        without(
-            app_backed_manifest("demo", &["app:warp-pomodoro"]),
-            "version",
-        ),
+        without(app_backed_manifest("demo", &["app:base"]), "version"),
         "plugin version is required",
     );
-    let mut blank_version = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut blank_version = app_backed_manifest("demo", &["app:base"]);
     blank_version["version"] = json!("");
     invalid_manifest(blank_version, "plugin version is required");
 
-    let mut wrong_kind = app_backed_manifest("demo", &["other:warp-pomodoro"]);
-    wrong_kind["requires"] = json!(["other:warp-pomodoro"]);
+    let mut wrong_kind = app_backed_manifest("demo", &["other:base"]);
+    wrong_kind["requires"] = json!(["other:base"]);
     invalid_manifest(wrong_kind, "invalid package id");
 
-    let mut malformed = app_backed_manifest("demo", &["app:warp-pomodoro"]);
-    malformed["requires"] = json!(["warp-pomodoro"]);
+    let mut malformed = app_backed_manifest("demo", &["app:base"]);
+    malformed["requires"] = json!(["base"]);
     invalid_manifest(malformed, "invalid package id");
 
-    let mut duplicate = app_backed_manifest("demo", &["app:warp-pomodoro"]);
-    duplicate["requires"] = json!(["app:warp-pomodoro", "app:warp-pomodoro"]);
+    let mut duplicate = app_backed_manifest("demo", &["app:base"]);
+    duplicate["requires"] = json!(["app:base", "app:base"]);
     invalid_manifest(duplicate, "more than once");
 
     let mut self_plugin = app_backed_manifest("pomodoro", &["plugin:pomodoro"]);
@@ -396,13 +437,13 @@ fn manifest_matches_the_task_6_validation_rules() {
     empty_path["executable"] = executable_json(current, "  ");
     invalid_manifest(empty_path, "must not be empty");
 
-    let mut wrong_type = app_backed_manifest("demo", &["app:warp-pomodoro"]);
-    wrong_type["requires"] = json!("app:warp-pomodoro");
+    let mut wrong_type = app_backed_manifest("demo", &["app:base"]);
+    wrong_type["requires"] = json!("app:base");
     invalid_manifest(wrong_type, "invalid plugin.json");
-    let mut wrong_window = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut wrong_window = app_backed_manifest("demo", &["app:base"]);
     wrong_window["window"] = json!("yes");
     invalid_manifest(wrong_window, "invalid plugin.json");
-    let mut wrong_executable = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut wrong_executable = app_backed_manifest("demo", &["app:base"]);
     wrong_executable["executable"] = json!(["bin/demo"]);
     invalid_manifest(wrong_executable, "invalid plugin.json");
 }
@@ -414,8 +455,8 @@ fn manifest_accepts_pomodoro_as_a_requirement_but_rejects_self_reference() {
             .expect("plugin:pomodoro requirement");
     assert_eq!(requirement.requires, vec![package_id("plugin:pomodoro")]);
 
-    let mut reserved = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
-    reserved["requires"] = json!(["app:warp-pomodoro", "plugin:pomodoro"]);
+    let mut reserved = app_backed_manifest("pomodoro", &["app:base"]);
+    reserved["requires"] = json!(["app:base", "plugin:pomodoro"]);
     invalid_manifest(reserved, "which is the plugin itself");
 }
 
@@ -491,6 +532,694 @@ fn package_validation_rejects_an_executable_symlink_outside_the_package() {
     let error = PluginManifest::from_package(&dir).expect_err("escaping symlink");
     assert!(
         format!("{error:#}").contains("resolves outside the package"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn manifest_accepts_native_library_with_abi_version_and_unknown_fields() {
+    let mut value = native_manifest("native-demo", "2.0.0");
+    value["future_field"] = json!({"anything": [1, 2, 3]});
+    value["requires"] = json!(["app:base", "plugin:pomodoro"]);
+    let manifest = PluginManifest::parse(&value.to_string()).expect("native manifest");
+    assert!(manifest.is_native());
+    assert_eq!(manifest.abi_version, Some(1));
+    assert_eq!(
+        manifest.library_for("linux"),
+        Some(native_library_path("linux"))
+    );
+    assert_eq!(
+        manifest.library_for("windows"),
+        Some(native_library_path("windows"))
+    );
+    assert!(manifest.executable.is_empty());
+    assert!(!manifest.window);
+    assert_eq!(
+        manifest.requires,
+        vec![package_id("app:base"), package_id("plugin:pomodoro")]
+    );
+
+    // A library-only manifest with empty requires is self-contained.
+    let standalone = PluginManifest::parse(&native_manifest("native-demo", "2.0.0").to_string())
+        .expect("self-contained native manifest");
+    assert!(standalone.requires.is_empty());
+    assert_eq!(standalone.package_id(), package_id("plugin:native-demo"));
+}
+
+#[test]
+fn manifest_rejects_invalid_native_runtime_combinations() {
+    let current = platform_key();
+    let other = if cfg!(windows) { "linux" } else { "windows" };
+
+    let mut both = native_manifest("native-demo", "1.0.0");
+    both["executable"] = executable_json(current, "bin/demo");
+    invalid_manifest(both, "both executable and library");
+
+    invalid_manifest(
+        without(native_manifest("native-demo", "1.0.0"), "abi_version"),
+        "library without abi_version",
+    );
+
+    let mut wrong_abi = native_manifest("native-demo", "1.0.0");
+    wrong_abi["abi_version"] = json!(2);
+    invalid_manifest(wrong_abi, "abi_version 2 is not supported");
+
+    let mut abi_with_executable = app_backed_manifest("demo", &[]);
+    abi_with_executable["executable"] = executable_json(current, "bin/demo");
+    abi_with_executable["abi_version"] = json!(1);
+    invalid_manifest(abi_with_executable, "abi_version without library");
+
+    let mut abi_without_runtime = app_backed_manifest("demo", &["app:base"]);
+    abi_without_runtime["abi_version"] = json!(1);
+    invalid_manifest(abi_without_runtime, "abi_version without library");
+
+    let mut window = native_manifest("native-demo", "1.0.0");
+    window["window"] = json!(true);
+    invalid_manifest(window, "window: true is not allowed");
+
+    let mut missing_current = native_manifest("native-demo", "1.0.0");
+    missing_current["library"] = json!({other: native_library_path(other)});
+    invalid_manifest(missing_current, &format!("has no library for {current}"));
+
+    let mut empty = native_manifest("native-demo", "1.0.0");
+    empty["library"] = json!({});
+    invalid_manifest(empty, &format!("has no library for {current}"));
+
+    for path in [
+        "/lib/libdemo.so",
+        "../libdemo.so",
+        "lib/../../libdemo.so",
+        "C:\\libdemo.dll",
+        "\\\\server\\share\\libdemo.dll",
+    ] {
+        let mut unsafe_path = native_manifest("native-demo", "1.0.0");
+        unsafe_path["library"] = executable_json(current, path);
+        invalid_manifest(unsafe_path, "must stay inside the package");
+    }
+
+    let mut empty_path = native_manifest("native-demo", "1.0.0");
+    empty_path["library"] = executable_json(current, "  ");
+    invalid_manifest(empty_path, "must not be empty");
+
+    let mut wrong_type = native_manifest("native-demo", "1.0.0");
+    wrong_type["library"] = json!(["lib/libdemo.so"]);
+    invalid_manifest(wrong_type, "invalid plugin.json");
+
+    let mut wrong_abi_type = native_manifest("native-demo", "1.0.0");
+    wrong_abi_type["abi_version"] = json!("1");
+    invalid_manifest(wrong_abi_type, "invalid plugin.json");
+}
+
+#[test]
+fn package_validation_checks_the_current_platform_library_on_disk() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("native-demo");
+    write(
+        &dir.join("plugin.json"),
+        &native_manifest("native-demo", "1.0.0").to_string(),
+    );
+
+    // A build source may omit the library until the native build produces it.
+    let source = PluginManifest::from_source_package(&dir).expect("native source manifest");
+    assert!(source.is_native());
+    let error = PluginManifest::from_package(&dir).expect_err("library is missing");
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+    let error = source
+        .library_path(&dir)
+        .expect_err("library resolution is missing");
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+
+    write(&dir.join(current_library_path()), "compiled library");
+    let manifest = PluginManifest::from_package(&dir).expect("valid installed native package");
+    let resolved = manifest.library_path(&dir).expect("resolve library");
+    assert_eq!(
+        resolved,
+        dir.join(current_library_path())
+            .canonicalize()
+            .expect("canonical library")
+    );
+    assert_eq!(
+        manifest.library_path(&dir).expect("resolve library"),
+        resolved
+    );
+
+    // The library must stay a regular file; Unix execute bits are not needed.
+    fs::remove_file(dir.join(current_library_path())).expect("remove library");
+    fs::create_dir_all(dir.join(current_library_path())).expect("directory at library path");
+    let error = PluginManifest::from_package(&dir).expect_err("library is a directory");
+    assert!(format!("{error:#}").contains("is not a file"), "{error:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn package_validation_rejects_a_library_symlink_outside_the_package() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("native-demo");
+    let outside = tmp.path().join("outside.so");
+    write(&outside, "outside library");
+    write(
+        &dir.join("plugin.json"),
+        &native_manifest("native-demo", "1.0.0").to_string(),
+    );
+    let library = dir.join(current_library_path());
+    fs::create_dir_all(library.parent().expect("library parent")).expect("mkdir");
+    std::os::unix::fs::symlink(&outside, &library).expect("symlink");
+    let error = PluginManifest::from_package(&dir).expect_err("escaping library symlink");
+    assert!(
+        format!("{error:#}").contains("resolves outside the package"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn suite_resolves_an_app_sourced_plugin_without_a_separate_checkout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+        ),
+    );
+    let app = root.join("apps/base");
+    write(&app.join("app.toml"), "[app]\npackage = \"base\"\n");
+    write(&app.join("version.toml"), "version = \"0.1.0\"\n");
+    let package = app.join("plugins/native-demo");
+    write_native_plugin_source(&package, "native-demo", "0.1.0");
+    assert!(
+        !package.join(current_library_path()).exists(),
+        "the source tree does not need a prebuilt library"
+    );
+
+    let suite = Suite::load(&root).expect("load suite");
+    let loaded = plugins::suite_plugins(&suite).expect("load app-sourced plugin");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, package_id("plugin:native-demo"));
+    assert_eq!(loaded[0].manifest.version, "0.1.0");
+    assert!(loaded[0].manifest.is_native());
+    assert_eq!(loaded[0].manifest.abi_version, Some(1));
+    match &loaded[0].source {
+        PluginSource::App {
+            app,
+            checkout,
+            path,
+        } => {
+            assert_eq!(app, "base");
+            assert_eq!(checkout, &root.join("apps/base"));
+            assert_eq!(path, &package);
+        }
+        other => panic!("expected app source, got {other:?}"),
+    }
+    assert!(
+        plugins::repo_pins(&suite).expect("repo pins").is_empty(),
+        "an app-sourced plugin has no separate plugin checkout"
+    );
+    assert!(!root.join("plugins/native-demo").exists());
+}
+
+#[test]
+fn suite_rejects_invalid_app_plugin_sources() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let missing_checkout = tmp.path().join("missing-checkout");
+    write_suite(
+        &missing_checkout,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+        ),
+    );
+    let error = plugins::suite_plugins(&Suite::load(&missing_checkout).expect("load"))
+        .expect_err("missing app checkout");
+    let message = format!("{error:#}");
+    assert!(message.contains("app checkout"), "{message}");
+    assert!(message.contains("warp-installer setup"), "{message}");
+
+    let missing_package = tmp.path().join("missing-package");
+    write_suite(
+        &missing_package,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+        ),
+    );
+    write(
+        &missing_package.join("apps/base/app.toml"),
+        "[app]\npackage = \"base\"\n",
+    );
+    let error = plugins::suite_plugins(&Suite::load(&missing_package).expect("load"))
+        .expect_err("missing package directory");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("package directory is missing"),
+        "{message}"
+    );
+    assert!(message.contains("warp-installer setup"), "{message}");
+
+    let unknown_app = tmp.path().join("unknown-app");
+    write_suite(
+        &unknown_app,
+        "[plugins.native-demo]\napp = \"missing\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+    );
+    let error =
+        plugins::suite_plugins(&Suite::load(&unknown_app).expect("load")).expect_err("unknown app");
+    assert!(
+        format!("{error:#}").contains("names unknown app `missing`"),
+        "{error:#}"
+    );
+
+    let missing_path = tmp.path().join("missing-path");
+    write_suite(
+        &missing_path,
+        "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n\
+         [plugins.native-demo]\napp = \"base\"\nrequires = []\n",
+    );
+    let error = plugins::suite_plugins(&Suite::load(&missing_path).expect("load"))
+        .expect_err("app without path");
+    assert!(format!("{error:#}").contains("without `path`"), "{error:#}");
+
+    let both = tmp.path().join("both");
+    write_suite(
+        &both,
+        "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n\
+         [plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\n\
+         repo = \"example/native-demo\"\ntag = \"v0.1.0\"\nrequires = []\n",
+    );
+    let error =
+        plugins::suite_plugins(&Suite::load(&both).expect("load")).expect_err("app and repo");
+    assert!(
+        format!("{error:#}").contains("both `app` and `repo`"),
+        "{error:#}"
+    );
+
+    let tag = tmp.path().join("tag");
+    write_suite(
+        &tag,
+        "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n\
+         [plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\n\
+         tag = \"v0.1.0\"\nrequires = []\n",
+    );
+    let error = plugins::suite_plugins(&Suite::load(&tag).expect("load")).expect_err("app tag");
+    assert!(
+        format!("{error:#}").contains("sets `tag` without `repo`"),
+        "{error:#}"
+    );
+
+    for path in [
+        "../escape",
+        "/outside",
+        "C:\\outside",
+        "plugins/../../escape",
+    ] {
+        let escape = tmp.path().join(format!("escape-{}", path.len()));
+        write_suite(
+            &escape,
+            &format!(
+                "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n\
+                 [plugins.native-demo]\napp = \"base\"\npath = {path:?}\nrequires = []\n"
+            ),
+        );
+        let error = plugins::suite_plugins(&Suite::load(&escape).expect("load"))
+            .expect_err("escaping app path");
+        assert!(
+            format!("{error:#}").contains("must stay inside the app `base` checkout"),
+            "{error:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn suite_rejects_an_app_plugin_symlink_that_escapes_the_app_checkout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/linked\"\nrequires = []\n",
+        ),
+    );
+    write(
+        &root.join("apps/base/app.toml"),
+        "[app]\npackage = \"base\"\n",
+    );
+    let outside = tmp.path().join("outside-plugin");
+    write_native_plugin_source(&outside, "native-demo", "0.1.0");
+    fs::create_dir_all(root.join("apps/base/plugins")).expect("mkdir");
+    std::os::unix::fs::symlink(&outside, root.join("apps/base/plugins/linked")).expect("symlink");
+    let error =
+        plugins::suite_plugins(&Suite::load(&root).expect("load")).expect_err("escaping symlink");
+    assert!(
+        format!("{error:#}").contains("escapes the app `base` checkout"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn setup_links_the_app_checkout_without_a_separate_plugin_checkout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let source = tmp.path().join("Developments");
+    let root = source.join("warp-suite");
+    write_suite(
+        &root,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+        ),
+    );
+    let checkout = source.join("base");
+    write(&checkout.join("Cargo.toml"), "[workspace]\n");
+    write(&checkout.join("app.toml"), "[app]\npackage = \"base\"\n");
+    write_native_plugin_source(
+        &checkout.join("plugins/native-demo"),
+        "native-demo",
+        "0.1.0",
+    );
+
+    let output = run(
+        &home,
+        &[
+            "setup",
+            "--root",
+            root.to_str().expect("utf8 root"),
+            "--source",
+            source.to_str().expect("utf8 source"),
+        ],
+    );
+    let rendered = text(&output);
+    assert!(output.status.success(), "{rendered}");
+    assert!(rendered.contains("linked base"), "{rendered}");
+    assert!(root.join("apps/base").exists());
+    assert!(
+        !root.join("plugins").exists(),
+        "app-sourced plugins need no plugins/ checkout or link: {rendered}"
+    );
+
+    let suite = Suite::load(&root).expect("load suite");
+    let loaded = plugins::suite_plugins(&suite).expect("load app-sourced plugin");
+    assert_eq!(loaded[0].id, package_id("plugin:native-demo"));
+}
+
+#[cfg(unix)]
+#[test]
+fn native_build_resolves_a_linked_app_checkout_outside_the_suite_workspace() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source = tmp.path().join("Developments");
+    let root = source.join("warp-suite");
+    write_suite(
+        &root,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+        ),
+    );
+    let checkout = source.join("base");
+    write(&checkout.join("app.toml"), "[app]\npackage = \"base\"\n");
+    let package = checkout.join("plugins/native-demo");
+    write_native_plugin_source(&package, "native-demo", "0.1.0");
+    // The real Station plugin crate is a plain Cargo package (no `[workspace]`)
+    // nested inside an app checkout. Linked at `apps/<app>`, its lexical path
+    // lies under the suite workspace; the Installer must resolve the checkout
+    // before invoking Cargo or Cargo rejects the package as a non-member.
+    let cargo_toml = package.join("Cargo.toml");
+    let text = fs::read_to_string(&cargo_toml).expect("read fixture Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        text.replace(
+            "\n# The fixture lives inside the warp-suite workspace tree; an empty [workspace]\n\
+             # makes it the independent package it stands in for.\n[workspace]\n",
+            "",
+        ),
+    )
+    .expect("write standalone Cargo.toml");
+    fs::create_dir_all(root.join("apps")).expect("mkdir apps");
+    std::os::unix::fs::symlink(&checkout, root.join("apps/base")).expect("app link");
+
+    let suite = Suite::load(&root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite).expect("load").remove(0);
+    let built = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: false,
+        },
+    )
+    .expect("build through the linked app checkout");
+    assert_eq!(built.id, package_id("plugin:native-demo"));
+    assert!(built.archive.is_file());
+    assert_eq!(built.library.as_deref(), Some(current_library_path()));
+}
+
+fn write_app_native_suite(root: &Path) {
+    write_suite(
+        root,
+        concat!(
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.1.0\"\n",
+            "[plugins.native-demo]\napp = \"base\"\npath = \"plugins/native-demo\"\nrequires = []\n",
+        ),
+    );
+    let app = root.join("apps/base");
+    write(&app.join("app.toml"), "[app]\npackage = \"base\"\n");
+    write(&app.join("version.toml"), "version = \"0.1.0\"\n");
+    write_native_plugin_source(&app.join("plugins/native-demo"), "native-demo", "0.1.0");
+}
+
+#[test]
+fn native_plugin_build_packages_only_manifest_and_library() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_app_native_suite(&root);
+    let app = root.join("apps/base");
+    git(&app, &["init", "--quiet", "-b", "main"]);
+    git(&app, &["config", "user.email", "test@example.com"]);
+    git(&app, &["config", "user.name", "Test"]);
+    git(&app, &["config", "commit.gpgsign", "false"]);
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "--quiet", "-m", "initial"]);
+    let package_dir = app.join("plugins/native-demo");
+    assert!(
+        !package_dir.join(current_library_path()).exists(),
+        "the source manifest does not need a prebuilt library"
+    );
+
+    let suite = Suite::load(&root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite)
+        .expect("load app-sourced plugin")
+        .remove(0);
+    let built = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: true,
+        },
+    )
+    .expect("build native plugin");
+    assert_eq!(built.id, package_id("plugin:native-demo"));
+    assert_eq!(built.entry, "native-demo");
+    assert_eq!(built.name, "Native Demo");
+    assert_eq!(built.version, "0.1.0");
+    assert_eq!(built.platform, host_platform());
+    assert!(built.requires.is_empty());
+    assert_eq!(built.executable, None);
+    assert_eq!(built.library.as_deref(), Some(current_library_path()));
+    assert!(!built.window);
+    assert_eq!(built.archive_name, archive_name("native-demo", "0.1.0"));
+    assert!(built.archive.is_file());
+    assert!(built.digest.starts_with("sha256:"));
+    assert!(built.size > 0);
+    assert_eq!(
+        built.archive,
+        build::plugin_archive_path(&root, &plugin, host_platform()).expect("archive path")
+    );
+    assert!(
+        root.join(".build/target/release")
+            .join(
+                Path::new(current_library_path())
+                    .file_name()
+                    .expect("file name")
+            )
+            .is_file(),
+        "the native build uses the suite's shared target directory"
+    );
+
+    let unpacked = tmp.path().join("unpacked-native");
+    let payload = extract_plugin_archive(&built.archive, &unpacked);
+    let mut files = support::walk_files(&payload, &[])
+        .expect("walk payload")
+        .iter()
+        .map(|file| file.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut expected = vec![
+        current_library_path().to_string(),
+        "plugin.json".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(files, expected);
+    for source_file in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+        assert!(
+            !payload.join(source_file).exists(),
+            "source file {source_file} must not be packaged"
+        );
+    }
+    let packaged = PluginManifest::from_package(&payload).expect("packaged manifest");
+    assert_eq!(packaged.id, "native-demo");
+    assert_eq!(packaged.abi_version, Some(1));
+    assert_eq!(
+        packaged.library_for(platform_key()),
+        Some(current_library_path())
+    );
+    assert_eq!(packaged, plugin.manifest);
+
+    // The native fingerprint covers the manifest, Cargo files and sources.
+    let source_file = package_dir.join("src/lib.rs");
+    let original_source = fs::read_to_string(&source_file).expect("read source");
+    let fingerprint = build::fingerprint_plugin(&plugin).expect("fingerprint");
+    assert!(!fingerprint.dirty);
+    fs::write(&source_file, "pub fn fixture_marker() -> u32 { 2 }\n").expect("write source");
+    let source_changed = build::fingerprint_plugin(&plugin).expect("fingerprint");
+    assert!(source_changed.dirty);
+    assert_ne!(source_changed.value, fingerprint.value);
+    fs::write(&source_file, &original_source).expect("restore source");
+
+    let cargo_toml = package_dir.join("Cargo.toml");
+    let original_cargo = fs::read_to_string(&cargo_toml).expect("read Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        format!("{original_cargo}\n# fingerprint input\n"),
+    )
+    .expect("write Cargo.toml");
+    let cargo_changed = build::fingerprint_plugin(&plugin).expect("fingerprint");
+    assert_ne!(cargo_changed.value, fingerprint.value);
+    fs::write(&cargo_toml, &original_cargo).expect("restore Cargo.toml");
+
+    let cargo_lock = package_dir.join("Cargo.lock");
+    let original_lock = fs::read_to_string(&cargo_lock).expect("read Cargo.lock");
+    fs::write(
+        &cargo_lock,
+        format!("{original_lock}\n# fingerprint input\n"),
+    )
+    .expect("write Cargo.lock");
+    let lock_changed = build::fingerprint_plugin(&plugin).expect("fingerprint");
+    assert_ne!(lock_changed.value, fingerprint.value);
+    fs::write(&cargo_lock, &original_lock).expect("restore Cargo.lock");
+
+    let manifest_path = package_dir.join("plugin.json");
+    let mut manifest = native_manifest("native-demo", "0.1.0");
+    manifest["description"] = json!("changed description");
+    fs::write(&manifest_path, manifest.to_string()).expect("write manifest");
+    let suite = Suite::load(&root).expect("load suite");
+    let loaded = plugins::suite_plugins(&suite).expect("load");
+    let manifest_changed =
+        build::fingerprint_plugin(loaded.first().expect("plugin")).expect("fingerprint");
+    assert_ne!(manifest_changed.value, fingerprint.value);
+    fs::write(
+        &manifest_path,
+        native_manifest("native-demo", "0.1.0").to_string(),
+    )
+    .expect("restore manifest");
+
+    // A dirty source blocks a reference build, matching process plugins.
+    let source_file = package_dir.join("src/lib.rs");
+    fs::write(&source_file, "pub fn fixture_marker() -> u32 { 3 }\n").expect("dirty source");
+    let suite = Suite::load(&root).expect("load suite");
+    let dirty = plugins::suite_plugins(&suite).expect("load").remove(0);
+    let dirty_fingerprint = build::fingerprint_plugin(&dirty).expect("fingerprint");
+    assert!(dirty_fingerprint.dirty);
+    let error = build::build_suite_plugin(
+        &suite,
+        &dirty,
+        &BuildOptions {
+            require_clean: true,
+        },
+    )
+    .expect_err("dirty reference build");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("uncommitted or untracked files"),
+        "{message}"
+    );
+    assert!(message.contains("plugin:native-demo"), "{message}");
+}
+
+#[test]
+fn native_plugin_build_rejects_bad_cargo_packages_and_library_names() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let wrong_name_root = tmp.path().join("wrong-name");
+    write_app_native_suite(&wrong_name_root);
+    let manifest = native_manifest("native-demo", "0.1.0");
+    let mut wrong_library = manifest;
+    wrong_library["library"] = json!({
+        "linux": "lib/wrong_name.so",
+        "windows": "lib/wrong_name.dll",
+    });
+    write(
+        &wrong_name_root.join("apps/base/plugins/native-demo/plugin.json"),
+        &wrong_library.to_string(),
+    );
+    let suite = Suite::load(&wrong_name_root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite).expect("load").remove(0);
+    let error = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: false,
+        },
+    )
+    .expect_err("library basename mismatch");
+    let message = format!("{error:#}");
+    assert!(message.contains("declares"), "{message}");
+    assert!(message.contains("builds"), "{message}");
+    assert!(message.contains("libfixture_native_plugin"), "{message}");
+
+    let no_cdylib_root = tmp.path().join("no-cdylib");
+    write_app_native_suite(&no_cdylib_root);
+    let cargo_toml = no_cdylib_root.join("apps/base/plugins/native-demo/Cargo.toml");
+    let text = fs::read_to_string(&cargo_toml).expect("read Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        text.replace(
+            "crate-type = [\"cdylib\", \"rlib\"]",
+            "crate-type = [\"rlib\"]",
+        ),
+    )
+    .expect("write rlib Cargo.toml");
+    let suite = Suite::load(&no_cdylib_root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite).expect("load").remove(0);
+    let error = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: false,
+        },
+    )
+    .expect_err("missing cdylib target");
+    assert!(
+        format!("{error:#}").contains("exactly one cdylib target"),
+        "{error:#}"
+    );
+
+    let no_cargo_root = tmp.path().join("no-cargo");
+    write_app_native_suite(&no_cargo_root);
+    let package = no_cargo_root.join("apps/base/plugins/native-demo");
+    fs::remove_file(package.join("Cargo.toml")).expect("remove Cargo.toml");
+    let suite = Suite::load(&no_cargo_root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite).expect("load").remove(0);
+    let error = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: false,
+        },
+    )
+    .expect_err("missing Cargo.toml");
+    assert!(
+        format!("{error:#}").contains("has no Cargo.toml"),
         "{error:#}"
     );
 }
@@ -603,11 +1332,11 @@ fn suite_rejects_self_duplicate_and_mismatched_requires_and_duplicate_plugin_ids
     let duplicate_pin = tmp.path().join("duplicate-pin");
     write_suite(
         &duplicate_pin,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\", \"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\", \"app:base\"]\n",
     );
     write(
         &duplicate_pin.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let error = plugins::suite_plugins(&Suite::load(&duplicate_pin).expect("load"))
         .expect_err("duplicate pin requirement");
@@ -620,7 +1349,7 @@ fn suite_rejects_self_duplicate_and_mismatched_requires_and_duplicate_plugin_ids
     );
     write(
         &self_pin.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let error = plugins::suite_plugins(&Suite::load(&self_pin).expect("load"))
         .expect_err("self pin requirement");
@@ -636,30 +1365,30 @@ fn suite_rejects_self_duplicate_and_mismatched_requires_and_duplicate_plugin_ids
     );
     write(
         &mismatch.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let error = plugins::suite_plugins(&Suite::load(&mismatch).expect("load"))
         .expect_err("requires mismatch");
     let message = format!("{error:#}");
     assert!(message.contains("do not match plugin.json"), "{message}");
     assert!(message.contains("app:warp-notes"), "{message}");
-    assert!(message.contains("app:warp-pomodoro"), "{message}");
+    assert!(message.contains("app:base"), "{message}");
 
     let duplicate_ids = tmp.path().join("duplicate-ids");
     write_suite(
         &duplicate_ids,
         concat!(
-            "[plugins.first]\npath = \"plugins/first\"\nrequires = [\"app:warp-pomodoro\"]\n",
-            "[plugins.second]\npath = \"plugins/second\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.first]\npath = \"plugins/first\"\nrequires = [\"app:base\"]\n",
+            "[plugins.second]\npath = \"plugins/second\"\nrequires = [\"app:base\"]\n",
         ),
     );
     write(
         &duplicate_ids.join("plugins/first/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     write(
         &duplicate_ids.join("plugins/second/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let error = plugins::suite_plugins(&Suite::load(&duplicate_ids).expect("load"))
         .expect_err("duplicate package id");
@@ -675,11 +1404,11 @@ fn plugin_selection_rejects_unknown_entries() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let suite = Suite::load(&root).expect("load suite");
     let loaded = plugins::suite_plugins(&suite).expect("load plugins");
@@ -701,11 +1430,11 @@ fn build_packages_an_app_backed_manifest_only_plugin() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let suite = Suite::load(&root).expect("load suite");
     let loaded = plugins::suite_plugins(&suite).expect("load plugins");
@@ -731,7 +1460,7 @@ fn build_packages_an_app_backed_manifest_only_plugin() {
     assert_eq!(built.name, "Pomodoro");
     assert_eq!(built.version, "1.0.0");
     assert_eq!(built.platform, host_platform());
-    assert_eq!(built.requires, vec![package_id("app:warp-pomodoro")]);
+    assert_eq!(built.requires, vec![package_id("app:base")]);
     assert_eq!(built.executable, None);
     assert!(built.window);
     assert_eq!(built.archive_name, expected_name);
@@ -759,7 +1488,7 @@ fn build_packages_an_app_backed_manifest_only_plugin() {
     assert_eq!(packaged.id, "pomodoro");
     assert_eq!(packaged.name, "Pomodoro");
     assert_eq!(packaged.version, "1.0.0");
-    assert_eq!(packaged.requires, vec![package_id("app:warp-pomodoro")]);
+    assert_eq!(packaged.requires, vec![package_id("app:base")]);
     assert!(packaged.executable.is_empty());
     assert!(packaged.window);
 }
@@ -838,11 +1567,11 @@ fn repo_pins_and_local_directories_resolve_to_their_package() {
     let repo_root = tmp.path().join("repo-suite");
     write_suite(
         &repo_root,
-        "[plugins.pomodoro]\nrepo = \"example/plugin-pomodoro\"\ntag = \"v0.1.0\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\nrepo = \"example/plugin-pomodoro\"\ntag = \"v0.1.0\"\nrequires = [\"app:base\"]\n",
     );
     write(
         &repo_root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let suite = Suite::load(&repo_root).expect("load repo suite");
     let loaded = plugins::suite_plugins(&suite).expect("load repo plugin");
@@ -869,12 +1598,12 @@ fn repo_pins_and_local_directories_resolve_to_their_package() {
     let local_package = tmp.path().join("local-plugin");
     write(
         &local_package.join("plugin.json"),
-        &app_backed_manifest("local", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("local", &["app:base"]).to_string(),
     );
     write_suite(
         &local_root,
         &format!(
-            "[plugins.local]\npath = {:?}\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.local]\npath = {:?}\nrequires = [\"app:base\"]\n",
             local_package.display().to_string()
         ),
     );
@@ -902,11 +1631,11 @@ fn plugin_fingerprint_is_content_based_and_only_covers_the_package() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     write(&root.join("plugins/pomodoro/extra.txt"), "one");
 
@@ -938,7 +1667,7 @@ fn plugin_fingerprint_is_content_based_and_only_covers_the_package() {
     assert_ne!(asset_changed.value, first.value);
 
     // A manifest change does.
-    let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    let mut manifest = app_backed_manifest("pomodoro", &["app:base"]);
     manifest["description"] = json!("changed description");
     write(
         &root.join("plugins/pomodoro/plugin.json"),
@@ -952,9 +1681,9 @@ fn plugin_fingerprint_is_content_based_and_only_covers_the_package() {
     // A suite requirement change does, once manifest and pin agree.
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\", \"app:warp-notes\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\", \"app:warp-notes\"]\n",
     );
-    manifest["requires"] = json!(["app:warp-pomodoro", "app:warp-notes"]);
+    manifest["requires"] = json!(["app:base", "app:warp-notes"]);
     write(
         &root.join("plugins/pomodoro/plugin.json"),
         &manifest.to_string(),
@@ -972,12 +1701,12 @@ fn build_refuses_a_dirty_plugin_checkout_for_reference_artifacts() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     let dir = root.join("plugins/pomodoro");
     write(
         &dir.join("plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     git(&dir, &["init", "--quiet", "-b", "main"]);
     git(&dir, &["config", "user.email", "test@example.com"]);
@@ -998,7 +1727,7 @@ fn build_refuses_a_dirty_plugin_checkout_for_reference_artifacts() {
     )
     .expect("clean reference build");
 
-    let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    let mut manifest = app_backed_manifest("pomodoro", &["app:base"]);
     manifest["description"] = json!("uncommitted");
     write(&dir.join("plugin.json"), &manifest.to_string());
     let suite = Suite::load(&root).expect("load suite");
@@ -1038,11 +1767,11 @@ fn cli_build_changed_packages_plugins_and_reuses_unchanged_fingerprints() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let root_text = root.to_str().expect("utf8 root");
 
@@ -1078,10 +1807,7 @@ fn cli_build_changed_packages_plugins_and_reuses_unchanged_fingerprints() {
         )),
         "{rendered}"
     );
-    assert!(
-        rendered.contains("requires   app:warp-pomodoro"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("requires   app:base"), "{rendered}");
     assert!(rendered.contains("archive"), "{rendered}");
     let archive = root
         .join("dist")
@@ -1114,7 +1840,7 @@ fn cli_build_changed_packages_plugins_and_reuses_unchanged_fingerprints() {
     );
     assert!(!rendered.contains("would build"), "{rendered}");
 
-    let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    let mut manifest = app_backed_manifest("pomodoro", &["app:base"]);
     manifest["description"] = json!("changed description");
     write(
         &root.join("plugins/pomodoro/plugin.json"),
@@ -1160,13 +1886,13 @@ fn cli_build_plugin_selector_leaves_apps_alone_and_reports_unknown_plugins() {
     write_suite(
         &root,
         concat!(
-            "[apps.warp-pomodoro]\nrepo = \"example/warp-pomodoro\"\ntag = \"v0.2.50\"\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.2.50\"\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         ),
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let root_text = root.to_str().expect("utf8 root");
 
@@ -1189,7 +1915,7 @@ fn cli_build_plugin_selector_leaves_apps_alone_and_reports_unknown_plugins() {
         "{rendered}"
     );
     assert!(
-        !rendered.contains("built        warp-pomodoro"),
+        !rendered.contains("built        base"),
         "an app selector was not requested: {rendered}"
     );
     let record: Value = serde_json::from_str(
@@ -1210,7 +1936,7 @@ fn cli_build_plugin_selector_leaves_apps_alone_and_reports_unknown_plugins() {
         &[
             "build",
             "--app",
-            "warp-pomodoro",
+            "base",
             "--dry-run",
             "--changed",
             "--root",
@@ -1268,11 +1994,11 @@ fn cli_build_rejects_invalid_plugin_packages_and_requirements() {
     let bad_requirements = tmp.path().join("bad-requirements");
     write_suite(
         &bad_requirements,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\", \"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\", \"app:base\"]\n",
     );
     write(
         &bad_requirements.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let bad_requirements_text = bad_requirements.to_str().expect("utf8 root");
     let output = run(
@@ -1289,7 +2015,7 @@ fn cli_build_rejects_invalid_plugin_packages_and_requirements() {
     let rendered = text(&output);
     assert!(!output.status.success(), "{rendered}");
     assert!(rendered.contains("more than once"), "{rendered}");
-    assert!(rendered.contains("app:warp-pomodoro"), "{rendered}");
+    assert!(rendered.contains("app:base"), "{rendered}");
 }
 
 #[test]
@@ -1301,13 +2027,13 @@ fn plugin_selector_only_validates_selected_entries_and_missing_checkout_points_t
     write_suite(
         &root,
         concat!(
-            "[plugins.missing]\nrepo = \"example/missing\"\ntag = \"v0.1.0\"\nrequires = [\"app:warp-pomodoro\"]\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.missing]\nrepo = \"example/missing\"\ntag = \"v0.1.0\"\nrequires = [\"app:base\"]\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         ),
     );
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let root_text = root.to_str().expect("utf8 root");
 
@@ -1363,7 +2089,7 @@ fn setup_clones_links_and_syncs_a_repo_pinned_plugin_checkout() {
     let origin = tmp.path().join("plugin-origin");
     write(
         &origin.join("plugin.json"),
-        &app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("demo", &["app:base"]).to_string(),
     );
     git(&origin, &["init", "--quiet", "-b", "main"]);
     git(&origin, &["config", "user.email", "test@example.com"]);
@@ -1377,7 +2103,7 @@ fn setup_clones_links_and_syncs_a_repo_pinned_plugin_checkout() {
     write_suite(
         &root,
         &format!(
-            "[plugins.demo]\nrepo = {:?}\ntag = \"v0.1.0\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.demo]\nrepo = {:?}\ntag = \"v0.1.0\"\nrequires = [\"app:base\"]\n",
             repo_spec(&origin)
         ),
     );
@@ -1461,7 +2187,7 @@ fn setup_clones_links_and_syncs_a_repo_pinned_plugin_checkout() {
     assert!(built.status.success(), "{rendered}");
     assert!(rendered.contains("built        plugin:demo:"), "{rendered}");
 
-    let mut updated = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut updated = app_backed_manifest("demo", &["app:base"]);
     updated["description"] = json!("updated plugin");
     write(&origin.join("plugin.json"), &updated.to_string());
     git(&origin, &["add", "-A"]);
@@ -1505,11 +2231,11 @@ fn setup_clones_links_and_syncs_a_repo_pinned_plugin_checkout() {
     let local_root = tmp.path().join("local-suite");
     write_suite(
         &local_root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     write(
         &local_root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let skipped = run(
         tmp.path(),
@@ -1534,12 +2260,12 @@ fn git_checkout_packages_only_tracked_files_and_requires_a_tracked_executable() 
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:base\"]\n",
     );
     let dir = root.join("plugins/demo");
     write(
         &dir.join("plugin.json"),
-        &app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("demo", &["app:base"]).to_string(),
     );
     write(&dir.join("templates/kept.txt"), "kept");
     git(&dir, &["init", "--quiet", "-b", "main"]);
@@ -1628,12 +2354,12 @@ fn local_plugin_directory_skips_git_metadata_files_and_directories() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:base\"]\n",
     );
     let dir = root.join("plugins/demo");
     write(
         &dir.join("plugin.json"),
-        &app_backed_manifest("demo", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("demo", &["app:base"]).to_string(),
     );
     write(&dir.join(".git"), "gitdir: /nonexistent\n");
     write(&dir.join("nested/.git/config"), "[core]\n");
@@ -1682,9 +2408,9 @@ fn artifact_versions_reject_windows_hostile_names_in_dry_run_and_build() {
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.demo]\npath = \"plugins/demo\"\nrequires = [\"app:base\"]\n",
     );
-    let mut manifest = app_backed_manifest("demo", &["app:warp-pomodoro"]);
+    let mut manifest = app_backed_manifest("demo", &["app:base"]);
     manifest["version"] = json!("1.0.0.");
     write(
         &root.join("plugins/demo/plugin.json"),
@@ -1726,7 +2452,7 @@ fn cli_build_without_selectors_builds_apps_and_plugins_together() {
         concat!(
             "[suite]\nversion = \"0.1.0\"\n",
             "[apps.demo]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         ),
     );
     let app = root.join("apps/demo");
@@ -1752,7 +2478,7 @@ fn cli_build_without_selectors_builds_apps_and_plugins_together() {
     git(&app, &["commit", "--quiet", "-m", "initial"]);
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let root_text = root.to_str().expect("utf8 root");
 
@@ -1918,14 +2644,14 @@ fn channel_publish_local_publishes_plugins_with_tags_retention_and_apps_still_wo
         &root,
         concat!(
             "[apps.demo]\nrepo = \"example/demo\"\ntag = \"v0.1.0\"\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         ),
     );
     write_app_checkout_metadata(&root, "demo", "0.1.0");
     write_local_app_payload(&root, "demo", "0.1.0");
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let root_text = root.to_str().expect("utf8 root");
 
@@ -1969,11 +2695,7 @@ fn channel_publish_local_publishes_plugins_with_tags_retention_and_apps_still_wo
         package::archive_format(platform).unwrap()
     );
     assert_eq!(plugin_entry["archive"], plugin_archive, "{manifest}");
-    assert_eq!(
-        plugin_entry["requires"],
-        json!(["app:warp-pomodoro"]),
-        "{manifest}"
-    );
+    assert_eq!(plugin_entry["requires"], json!(["app:base"]), "{manifest}");
     assert_eq!(plugin_entry["display_name"], "Pomodoro", "{manifest}");
     assert!(
         plugin_entry.get("executable").is_none() || plugin_entry["executable"].is_null(),
@@ -2034,7 +2756,7 @@ fn channel_publish_local_publishes_plugins_with_tags_retention_and_apps_still_wo
     // Three changed publishes retain the newest three tags and prune the rest.
     let mut tags = vec![first_tag];
     for change in 1..=3 {
-        let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+        let mut manifest = app_backed_manifest("pomodoro", &["app:base"]);
         manifest["description"] = json!(format!("Focus timer change {change}"));
         write(
             &root.join("plugins/pomodoro/plugin.json"),
@@ -2142,12 +2864,12 @@ fn channel_publish_builds_plugins_from_their_sources_and_skips_dirty_checkouts()
     let root = tmp.path().join("suite");
     write_suite(
         &root,
-        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
     );
     let plugin_dir = root.join("plugins/pomodoro");
     write(
         &plugin_dir.join("plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     git(&plugin_dir, &["init", "--quiet", "-b", "main"]);
     git(&plugin_dir, &["config", "user.email", "test@example.com"]);
@@ -2188,11 +2910,7 @@ fn channel_publish_builds_plugins_from_their_sources_and_skips_dirty_checkouts()
     );
     let entry = &manifest["plugins"]["pomodoro"][platform];
     assert_eq!(entry["version"], "1.0.0", "{manifest}");
-    assert_eq!(
-        entry["requires"],
-        json!(["app:warp-pomodoro"]),
-        "{manifest}"
-    );
+    assert_eq!(entry["requires"], json!(["app:base"]), "{manifest}");
     assert_eq!(entry["source_available"], true, "{manifest}");
     let archive = entry["archive"].as_str().expect("archive");
     let tag = entry["tag"].as_str().expect("tag");
@@ -2235,7 +2953,7 @@ fn channel_publish_builds_plugins_from_their_sources_and_skips_dirty_checkouts()
         "an unchanged publish must not commit the manifest"
     );
 
-    let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    let mut manifest = app_backed_manifest("pomodoro", &["app:base"]);
     manifest["description"] = json!("Focus timer revised");
     write(&plugin_dir.join("plugin.json"), &manifest.to_string());
     git(&plugin_dir, &["add", "-A"]);
@@ -2275,7 +2993,7 @@ fn channel_publish_builds_plugins_from_their_sources_and_skips_dirty_checkouts()
 
     // A dirty plugin checkout keeps the previous artifact and marks the source
     // unavailable until the change is committed.
-    let mut dirty_manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    let mut dirty_manifest = app_backed_manifest("pomodoro", &["app:base"]);
     dirty_manifest["description"] = json!("uncommitted change");
     write(&plugin_dir.join("plugin.json"), &dirty_manifest.to_string());
     let dirty = run(
@@ -2344,15 +3062,15 @@ fn suite_assemble_includes_plugins_in_both_bundles_with_index_entries() {
         concat!(
             "[suite]\nversion = \"0.1.0\"\n",
             "[kits]\ntag = \"kits-v0.1.0\"\n",
-            "[apps.warp-pomodoro]\nrepo = \"example/warp-pomodoro\"\ntag = \"v0.2.50\"\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.2.50\"\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
             "[plugins.demo]\npath = \"plugins/demo\"\nrequires = []\n",
         ),
     );
     write_deploy_scripts(&root);
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     write(
         &root.join("plugins/demo/plugin.json"),
@@ -2378,24 +3096,24 @@ fn suite_assemble_includes_plugins_in_both_bundles_with_index_entries() {
 
     let artifacts = tmp.path().join("artifacts");
     let linux_payload = tmp.path().join("linux-payload");
-    write(&linux_payload.join("bin/warp-pomodoro"), "binary");
+    write(&linux_payload.join("bin/base"), "binary");
     write(
-        &linux_payload.join("applications/warp-pomodoro.desktop"),
-        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-pomodoro\n",
+        &linux_payload.join("applications/base.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/base\n",
     );
-    let app_dir = artifacts.join("warp-pomodoro");
+    let app_dir = artifacts.join("base");
     fs::create_dir_all(&app_dir).expect("mkdir app artifacts");
     package::create_tar_gz(
         &linux_payload,
-        "warp-pomodoro-0.2.50-linux",
-        &app_dir.join("warp-pomodoro-0.2.50-linux.tar.gz"),
+        "base-0.2.50-linux",
+        &app_dir.join("base-0.2.50-linux.tar.gz"),
     )
     .expect("linux app tar");
     let windows_payload = tmp.path().join("windows-payload");
-    write(&windows_payload.join("warp-pomodoro.exe"), "windows binary");
+    write(&windows_payload.join("base.exe"), "windows binary");
     package::create_zip(
         &windows_payload,
-        &app_dir.join("warp-pomodoro-0.2.50-windows-x64.zip"),
+        &app_dir.join("base-0.2.50-windows-x64.zip"),
     )
     .expect("windows app zip");
     write(&artifacts.join("helper/warp-installer"), "linux helper");
@@ -2449,7 +3167,7 @@ fn suite_assemble_includes_plugins_in_both_bundles_with_index_entries() {
     assert_eq!(pomodoro["version"], "1.0.0");
     assert_eq!(pomodoro["platform"], "linux-x64");
     assert_eq!(pomodoro["files"], json!(["plugins/pomodoro/plugin.json"]));
-    assert_eq!(pomodoro["requires"], json!(["app:warp-pomodoro"]));
+    assert_eq!(pomodoro["requires"], json!(["app:base"]));
     assert_eq!(pomodoro["executable"], Value::Null);
     let demo = packages
         .iter()
@@ -2470,9 +3188,7 @@ fn suite_assemble_includes_plugins_in_both_bundles_with_index_entries() {
     assert_eq!(demo["requires"], json!([]));
     assert_eq!(demo["executable"], "plugins/demo/bin/demo");
     assert!(
-        packages
-            .iter()
-            .any(|package| package["id"] == "app:warp-pomodoro"),
+        packages.iter().any(|package| package["id"] == "app:base"),
         "the app package stays in the index: {linux_index}"
     );
     for package in packages {
@@ -2514,7 +3230,7 @@ fn suite_assemble_includes_plugins_in_both_bundles_with_index_entries() {
         .find(|package| package["id"] == "plugin:pomodoro")
         .unwrap_or_else(|| panic!("plugin:pomodoro missing from {windows_index}"));
     assert_eq!(pomodoro["platform"], "windows-x64");
-    assert_eq!(pomodoro["requires"], json!(["app:warp-pomodoro"]));
+    assert_eq!(pomodoro["requires"], json!(["app:base"]));
     assert_eq!(pomodoro["executable"], Value::Null);
     let demo = packages
         .iter()
@@ -2529,21 +3245,178 @@ fn suite_assemble_includes_plugins_in_both_bundles_with_index_entries() {
     );
 }
 
+#[test]
+fn suite_assemble_stages_native_plugin_payloads_in_both_bundles() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_app_native_suite(&root);
+    write_deploy_scripts(&root);
+
+    // Prepare the non-host platform's built payload; the host platform is built
+    // on demand by suite assembly with the shared target directory.
+    let other = other_platform();
+    let other_key = other_platform_key();
+    let other_payload_name = if other == "windows-x64" {
+        "native-demo-0.1.0-windows-x64"
+    } else {
+        "native-demo-0.1.0-linux"
+    };
+    let other_payload =
+        build::plugin_dist_dir(&root, "native-demo", other).join(other_payload_name);
+    write(
+        &other_payload.join("plugin.json"),
+        &native_manifest("native-demo", "0.1.0").to_string(),
+    );
+    write(
+        &other_payload.join(native_library_path(other_key)),
+        "prebuilt other-platform library",
+    );
+
+    let artifacts = tmp.path().join("artifacts");
+    let linux_payload = tmp.path().join("linux-payload");
+    write(&linux_payload.join("bin/base"), "base binary");
+    #[cfg(unix)]
+    make_executable(&linux_payload.join("bin/base"));
+    write(
+        &linux_payload.join("applications/base.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/base\n",
+    );
+    let app_dir = artifacts.join("base");
+    fs::create_dir_all(&app_dir).expect("mkdir app artifacts");
+    package::create_tar_gz(
+        &linux_payload,
+        "base-0.1.0-linux",
+        &app_dir.join("base-0.1.0-linux.tar.gz"),
+    )
+    .expect("linux app tar");
+    let windows_payload = tmp.path().join("windows-payload");
+    write(&windows_payload.join("base.exe"), "windows base binary");
+    package::create_zip(
+        &windows_payload,
+        &app_dir.join("base-0.1.0-windows-x64.zip"),
+    )
+    .expect("windows app zip");
+    write(&artifacts.join("helper/warp-installer"), "linux helper");
+    write(
+        &artifacts.join("helper/warp-installer.exe"),
+        "windows helper",
+    );
+
+    let out = tmp.path().join("out");
+    warp_installer::engine::suite::assemble(
+        &root,
+        &warp_installer::engine::suite::AssembleOptions {
+            version: "0.1.0".to_string(),
+            artifacts,
+            out: out.clone(),
+            helper_linux: None,
+            helper_windows: None,
+        },
+    )
+    .expect("assemble native suite");
+
+    let unpacked = tmp.path().join("linux-unpacked");
+    package::extract_tar_gz(&out.join("linux/warp-suite-0.1.0-linux.tar.gz"), &unpacked)
+        .expect("extract linux suite");
+    let linux_bundle = package::payload_root(&unpacked).expect("linux root");
+    assert!(
+        linux_bundle
+            .join("plugins/native-demo/plugin.json")
+            .is_file()
+    );
+    assert!(
+        linux_bundle
+            .join("plugins/native-demo")
+            .join(native_library_path("linux"))
+            .is_file()
+    );
+    for absent in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+        assert!(
+            !linux_bundle
+                .join("plugins/native-demo")
+                .join(absent)
+                .exists()
+        );
+    }
+    let linux_index: Value = serde_json::from_str(
+        &fs::read_to_string(linux_bundle.join("package-index.json")).expect("linux index"),
+    )
+    .expect("linux index json");
+    let linux_packages = linux_index["packages"].as_array().expect("linux packages");
+    let linux_plugin = linux_packages
+        .iter()
+        .find(|package| package["id"] == "plugin:native-demo")
+        .unwrap_or_else(|| panic!("plugin:native-demo missing from {linux_index}"));
+    let mut linux_files = vec![
+        format!("plugins/native-demo/{}", native_library_path("linux")),
+        "plugins/native-demo/plugin.json".to_string(),
+    ];
+    linux_files.sort();
+    assert_eq!(linux_plugin["files"], json!(linux_files));
+    assert_eq!(linux_plugin["requires"], json!([]));
+    assert_eq!(linux_plugin["executable"], Value::Null);
+    assert_eq!(linux_plugin["kind"], "plugin");
+    assert_eq!(linux_plugin["version"], "0.1.0");
+
+    let windows_unpacked = tmp.path().join("windows-unpacked");
+    package::extract_zip(
+        &out.join("windows/warp-suite-0.1.0-windows-x64.zip"),
+        &windows_unpacked,
+    )
+    .expect("extract windows suite");
+    let windows_bundle = windows_unpacked.join("warp-suite-0.1.0-windows-x64");
+    assert!(
+        windows_bundle
+            .join("plugins/native-demo/plugin.json")
+            .is_file()
+    );
+    assert!(
+        windows_bundle
+            .join("plugins/native-demo")
+            .join(native_library_path("windows"))
+            .is_file()
+    );
+    let windows_index: Value = serde_json::from_str(
+        &fs::read_to_string(windows_bundle.join("package-index.json")).expect("windows index"),
+    )
+    .expect("windows index json");
+    let windows_packages = windows_index["packages"]
+        .as_array()
+        .expect("windows packages");
+    let windows_plugin = windows_packages
+        .iter()
+        .find(|package| package["id"] == "plugin:native-demo")
+        .unwrap_or_else(|| panic!("plugin:native-demo missing from {windows_index}"));
+    let mut windows_files = vec![
+        format!("plugins/native-demo/{}", native_library_path("windows")),
+        "plugins/native-demo/plugin.json".to_string(),
+    ];
+    windows_files.sort();
+    assert_eq!(windows_plugin["files"], json!(windows_files));
+    assert_eq!(windows_plugin["requires"], json!([]));
+    assert_eq!(windows_plugin["executable"], Value::Null);
+    let revisions = fs::read_to_string(linux_bundle.join("REVISIONS.txt")).expect("revisions");
+    assert!(
+        revisions.contains("plugin native-demo 0.1.0"),
+        "{revisions}"
+    );
+}
+
 #[cfg(unix)]
 fn write_plugin_bundle(root: &Path, include_plugin_payload: bool) -> PathBuf {
     let bundle = root.join("bundle");
     write(&bundle.join("bin/warp-installer"), "helper");
     make_executable(&bundle.join("bin/warp-installer"));
-    write(&bundle.join("bin/warp-pomodoro"), "app");
-    make_executable(&bundle.join("bin/warp-pomodoro"));
+    write(&bundle.join("bin/base"), "app");
+    make_executable(&bundle.join("bin/base"));
     write(
-        &bundle.join("applications/warp-pomodoro.desktop"),
-        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-pomodoro\n",
+        &bundle.join("applications/base.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/base\n",
     );
     if include_plugin_payload {
         write(
             &bundle.join("plugins/pomodoro/plugin.json"),
-            &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+            &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
         );
     }
     write(
@@ -2565,14 +3438,14 @@ fn write_plugin_bundle(root: &Path, include_plugin_payload: bool) -> PathBuf {
         "schema_version": 1,
         "packages": [
             {
-                "id": "app:warp-pomodoro",
+                "id": "app:base",
                 "kind": "app",
-                "name": "Warp Pomodoro",
+                "name": "Base App",
                 "version": "0.2.50",
                 "platform": "linux-x64",
-                "files": ["applications/warp-pomodoro.desktop", "bin/warp-pomodoro"],
+                "files": ["applications/base.desktop", "bin/base"],
                 "requires": [],
-                "executable": "bin/warp-pomodoro"
+                "executable": "bin/base"
             },
             {
                 "id": "plugin:pomodoro",
@@ -2581,7 +3454,7 @@ fn write_plugin_bundle(root: &Path, include_plugin_payload: bool) -> PathBuf {
                 "version": "1.0.0",
                 "platform": "linux-x64",
                 "files": ["plugins/pomodoro/plugin.json"],
-                "requires": ["app:warp-pomodoro"],
+                "requires": ["app:base"],
                 "executable": null
             },
             {
@@ -2639,7 +3512,7 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
     let demo_dir = home.join(".warp/station/plugins/demo");
     assert_eq!(
         fs::read_to_string(plugin_dir.join("plugin.json")).expect("installed plugin.json"),
-        app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string()
+        app_backed_manifest("pomodoro", &["app:base"]).to_string()
     );
     assert!(demo_dir.join("plugin.json").is_file());
     assert!(demo_dir.join("bin/demo").is_file());
@@ -2651,9 +3524,9 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
             .mode();
         assert_ne!(mode & 0o111, 0, "plugin executable bit is installed");
     }
-    assert!(home.join(".local/bin/warp-pomodoro").is_file());
+    assert!(home.join(".local/bin/base").is_file());
     assert!(
-        home.join(".local/share/applications/warp-pomodoro.desktop")
+        home.join(".local/share/applications/base.desktop")
             .is_file()
     );
 
@@ -2674,11 +3547,7 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
         json!(canonical_bundle),
         "{packages}"
     );
-    assert_eq!(
-        record["requires"],
-        json!(["app:warp-pomodoro"]),
-        "{packages}"
-    );
+    assert_eq!(record["requires"], json!(["app:base"]), "{packages}");
     assert_eq!(record["executable"], Value::Null, "{packages}");
     assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
     assert_eq!(
@@ -2694,7 +3563,7 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
         json!([demo_dir.join("bin/demo"), demo_dir.join("plugin.json")]),
         "{packages}"
     );
-    assert!(packages["packages"]["app:warp-pomodoro"].is_object());
+    assert!(packages["packages"]["app:base"].is_object());
 
     let bundle_state: Value = serde_json::from_str(
         &fs::read_to_string(home.join(".warp/bundle-install.json")).expect("bundle state"),
@@ -2709,7 +3578,7 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
     assert!(
         state_packages.contains(&"plugin:pomodoro")
             && state_packages.contains(&"plugin:demo")
-            && state_packages.contains(&"app:warp-pomodoro"),
+            && state_packages.contains(&"app:base"),
         "{bundle_state}"
     );
     let state_files: Vec<&str> = bundle_state["files"]
@@ -2735,7 +3604,7 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
     assert!(!plugin_dir.join("plugin.json").exists());
     assert!(!demo_dir.join("plugin.json").exists());
     assert!(!demo_dir.join("bin/demo").exists());
-    assert!(!home.join(".local/bin/warp-pomodoro").exists());
+    assert!(!home.join(".local/bin/base").exists());
     assert!(!home.join(".warp/bundle-install.json").exists());
     assert!(plugin_data.is_file(), "plugin user data is preserved");
     let packages: Value = serde_json::from_str(
@@ -2752,12 +3621,170 @@ fn indexed_bundle_install_registers_plugins_and_uninstall_removes_them() {
     let apps = fs::read_to_string(home.join(".warp/apps.json")).expect("apps registry");
     let apps: Value = serde_json::from_str(&apps).expect("apps json");
     assert!(
-        !apps["apps"]
-            .as_object()
-            .expect("apps")
-            .contains_key("warp-pomodoro"),
+        !apps["apps"].as_object().expect("apps").contains_key("base"),
         "bundle uninstall removes app registrations too: {apps}"
     );
+}
+
+#[cfg(unix)]
+fn write_native_plugin_bundle(root: &Path) -> PathBuf {
+    let bundle = root.join("native-bundle");
+    write(&bundle.join("bin/warp-installer"), "helper");
+    make_executable(&bundle.join("bin/warp-installer"));
+    write(
+        &bundle.join("plugins/native-demo/plugin.json"),
+        &native_manifest("native-demo", "0.1.0").to_string(),
+    );
+    write(
+        &bundle
+            .join("plugins/native-demo")
+            .join(current_library_path()),
+        "native library",
+    );
+    let mut files = vec![
+        format!("plugins/native-demo/{}", current_library_path()),
+        "plugins/native-demo/plugin.json".to_string(),
+    ];
+    files.sort();
+    let index = json!({
+        "schema_version": 1,
+        "packages": [{
+            "id": "plugin:native-demo",
+            "kind": "plugin",
+            "name": "Native Demo",
+            "version": "0.1.0",
+            "platform": host_platform(),
+            "files": files,
+            "requires": [],
+            "executable": null
+        }]
+    });
+    write(
+        &bundle.join("package-index.json"),
+        &serde_json::to_string_pretty(&index).expect("index json"),
+    );
+    bundle
+}
+
+#[cfg(unix)]
+#[test]
+fn indexed_bundle_installs_and_uninstalls_a_native_plugin_payload() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_native_plugin_bundle(tmp.path());
+    let install = run_install(
+        &home,
+        &["install", "--bundle", bundle.to_str().expect("bundle path")],
+    );
+    let rendered = text(&install);
+    assert!(install.status.success(), "{rendered}");
+    assert!(rendered.contains("1 plugin(s)"), "{rendered}");
+
+    let plugin_dir = home.join(".warp/station/plugins/native-demo");
+    let library = plugin_dir.join(current_library_path());
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("plugin.json")).expect("installed manifest"),
+        native_manifest("native-demo", "0.1.0").to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(&library).expect("installed library"),
+        "native library"
+    );
+    let expected_files = {
+        let mut files = vec![library.clone(), plugin_dir.join("plugin.json")];
+        files.sort();
+        files
+    };
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages registry"),
+    )
+    .expect("packages json");
+    let record = &packages["packages"]["plugin:native-demo"];
+    assert_eq!(record["kind"], "plugin", "{packages}");
+    assert_eq!(record["requires"], json!([]), "{packages}");
+    assert_eq!(record["executable"], Value::Null, "{packages}");
+    assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
+    assert_eq!(record["files"], json!(expected_files), "{packages}");
+    let bundle_state: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/bundle-install.json")).expect("bundle state"),
+    )
+    .expect("bundle state json");
+    assert_eq!(
+        bundle_state["packages"],
+        json!(["plugin:native-demo"]),
+        "{bundle_state}"
+    );
+    let state_files: Vec<&str> = bundle_state["files"]
+        .as_array()
+        .expect("state files")
+        .iter()
+        .map(|file| file.as_str().expect("file"))
+        .collect();
+    assert!(
+        state_files
+            .iter()
+            .any(|file| file.ends_with("station/plugins/native-demo/plugin.json")),
+        "{bundle_state}"
+    );
+    assert!(
+        state_files.iter().any(|file| file
+            .ends_with("station/plugins/native-demo/lib/libfixture_native_plugin.so")
+            || file.ends_with("station/plugins/native-demo/lib/fixture_native_plugin.dll")),
+        "{bundle_state}"
+    );
+
+    let plugin_data = home.join(".warp/station/plugin-data/native-demo/data.txt");
+    write(&plugin_data, "user data");
+    let uninstall = run_install(&home, &["uninstall", "--bundle"]);
+    let rendered = text(&uninstall);
+    assert!(uninstall.status.success(), "{rendered}");
+    assert!(!plugin_dir.join("plugin.json").exists());
+    assert!(!library.exists());
+    assert!(plugin_data.is_file(), "plugin user data is preserved");
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages registry"),
+    )
+    .expect("packages json");
+    assert!(
+        packages["packages"]
+            .as_object()
+            .expect("packages")
+            .is_empty(),
+        "{packages}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn indexed_bundle_rejects_a_native_plugin_missing_its_library() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_native_plugin_bundle(tmp.path());
+    fs::remove_file(
+        bundle
+            .join("plugins/native-demo")
+            .join(current_library_path()),
+    )
+    .expect("remove bundled library");
+    let install = run_install(
+        &home,
+        &["install", "--bundle", bundle.to_str().expect("bundle path")],
+    );
+    let rendered = text(&install);
+    assert!(!install.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("validate plugin package") || rendered.contains("is missing"),
+        "{rendered}"
+    );
+    assert!(
+        !home
+            .join(".warp/station/plugins/native-demo/plugin.json")
+            .exists()
+    );
+    assert!(!home.join(".warp/bundle-install.json").exists());
+    assert!(!home.join(".warp/packages.json").exists());
 }
 
 #[cfg(unix)]
@@ -2786,7 +3813,7 @@ fn indexed_bundle_rejects_missing_plugin_payload_or_corrupt_plugin_index() {
     // A corrupt plugin index entry is rejected before anything is installed.
     write(
         &bundle.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let index = json!({
         "schema_version": 1,
@@ -2831,7 +3858,7 @@ fn indexed_bundle_rejects_missing_plugin_payload_or_corrupt_plugin_index() {
             "version": "1.0.0",
             "platform": "linux-x64",
             "files": ["plugins/pomodoro/plugin.json"],
-            "requires": ["app:warp-pomodoro"],
+            "requires": ["app:base"],
             "executable": null
         }]
     });
@@ -2866,15 +3893,15 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
     write_suite(
         &root,
         concat!(
-            "[apps.warp-pomodoro]\nrepo = \"example/warp-pomodoro\"\ntag = \"v0.2.50\"\n",
-            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+            "[apps.base]\nrepo = \"example/base\"\ntag = \"v0.2.50\"\n",
+            "[plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:base\"]\n",
         ),
     );
-    write_app_checkout_metadata(&root, "warp-pomodoro", "0.2.50");
-    write_local_app_payload(&root, "warp-pomodoro", "0.2.50");
+    write_app_checkout_metadata(&root, "base", "0.2.50");
+    write_local_app_payload(&root, "base", "0.2.50");
     write(
         &root.join("plugins/pomodoro/plugin.json"),
-        &app_backed_manifest("pomodoro", &["app:warp-pomodoro"]).to_string(),
+        &app_backed_manifest("pomodoro", &["app:base"]).to_string(),
     );
     let root_text = root.to_str().expect("utf8 root");
     let built = run(
@@ -2897,7 +3924,7 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
     let update_text = text(&update);
     assert!(update.status.success(), "{update_text}");
     assert!(update_text.contains("plugin:pomodoro"), "{update_text}");
-    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let app_bin = home.join(".local/bin/base");
     let plugin_dir = home.join(".warp/station/plugins/pomodoro");
     let plugin_json = plugin_dir.join("plugin.json");
     assert!(app_bin.is_file(), "{update_text}");
@@ -2905,7 +3932,7 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
     let apps: Value =
         serde_json::from_str(&fs::read_to_string(home.join(".warp/apps.json")).expect("apps"))
             .expect("apps json");
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert_eq!(apps["apps"]["base"], json!(app_bin), "{apps}");
     assert!(
         !apps["apps"]
             .as_object()
@@ -2931,11 +3958,11 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
     );
     assert_eq!(
         packages["packages"]["plugin:pomodoro"]["requires"],
-        json!(["app:warp-pomodoro"]),
+        json!(["app:base"]),
         "{packages}"
     );
     assert_eq!(
-        packages["packages"]["app:warp-pomodoro"]["installed"], true,
+        packages["packages"]["app:base"]["installed"], true,
         "{packages}"
     );
     let state: Value = serde_json::from_str(
@@ -2973,7 +4000,7 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
 
     // Publish a new plugin version; a dry run reports the update and changes
     // nothing.
-    let mut manifest = app_backed_manifest("pomodoro", &["app:warp-pomodoro"]);
+    let mut manifest = app_backed_manifest("pomodoro", &["app:base"]);
     manifest["version"] = json!("1.1.0");
     manifest["description"] = json!("Focus timer update");
     write(
@@ -3016,14 +4043,7 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
     // An app selector leaves plugin packages alone.
     let selected = run_install(
         &home,
-        &[
-            "update",
-            "--channel",
-            "team",
-            "--app",
-            "warp-pomodoro",
-            "--yes",
-        ],
+        &["update", "--channel", "team", "--app", "base", "--yes"],
     );
     assert!(selected.status.success(), "{}", text(&selected));
     let state_selected: Value = serde_json::from_str(
@@ -3068,6 +4088,324 @@ fn channel_update_installs_and_updates_plugins_with_their_app_dependency() {
         json!(first_digest),
         "an update must track the new artifact digest: {state_final}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn channel_publish_builds_and_updates_a_native_plugin_without_an_app_dependency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("suite");
+    write_app_native_suite(&root);
+    let app = root.join("apps/base");
+    git(&app, &["init", "--quiet", "-b", "main"]);
+    git(&app, &["config", "user.email", "test@example.com"]);
+    git(&app, &["config", "user.name", "Test"]);
+    git(&app, &["config", "commit.gpgsign", "false"]);
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "--quiet", "-m", "initial"]);
+    let root_text = root.to_str().expect("utf8 root");
+    let remote = tmp.path().join("channel.git");
+    init_bare_remote(&remote);
+    write_channels_channel(&home, &remote, host_platform());
+    let platform = host_platform();
+
+    let publish = run(
+        &home,
+        &[
+            "channel",
+            "publish",
+            "team",
+            "--plugin",
+            "native-demo",
+            "--no-sync",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&publish);
+    assert!(publish.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("built        plugin:native-demo"),
+        "{rendered}"
+    );
+    let manifest = manifest_json(&remote);
+    let entry = &manifest["plugins"]["native-demo"][platform];
+    assert_eq!(entry["version"], "0.1.0", "{manifest}");
+    assert_eq!(entry["name"], "Native Demo", "{manifest}");
+    assert_eq!(entry["requires"], json!([]), "{manifest}");
+    assert_eq!(entry["executable"], Value::Null, "{manifest}");
+    assert!(
+        entry.get("library").is_none(),
+        "the channel manifest schema is unchanged: {entry}"
+    );
+    let archive = archive_name("native-demo", "0.1.0");
+    assert_eq!(entry["archive"], archive, "{manifest}");
+    let digest = entry["digest"].as_str().expect("digest");
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    let tag = entry["tag"].as_str().expect("tag");
+    assert!(
+        tag.starts_with(&format!("artifacts/plugins/native-demo/{platform}/")),
+        "{tag}"
+    );
+    let bytes = remote_artifact(&remote, tag, &archive);
+    assert_eq!(format!("sha256:{}", support::sha256_hex(&bytes)), digest);
+    let downloaded = tmp.path().join("native-download.tar.gz");
+    fs::write(&downloaded, &bytes).expect("write downloaded archive");
+    let payload = extract_plugin_archive(&downloaded, &tmp.path().join("native-download"));
+    let mut files = support::walk_files(&payload, &[])
+        .expect("walk downloaded payload")
+        .iter()
+        .map(|file| file.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut expected = vec![
+        current_library_path().to_string(),
+        "plugin.json".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(files, expected);
+
+    let update = run_install(&home, &["update", "--channel", "team", "--yes"]);
+    let update_text = text(&update);
+    assert!(update.status.success(), "{update_text}");
+    assert!(update_text.contains("plugin:native-demo"), "{update_text}");
+    let plugin_dir = home.join(".warp/station/plugins/native-demo");
+    let plugin_library = plugin_dir.join(current_library_path());
+    assert!(plugin_dir.join("plugin.json").is_file(), "{update_text}");
+    assert!(plugin_library.is_file(), "{update_text}");
+    assert!(
+        !home.join(".local/bin/base").exists(),
+        "a native plugin has no app package to install: {update_text}"
+    );
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages"),
+    )
+    .expect("packages json");
+    let record = &packages["packages"]["plugin:native-demo"];
+    assert_eq!(record["source"]["kind"], "channel", "{packages}");
+    assert_eq!(record["source"]["channel"], "team", "{packages}");
+    assert_eq!(record["version"], "0.1.0", "{packages}");
+    assert_eq!(record["requires"], json!([]), "{packages}");
+    assert_eq!(record["executable"], Value::Null, "{packages}");
+    assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
+    let record_files = record["files"].as_array().expect("record files");
+    assert!(
+        record_files
+            .iter()
+            .any(|file| file == &json!(plugin_library)),
+        "{packages}"
+    );
+    assert!(
+        record_files
+            .iter()
+            .any(|file| file == &json!(plugin_dir.join("plugin.json"))),
+        "{packages}"
+    );
+    let state: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/channel-state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_eq!(
+        state["plugins"]["native-demo"]["version"], "0.1.0",
+        "{state}"
+    );
+    assert_eq!(state["plugins"]["native-demo"]["digest"], digest, "{state}");
+
+    let plugin_data = home.join(".warp/station/plugin-data/native-demo/data.txt");
+    write(&plugin_data, "plugin state");
+    let mut updated_manifest = native_manifest("native-demo", "0.2.0");
+    updated_manifest["description"] = json!("Native plugin update");
+    write(
+        &app.join("plugins/native-demo/plugin.json"),
+        &updated_manifest.to_string(),
+    );
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "--quiet", "-m", "bump native plugin"]);
+    let second_publish = run(
+        &home,
+        &[
+            "channel",
+            "publish",
+            "team",
+            "--plugin",
+            "native-demo",
+            "--no-sync",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&second_publish);
+    assert!(second_publish.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("built        plugin:native-demo"),
+        "{rendered}"
+    );
+    let manifest = manifest_json(&remote);
+    assert_eq!(
+        manifest["plugins"]["native-demo"][platform]["version"], "0.2.0",
+        "{manifest}"
+    );
+    let updated = run_install(&home, &["update", "--channel", "team", "--yes"]);
+    let updated_text = text(&updated);
+    assert!(updated.status.success(), "{updated_text}");
+    assert!(
+        updated_text.contains("plugin:native-demo"),
+        "{updated_text}"
+    );
+    assert!(
+        plugin_library.is_file(),
+        "the updated native library is installed: {updated_text}"
+    );
+    let installed_manifest: Value = serde_json::from_str(
+        &fs::read_to_string(plugin_dir.join("plugin.json")).expect("installed manifest"),
+    )
+    .expect("installed manifest json");
+    assert_eq!(
+        installed_manifest["version"], "0.2.0",
+        "{installed_manifest}"
+    );
+    assert!(plugin_data.is_file(), "plugin user data survives an update");
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages"),
+    )
+    .expect("packages json");
+    assert_eq!(
+        packages["packages"]["plugin:native-demo"]["version"], "0.2.0",
+        "{packages}"
+    );
+
+    let off = run_install(&home, &["packages", "off", "plugin:native-demo", "--yes"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!plugin_dir.join("plugin.json").exists(), "{off_text}");
+    assert!(!plugin_library.exists(), "{off_text}");
+    assert!(plugin_data.is_file(), "packages off preserves plugin data");
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages"),
+    )
+    .expect("packages json");
+    assert!(
+        packages["packages"].get("plugin:native-demo").is_none(),
+        "{packages}"
+    );
+
+    let on = run_install(
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:native-demo",
+            "--source",
+            "channel",
+            "--yes",
+        ],
+    );
+    let on_text = text(&on);
+    assert!(on.status.success(), "{on_text}");
+    assert!(plugin_dir.join("plugin.json").is_file(), "{on_text}");
+    assert!(plugin_library.is_file(), "{on_text}");
+    assert!(plugin_data.is_file(), "packages on preserves plugin data");
+    let packages: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".warp/packages.json")).expect("packages"),
+    )
+    .expect("packages json");
+    let record = &packages["packages"]["plugin:native-demo"];
+    assert_eq!(record["version"], "0.2.0", "{packages}");
+    assert_eq!(record["requires"], json!([]), "{packages}");
+    assert_eq!(record["executable"], Value::Null, "{packages}");
+}
+
+#[cfg(unix)]
+#[test]
+fn channel_publish_local_verifies_native_plugin_payload_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let root = tmp.path().join("suite");
+    write_app_native_suite(&root);
+    let root_text = root.to_str().expect("utf8 root");
+    let built = run(
+        &home,
+        &[
+            "build",
+            "--plugin",
+            "native-demo",
+            "--allow-dirty",
+            "--root",
+            root_text,
+        ],
+    );
+    assert!(built.status.success(), "{}", text(&built));
+    let archive = root
+        .join("dist")
+        .join(host_platform())
+        .join("plugins/native-demo")
+        .join(archive_name("native-demo", "0.1.0"));
+    let unpacked = tmp.path().join("tampered-unpacked");
+    let payload = extract_plugin_archive(&archive, &unpacked);
+    write(&payload.join("Cargo.toml"), "tampered source file");
+    if cfg!(windows) {
+        package::create_zip(&payload, &archive).expect("rebuild tampered zip");
+    } else {
+        let top = archive_name("native-demo", "0.1.0")
+            .strip_suffix(".tar.gz")
+            .expect("linux archive suffix")
+            .to_string();
+        package::create_tar_gz(&payload, &top, &archive).expect("rebuild tampered tar");
+    }
+
+    let remote = tmp.path().join("channel.git");
+    init_bare_remote(&remote);
+    write_channels_channel(&home, &remote, host_platform());
+    let rejected = run(
+        &home,
+        &[
+            "channel",
+            "publish",
+            "team",
+            "--plugin",
+            "native-demo",
+            "--local",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&rejected);
+    assert!(!rejected.status.success(), "{rendered}");
+    assert!(rendered.contains("files differ"), "{rendered}");
+    assert!(rendered.contains("rebuild"), "{rendered}");
+
+    let rebuilt = run(
+        &home,
+        &[
+            "build",
+            "--plugin",
+            "native-demo",
+            "--allow-dirty",
+            "--root",
+            root_text,
+        ],
+    );
+    assert!(rebuilt.status.success(), "{}", text(&rebuilt));
+    let published = run(
+        &home,
+        &[
+            "channel",
+            "publish",
+            "team",
+            "--plugin",
+            "native-demo",
+            "--local",
+            "--root",
+            root_text,
+        ],
+    );
+    let rendered = text(&published);
+    assert!(published.status.success(), "{rendered}");
+    assert!(rendered.contains("packaged"), "{rendered}");
+    assert!(rendered.contains("plugin:native-demo"), "{rendered}");
 }
 
 #[test]

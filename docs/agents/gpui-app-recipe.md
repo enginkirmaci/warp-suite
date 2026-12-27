@@ -2,9 +2,8 @@
 
 The annotated skeleton for a new app in this suite, extracted from the apps
 already here (`apps/warp-notes` is the closest whole example, then
-`apps/warp-station` and `apps/warp-agent`; `apps/warp-pomodoro` is the compact
-one, with the headless-state-machine split and a loopback door another app
-reads). Everything below is conventions they already follow — match them rather
+`apps/warp-station` and `apps/warp-agent`). Everything below is conventions
+they already follow — match them rather
 than inventing variants. `apps/warp-snapit` is the exception: a Windows-only
 Win32 binary that does not link the kit and does not follow this recipe.
 `apps/warp-scribe` is the Linux + Windows specialist: a tray-first GPUI host

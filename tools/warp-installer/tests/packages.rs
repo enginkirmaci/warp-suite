@@ -815,7 +815,7 @@ fn packages_list_merges_every_source_and_filters() {
                 "version": "1.0.0",
                 "platform": platform,
                 "files": [],
-                "requires": ["app:warp-pomodoro"],
+                "requires": ["app:warp-snapit"],
             }),
         ],
     );
@@ -834,7 +834,7 @@ fn packages_list_merges_every_source_and_filters() {
             "id": "known-plugin",
             "name": "Known Plugin",
             "version": "1.2.0",
-            "requires": ["app:warp-pomodoro"],
+            "requires": ["app:warp-snapit"],
         }))
         .expect("plugin json"),
     );
@@ -870,7 +870,7 @@ fn packages_list_merges_every_source_and_filters() {
                     "Bundle Plugin",
                     "1.0.0",
                     source_suite(&bundle),
-                    &["app:warp-pomodoro"],
+                    &["app:warp-snapit"],
                 ),
             ),
             (
@@ -1022,7 +1022,7 @@ fn packages_list_merges_every_source_and_filters() {
     assert!(bundle_plugin.starts_with("installed"), "{bundle_plugin}");
     assert!(bundle_plugin.contains("kind=plugin"), "{bundle_plugin}");
     assert!(
-        bundle_plugin.contains("requires=app:warp-pomodoro"),
+        bundle_plugin.contains("requires=app:warp-snapit"),
         "{bundle_plugin}"
     );
     assert!(
@@ -1061,7 +1061,7 @@ fn packages_list_merges_every_source_and_filters() {
         "{known_plugin_line}"
     );
     assert!(
-        known_plugin_line.contains("requires=app:warp-pomodoro"),
+        known_plugin_line.contains("requires=app:warp-snapit"),
         "{known_plugin_line}"
     );
     assert!(
@@ -1230,7 +1230,7 @@ fn packages_list_reports_missing_sources_and_keeps_listing_known_packages() {
                     "Local Gone",
                     "1.0.0",
                     source_local_plugin(&missing_plugin),
-                    &["app:warp-pomodoro"],
+                    &["app:warp-snapit"],
                 ),
             ),
         ],
@@ -2278,8 +2278,8 @@ fn packages_suite_per_package_off_and_on_persist_the_bundle_source() {
                 requires: &[],
             },
             BundleApp {
-                id: "warp-pomodoro",
-                name: "Warp Pomodoro",
+                id: "warp-snapit",
+                name: "Warp SnapIt",
                 version: "0.2.50",
                 requires: &[],
             },
@@ -2292,8 +2292,8 @@ fn packages_suite_per_package_off_and_on_persist_the_bundle_source() {
     assert!(install.status.success(), "{install_text}");
     let notes_bin = home.join(".local/bin/warp-notes");
     let notes_desktop = home.join(".local/share/applications/warp-notes.desktop");
-    let pomodoro_bin = home.join(".local/bin/warp-pomodoro");
-    let pomodoro_desktop = home.join(".local/share/applications/warp-pomodoro.desktop");
+    let pomodoro_bin = home.join(".local/bin/warp-snapit");
+    let pomodoro_desktop = home.join(".local/share/applications/warp-snapit.desktop");
     let shared = home.join(".local/share/shared/common.txt");
     let helper = home.join(".local/bin/warp-installer");
     for file in [
@@ -2325,7 +2325,7 @@ fn packages_suite_per_package_off_and_on_persist_the_bundle_source() {
         .collect();
     assert_eq!(
         state_packages,
-        vec!["app:warp-notes", "app:warp-pomodoro"],
+        vec!["app:warp-notes", "app:warp-snapit"],
         "{state}"
     );
     let packages = read_json(&home.join(".warp/packages.json"));
@@ -2336,7 +2336,7 @@ fn packages_suite_per_package_off_and_on_persist_the_bundle_source() {
     );
     let apps = read_json(&home.join(".warp/apps.json"));
     assert_eq!(apps["apps"]["warp-notes"], json!(notes_bin), "{apps}");
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(pomodoro_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-snapit"], json!(pomodoro_bin), "{apps}");
     let user_data = home.join(".warp/warp-notes/data.txt");
     write_file(&user_data, "user notes");
 
@@ -2365,25 +2365,25 @@ fn packages_suite_per_package_off_and_on_persist_the_bundle_source() {
     assert!(user_data.is_file(), "user data must stay: {off_notes_text}");
     let apps = read_json(&home.join(".warp/apps.json"));
     assert!(apps["apps"].get("warp-notes").is_none(), "{apps}");
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(pomodoro_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-snapit"], json!(pomodoro_bin), "{apps}");
     let packages = read_json(&home.join(".warp/packages.json"));
     assert!(
         packages["packages"].get("app:warp-notes").is_none(),
         "{packages}"
     );
     assert_eq!(
-        packages["packages"]["app:warp-pomodoro"]["installed"], true,
+        packages["packages"]["app:warp-snapit"]["installed"], true,
         "{packages}"
     );
     let state = read_json(&state_path);
     assert_eq!(
         state["packages"],
-        json!(["app:warp-pomodoro"]),
+        json!(["app:warp-snapit"]),
         "the bundle membership must drop only the removed package: {state}"
     );
     assert_eq!(state["bundle"], json!(canonical_bundle), "{state}");
 
-    let off_last = run_in(&home, &home, &["packages", "off", "app:warp-pomodoro"]);
+    let off_last = run_in(&home, &home, &["packages", "off", "app:warp-snapit"]);
     let off_last_text = text(&off_last);
     assert!(off_last.status.success(), "{off_last_text}");
     assert!(!pomodoro_bin.exists(), "{off_last_text}");
@@ -2494,8 +2494,8 @@ fn packages_suite_requires_install_dependencies_and_refuse_removing_them() {
                 requires: &[],
             },
             BundleApp {
-                id: "warp-pomodoro",
-                name: "Warp Pomodoro",
+                id: "warp-snapit",
+                name: "Warp SnapIt",
                 version: "0.2.50",
                 requires: &["app:warp-notes"],
             },
@@ -2510,7 +2510,7 @@ fn packages_suite_requires_install_dependencies_and_refuse_removing_them() {
     let refused_text = text(&refused);
     assert!(!refused.status.success(), "{refused_text}");
     assert!(
-        refused_text.contains("required by") && refused_text.contains("app:warp-pomodoro"),
+        refused_text.contains("required by") && refused_text.contains("app:warp-snapit"),
         "a suite dependent must be named: {refused_text}"
     );
     assert!(
@@ -2518,7 +2518,7 @@ fn packages_suite_requires_install_dependencies_and_refuse_removing_them() {
         "{refused_text}"
     );
     assert!(
-        home.join(".local/bin/warp-pomodoro").is_file(),
+        home.join(".local/bin/warp-snapit").is_file(),
         "{refused_text}"
     );
     assert_eq!(
@@ -2530,45 +2530,45 @@ fn packages_suite_requires_install_dependencies_and_refuse_removing_them() {
         state_before
     );
 
-    let off_app = run_in(&home, &home, &["packages", "off", "app:warp-pomodoro"]);
+    let off_app = run_in(&home, &home, &["packages", "off", "app:warp-snapit"]);
     assert!(off_app.status.success(), "{}", text(&off_app));
     let off_dep = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
     assert!(off_dep.status.success(), "{}", text(&off_dep));
     assert!(!home.join(".local/bin/warp-notes").exists());
-    assert!(!home.join(".local/bin/warp-pomodoro").exists());
+    assert!(!home.join(".local/bin/warp-snapit").exists());
 
     // Turn the dependent back on from the bundle; its dependency must be
     // installed first from the same bundle source.
     let on = run_in(
         &home,
         &home,
-        &["packages", "on", "app:warp-pomodoro", "--source", "suite"],
+        &["packages", "on", "app:warp-snapit", "--source", "suite"],
     );
     let on_text = text(&on);
     assert!(on.status.success(), "{on_text}");
     assert!(
         on_text.find("app:warp-notes").expect("dependency line")
-            < on_text.find("app:warp-pomodoro").expect("dependent line"),
+            < on_text.find("app:warp-snapit").expect("dependent line"),
         "the suite dependency must be installed before its dependent: {on_text}"
     );
     assert!(home.join(".local/bin/warp-notes").is_file(), "{on_text}");
-    assert!(home.join(".local/bin/warp-pomodoro").is_file(), "{on_text}");
+    assert!(home.join(".local/bin/warp-snapit").is_file(), "{on_text}");
     let packages = read_json(&home.join(".warp/packages.json"));
     assert_eq!(
-        packages["packages"]["app:warp-pomodoro"]["requires"],
+        packages["packages"]["app:warp-snapit"]["requires"],
         json!(["app:warp-notes"]),
         "{packages}"
     );
     assert_eq!(
         read_json(&home.join(".warp/bundle-install.json"))["packages"],
-        json!(["app:warp-notes", "app:warp-pomodoro"])
+        json!(["app:warp-notes", "app:warp-snapit"])
     );
 
     let refused_again = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
     let refused_again_text = text(&refused_again);
     assert!(!refused_again.status.success(), "{refused_again_text}");
     assert!(
-        refused_again_text.contains("app:warp-pomodoro"),
+        refused_again_text.contains("app:warp-snapit"),
         "{refused_again_text}"
     );
 }
@@ -4032,8 +4032,8 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
         tmp.path(),
         "team",
         &[ChannelApp {
-            id: "warp-pomodoro",
-            name: "Warp Pomodoro",
+            id: "warp-snapit",
+            name: "Warp SnapIt",
             version: "0.2.50",
             requires: &[],
         }],
@@ -4041,7 +4041,7 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
             id: "pomodoro",
             name: "Pomodoro",
             version: "1.0.0",
-            requires: &["app:warp-pomodoro"],
+            requires: &["app:warp-snapit"],
             executable: None,
         }],
     );
@@ -4056,7 +4056,7 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
     assert!(plugin_line.contains("name=\"Pomodoro\""), "{plugin_line}");
     assert!(plugin_line.contains("version=1.0.0"), "{plugin_line}");
     assert!(
-        plugin_line.contains("requires=app:warp-pomodoro"),
+        plugin_line.contains("requires=app:warp-snapit"),
         "{plugin_line}"
     );
     assert!(
@@ -4072,10 +4072,10 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
     let dry_text = text(&dry);
     assert!(dry.status.success(), "{dry_text}");
     assert!(dry_text.contains("would install"), "{dry_text}");
-    assert!(dry_text.contains("app:warp-pomodoro"), "{dry_text}");
+    assert!(dry_text.contains("app:warp-snapit"), "{dry_text}");
     assert!(dry_text.contains("plugin:pomodoro"), "{dry_text}");
     assert!(
-        dry_text.find("app:warp-pomodoro").expect("dependency")
+        dry_text.find("app:warp-snapit").expect("dependency")
             < dry_text.find("plugin:pomodoro").expect("plugin"),
         "dependencies must be planned before the plugin: {dry_text}"
     );
@@ -4088,10 +4088,7 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
         !home.join(".warp/station/plugins/pomodoro").exists(),
         "{dry_text}"
     );
-    assert!(
-        !home.join(".local/bin/warp-pomodoro").exists(),
-        "{dry_text}"
-    );
+    assert!(!home.join(".local/bin/warp-snapit").exists(), "{dry_text}");
 
     let on = run_in(
         &home,
@@ -4101,22 +4098,22 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
     let on_text = text(&on);
     assert!(on.status.success(), "{on_text}");
     assert!(
-        on_text.find("app:warp-pomodoro").expect("dependency")
+        on_text.find("app:warp-snapit").expect("dependency")
             < on_text.find("plugin:pomodoro").expect("plugin"),
         "the app dependency must be installed before the plugin: {on_text}"
     );
-    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let app_bin = home.join(".local/bin/warp-snapit");
     let plugin_dir = home.join(".warp/station/plugins/pomodoro");
     let plugin_json = plugin_dir.join("plugin.json");
     assert!(app_bin.is_file(), "{on_text}");
     assert!(plugin_json.is_file(), "{on_text}");
     assert_eq!(
         read_json(&plugin_json)["requires"],
-        json!(["app:warp-pomodoro"]),
+        json!(["app:warp-snapit"]),
         "{on_text}"
     );
     let apps = read_json(&home.join(".warp/apps.json"));
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-snapit"], json!(app_bin), "{apps}");
     assert!(
         !apps["apps"]
             .as_object()
@@ -4131,16 +4128,12 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
     assert_eq!(record["installed"], true, "{packages}");
     assert_eq!(record["source"]["kind"], "channel", "{packages}");
     assert_eq!(record["source"]["channel"], "team", "{packages}");
-    assert_eq!(
-        record["requires"],
-        json!(["app:warp-pomodoro"]),
-        "{packages}"
-    );
+    assert_eq!(record["requires"], json!(["app:warp-snapit"]), "{packages}");
     assert_eq!(record["executable"], Value::Null, "{packages}");
     assert_eq!(record["install_dir"], json!(plugin_dir), "{packages}");
     assert_eq!(record["files"], json!([plugin_json]), "{packages}");
     assert_eq!(
-        packages["packages"]["app:warp-pomodoro"]["source"]["kind"], "channel",
+        packages["packages"]["app:warp-snapit"]["source"]["kind"], "channel",
         "{packages}"
     );
 
@@ -4202,7 +4195,7 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
     );
 
     // A plugin can be a dependent too: its app dependency cannot be turned off.
-    let refused = run_in(&home, &home, &["packages", "off", "app:warp-pomodoro"]);
+    let refused = run_in(&home, &home, &["packages", "off", "app:warp-snapit"]);
     let refused_text = text(&refused);
     assert!(!refused.status.success(), "{refused_text}");
     assert!(
@@ -4260,7 +4253,7 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
         "{packages_after}"
     );
     assert_eq!(
-        packages_after["packages"]["app:warp-pomodoro"]["installed"], true,
+        packages_after["packages"]["app:warp-snapit"]["installed"], true,
         "{packages_after}"
     );
     let state_after = read_json(&home.join(".warp/channel-state.json"));
@@ -4269,7 +4262,7 @@ fn packages_channel_plugin_on_off_installs_app_dependency_and_tracks_state() {
         "{state_after}"
     );
     assert!(
-        state_after["apps"].get("warp-pomodoro").is_some(),
+        state_after["apps"].get("warp-snapit").is_some(),
         "{state_after}"
     );
 
@@ -4395,8 +4388,8 @@ fn packages_suite_plugin_on_off_keeps_the_app_registry_plugin_free() {
     let bundle = write_installable_bundle_with_plugins(
         tmp.path(),
         &[BundleApp {
-            id: "warp-pomodoro",
-            name: "Warp Pomodoro",
+            id: "warp-snapit",
+            name: "Warp SnapIt",
             version: "0.2.50",
             requires: &[],
         }],
@@ -4405,7 +4398,7 @@ fn packages_suite_plugin_on_off_keeps_the_app_registry_plugin_free() {
                 id: "pomodoro",
                 name: "Pomodoro",
                 version: "1.0.0",
-                requires: &["app:warp-pomodoro"],
+                requires: &["app:warp-snapit"],
                 executable: None,
             },
             BundlePlugin {
@@ -4488,16 +4481,16 @@ fn packages_suite_plugin_on_off_keeps_the_app_registry_plugin_free() {
     let on_text = text(&on);
     assert!(on.status.success(), "{on_text}");
     assert!(
-        on_text.find("app:warp-pomodoro").expect("dependency")
+        on_text.find("app:warp-snapit").expect("dependency")
             < on_text.find("plugin:pomodoro").expect("plugin"),
         "the suite app dependency must be installed first: {on_text}"
     );
-    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let app_bin = home.join(".local/bin/warp-snapit");
     let plugin_dir = home.join(".warp/station/plugins/pomodoro");
     assert!(app_bin.is_file(), "{on_text}");
     assert!(plugin_dir.join("plugin.json").is_file(), "{on_text}");
     let apps = read_json(&home.join(".warp/apps.json"));
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-snapit"], json!(app_bin), "{apps}");
     assert!(
         !apps["apps"]
             .as_object()
@@ -4508,7 +4501,7 @@ fn packages_suite_plugin_on_off_keeps_the_app_registry_plugin_free() {
     let state = read_json(&home.join(".warp/bundle-install.json"));
     assert_eq!(
         state["packages"],
-        json!(["app:warp-pomodoro", "plugin:pomodoro"]),
+        json!(["app:warp-snapit", "plugin:pomodoro"]),
         "{state}"
     );
     let packages = read_json(&home.join(".warp/packages.json"));
@@ -4532,9 +4525,9 @@ fn packages_suite_plugin_on_off_keeps_the_app_registry_plugin_free() {
         "removing the plugin must not remove its suite app dependency: {off_text}"
     );
     let apps = read_json(&home.join(".warp/apps.json"));
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-snapit"], json!(app_bin), "{apps}");
     let state = read_json(&home.join(".warp/bundle-install.json"));
-    assert_eq!(state["packages"], json!(["app:warp-pomodoro"]), "{state}");
+    assert_eq!(state["packages"], json!(["app:warp-snapit"]), "{state}");
 }
 
 #[cfg(unix)]
@@ -4548,7 +4541,7 @@ fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
         "focus-timer",
         "Focus Timer",
         "1.0.0",
-        &["app:warp-pomodoro"],
+        &["app:warp-snapit"],
         Some("bin/focus-timer"),
     );
     write_plugin_package(&local_dir, &manifest, Some("bin/focus-timer"));
@@ -4556,8 +4549,8 @@ fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
         tmp.path(),
         "team",
         &[ChannelApp {
-            id: "warp-pomodoro",
-            name: "Warp Pomodoro",
+            id: "warp-snapit",
+            name: "Warp SnapIt",
             version: "0.2.50",
             requires: &[],
         }],
@@ -4579,7 +4572,7 @@ fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
     assert!(line.starts_with("not installed"), "{line}");
     assert!(line.contains("name=\"Focus Timer\""), "{line}");
     assert!(line.contains("version=1.0.0"), "{line}");
-    assert!(line.contains("requires=app:warp-pomodoro"), "{line}");
+    assert!(line.contains("requires=app:warp-snapit"), "{line}");
     assert!(
         line.contains(&format!(
             "sources=local-plugin:{}",
@@ -4599,13 +4592,13 @@ fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
     assert!(executable.is_file(), "{on_text}");
     assert!(asset.is_file(), "{on_text}");
     assert!(
-        home.join(".local/bin/warp-pomodoro").is_file(),
+        home.join(".local/bin/warp-snapit").is_file(),
         "the app dependency is installed from its unique available source: {on_text}"
     );
     let apps = read_json(&home.join(".warp/apps.json"));
     assert_eq!(
-        apps["apps"]["warp-pomodoro"],
-        json!(home.join(".local/bin/warp-pomodoro")),
+        apps["apps"]["warp-snapit"],
+        json!(home.join(".local/bin/warp-snapit")),
         "{apps}"
     );
     assert!(
@@ -4625,7 +4618,7 @@ fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
     );
     assert_eq!(record["executable"], json!(executable), "{packages}");
     assert_eq!(
-        packages["packages"]["app:warp-pomodoro"]["source"]["kind"], "channel",
+        packages["packages"]["app:warp-snapit"]["source"]["kind"], "channel",
         "{packages}"
     );
 
@@ -4641,7 +4634,7 @@ fn packages_local_plugin_on_off_reinstalls_and_preserves_source_and_data() {
     assert!(extra.is_file(), "{off_text}");
     assert!(data.is_file(), "{off_text}");
     assert!(
-        home.join(".local/bin/warp-pomodoro").is_file(),
+        home.join(".local/bin/warp-snapit").is_file(),
         "the dependency stays when the plugin is removed: {off_text}"
     );
     let packages = read_json(&home.join(".warp/packages.json"));
@@ -4750,13 +4743,7 @@ fn packages_local_plugin_sources_require_the_manifest_contract_and_reserved_ids(
     let mismatch_dir = tmp.path().join("plugins/mismatch");
     write_plugin_package(
         &mismatch_dir,
-        &plugin_manifest(
-            "other",
-            "Other Plugin",
-            "1.0.0",
-            &["app:warp-pomodoro"],
-            None,
-        ),
+        &plugin_manifest("other", "Other Plugin", "1.0.0", &["app:warp-snapit"], None),
         None,
     );
     write_registry(
@@ -4835,13 +4822,7 @@ fn packages_local_plugin_sources_require_the_manifest_contract_and_reserved_ids(
     let reserved_dir = tmp.path().join("plugins/pomodoro-local");
     write_plugin_package(
         &reserved_dir,
-        &plugin_manifest(
-            "pomodoro",
-            "Pomodoro",
-            "1.0.0",
-            &["app:warp-pomodoro"],
-            None,
-        ),
+        &plugin_manifest("pomodoro", "Pomodoro", "1.0.0", &["app:warp-snapit"], None),
         None,
     );
     write_registry(
@@ -4885,13 +4866,7 @@ fn packages_local_plugin_sources_require_the_manifest_contract_and_reserved_ids(
     let reserved_other = tmp.path().join("plugins/reserved-other");
     write_plugin_package(
         &reserved_other,
-        &plugin_manifest(
-            "pomodoro",
-            "Pomodoro",
-            "1.0.0",
-            &["app:warp-pomodoro"],
-            None,
-        ),
+        &plugin_manifest("pomodoro", "Pomodoro", "1.0.0", &["app:warp-snapit"], None),
         None,
     );
     write_registry(
@@ -4917,6 +4892,72 @@ fn packages_local_plugin_sources_require_the_manifest_contract_and_reserved_ids(
     assert!(
         !home.join(".warp/station/plugins/other").exists(),
         "{reserved_other_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_local_plugin_sources_reject_native_library_manifests() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let native_dir = tmp.path().join("plugins/native-local");
+    let library = if cfg!(windows) {
+        "lib/native_local.dll"
+    } else {
+        "lib/libnative_local.so"
+    };
+    let mut manifest = plugin_manifest("native-local", "Native Local", "1.0.0", &[], None);
+    manifest["library"] = json!({platform_key(): library});
+    manifest["abi_version"] = json!(1);
+    write_plugin_package(&native_dir, &manifest, None);
+    write_file(&native_dir.join(library), "native library");
+    write_registry(
+        &home,
+        [],
+        [(
+            "plugin:native-local".to_string(),
+            source_local_plugin(&native_dir),
+        )],
+    );
+    let registry_before = fs::read(home.join(".warp/packages.json")).expect("registry before");
+
+    let list = run_in(&home, &home, &["packages", "list", "--kind", "plugin"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    let line = line_for(&list_text, "plugin:native-local");
+    assert!(
+        line.contains("(unavailable:") && line.contains("native library"),
+        "a native local-plugin source must be reported unavailable: {line}"
+    );
+    assert!(
+        line.contains("channel or suite bundle"),
+        "the reason names trusted package sources: {line}"
+    );
+
+    let on = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:native-local",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    let on_text = text(&on);
+    assert!(!on.status.success(), "{on_text}");
+    assert!(on_text.contains("native library"), "{on_text}");
+    assert!(on_text.contains("channel or suite bundle"), "{on_text}");
+    assert!(
+        !home.join(".warp/station/plugins/native-local").exists(),
+        "{on_text}"
+    );
+    assert_eq!(
+        fs::read(home.join(".warp/packages.json")).expect("registry after rejection"),
+        registry_before,
+        "rejecting a native local-plugin source must not change the registry"
     );
 }
 
@@ -5131,8 +5172,8 @@ fn packages_plugin_on_reports_ambiguous_sources_and_honors_source_and_channel() 
         tmp.path(),
         "beta",
         &[ChannelApp {
-            id: "warp-pomodoro",
-            name: "Warp Pomodoro",
+            id: "warp-snapit",
+            name: "Warp SnapIt",
             version: "0.2.50",
             requires: &[],
         }],
@@ -5140,7 +5181,7 @@ fn packages_plugin_on_reports_ambiguous_sources_and_honors_source_and_channel() 
             id: "beta-plugin",
             name: "Beta Plugin",
             version: "0.7.0",
-            requires: &["app:warp-pomodoro"],
+            requires: &["app:warp-snapit"],
             executable: None,
         }],
     );
@@ -5317,7 +5358,7 @@ fn packages_plugin_on_reports_ambiguous_sources_and_honors_source_and_channel() 
         "{from_beta_text}"
     );
     assert!(
-        home.join(".local/bin/warp-pomodoro").is_file(),
+        home.join(".local/bin/warp-snapit").is_file(),
         "{from_beta_text}"
     );
     let packages = read_json(&home.join(".warp/packages.json"));
@@ -5425,7 +5466,7 @@ fn install_bundle_rejects_plugins_with_missing_requires_or_channel_conflicts() {
             id: "pomodoro",
             name: "Pomodoro",
             version: "1.0.0",
-            requires: &["app:warp-pomodoro"],
+            requires: &["app:warp-snapit"],
             executable: None,
         }],
     );
@@ -5433,7 +5474,7 @@ fn install_bundle_rejects_plugins_with_missing_requires_or_channel_conflicts() {
     let install_text = text(&install);
     assert!(!install.status.success(), "{install_text}");
     assert!(
-        install_text.contains("app:warp-pomodoro")
+        install_text.contains("app:warp-snapit")
             && install_text.contains("not in the bundle's package index"),
         "{install_text}"
     );
@@ -5756,8 +5797,8 @@ fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
     let bundle = write_installable_bundle_with_plugins(
         tmp.path(),
         &[BundleApp {
-            id: "warp-pomodoro",
-            name: "Warp Pomodoro",
+            id: "warp-snapit",
+            name: "Warp SnapIt",
             version: "0.2.50",
             requires: &[],
         }],
@@ -5765,14 +5806,14 @@ fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
             id: "pomodoro",
             name: "Pomodoro",
             version: "1.0.0",
-            requires: &["app:warp-pomodoro"],
+            requires: &["app:warp-snapit"],
             executable: None,
         }],
     );
     let canonical_bundle = canonical(&bundle);
     let install = install_bundle(&home, &bundle);
     assert!(install.status.success(), "{}", text(&install));
-    let app_bin = home.join(".local/bin/warp-pomodoro");
+    let app_bin = home.join(".local/bin/warp-snapit");
     let plugin_dir = home.join(".warp/station/plugins/pomodoro");
     assert!(app_bin.is_file(), "{}", text(&install));
     assert!(plugin_dir.join("plugin.json").is_file());
@@ -5795,11 +5836,11 @@ fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
         "{off_text}"
     );
     let apps = read_json(&home.join(".warp/apps.json"));
-    assert_eq!(apps["apps"]["warp-pomodoro"], json!(app_bin), "{apps}");
+    assert_eq!(apps["apps"]["warp-snapit"], json!(app_bin), "{apps}");
     let state = read_json(&home.join(".warp/bundle-install.json"));
     assert_eq!(
         state["packages"],
-        json!(["app:warp-pomodoro"]),
+        json!(["app:warp-snapit"]),
         "only the plugin leaves the bundle membership: {state}"
     );
     assert_eq!(state["bundle"], json!(canonical_bundle), "{state}");
@@ -5809,7 +5850,7 @@ fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
         "{packages}"
     );
     assert_eq!(
-        packages["packages"]["app:warp-pomodoro"]["installed"], true,
+        packages["packages"]["app:warp-snapit"]["installed"], true,
         "{packages}"
     );
 
@@ -5855,7 +5896,7 @@ fn retired_channel_packages_are_listed_unavailable_and_refuse_install() {
                     "archive": "gone-plugin-2.0.0-linux.tar.gz",
                     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
                     "tag": "artifacts/plugins/gone-plugin/linux-x64/0000000000000000000000000000000000000000000000000000000000000000",
-                    "requires": ["app:warp-pomodoro"],
+                    "requires": ["app:warp-snapit"],
                 }
             }
         }
@@ -5873,7 +5914,7 @@ fn retired_channel_packages_are_listed_unavailable_and_refuse_install() {
         "{list_text}"
     );
     assert!(
-        list_text.contains("requires=app:warp-pomodoro"),
+        list_text.contains("requires=app:warp-snapit"),
         "{list_text}"
     );
 
