@@ -310,8 +310,8 @@ and optional `executable` keyed `linux`/`windows`.
 
 Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
 `snapit`, `keep_awake`, `opencode`, `deepseek`, `warp_agent`, `warp_notes`,
-`pomodoro`, `general`, `changes`, `files`, `workflow`, `notifications`,
-`palette`, `layout`.
+`pomodoro`, `plugins`, `general`, `changes`, `files`, `workflow`,
+`notifications`, `palette`, `layout`.
 
 - `nuget_local`: `enable_nuget` (true), `watch_folder` (null),
   `nuget_package_filter` (`*.nupkg`), `file_copy_delay_ms` (2000),
@@ -367,10 +367,20 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   `variant` (null). The warp-agent path comes from `~/.warp/apps.json`.
 - `warp_notes`: `enable_warp_notes` (true). The warp-notes path comes from
   `~/.warp/apps.json`.
-- `pomodoro`: `enable_pomodoro` (true). The section only routes the rail page
-  and the launch; the executable path comes from `~/.warp/apps.json`, and the
-  timer's own durations, long-break cycle, auto-start and notification settings
-  live in `~/.warp/pomodoro/settings.json`.
+- `plugins`: `enabled` (map of bare plugin id to bool; absent means inactive,
+  except for the first-party Pomodoro legacy default below). Activation is
+  Station-owned and separate from Installer package installation in
+  `~/.warp/packages.json`; Installer install/remove never writes this map.
+  Explicit Settings toggles write this map and preserve legacy keys and
+  unknown fields. Suite apps activation switches keep their existing settings
+  and are shown only for installed app packages.
+- `pomodoro`: `enable_pomodoro` (true; legacy compatibility fallback). Pomodoro
+  is activated through the installed first-party `plugin:pomodoro` package in
+  Settings → Plugins when `plugins.enabled.pomodoro` is present; otherwise this
+  legacy value (default true) applies. The section routes the rail page and
+  launch; the executable path comes from `~/.warp/apps.json`, and the timer's
+  own durations, long-break cycle, auto-start and notification settings live in
+  `~/.warp/pomodoro/settings.json`.
 - `general`: `start_minimized` (false), `start_at_boot` (false),
   `notes_store_path` (""), `show_tooltips` (true), `text_size` (null),
   `reduce_motion` (false).

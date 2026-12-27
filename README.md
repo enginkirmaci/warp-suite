@@ -731,8 +731,10 @@ together. When one changes, update the other side in the **same** commit.
   toasts over a closed app. A second launch forwards `focus` and exits. The
   durations, the long-break cycle, auto-start, notifications, the alert sound
   and the window mode (full dashboard or mini card) live in the app's own
-  settings; Warp Station keeps only `pomodoro.enable_pomodoro`, and launches
-  the binary named by the app registry.
+  settings; Warp Station activates Pomodoro through the first-party
+  `plugin:pomodoro` package (requiring `app:warp-pomodoro`) in Settings →
+  Plugins, with the legacy `pomodoro.enable_pomodoro` value as fallback/default,
+  and launches the binary named by the app registry.
 - **Per-user layout** (`~/.warp`): every app's own data sits in its own
   folder — `station/` (including installed plugins in `station/plugins/<id>/`
   and their data in `station/plugin-data/<id>/`), `agent/`, `notes/`,
