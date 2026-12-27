@@ -189,6 +189,8 @@ pub fn bundle_state_for(channel_state_path: &Path) -> PathBuf {
 pub(super) struct FileSnapshot {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
+    #[cfg(unix)]
+    mode: Option<u32>,
 }
 
 impl FileSnapshot {
@@ -200,10 +202,31 @@ impl FileSnapshot {
                 return Err(error).with_context(|| format!("read {}", path.display()));
             }
         };
+        #[cfg(unix)]
+        let mode = if bytes.is_some() {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::metadata(path)
+                .ok()
+                .map(|metadata| metadata.permissions().mode() & 0o7777)
+        } else {
+            None
+        };
         Ok(Self {
             path: path.to_path_buf(),
             bytes,
+            #[cfg(unix)]
+            mode,
         })
+    }
+
+    /// A snapshot of a path that did not exist before this operation.
+    pub(super) fn missing(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            bytes: None,
+            #[cfg(unix)]
+            mode: None,
+        }
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -222,8 +245,17 @@ impl FileSnapshot {
             return Ok(());
         }
         match &self.bytes {
-            Some(bytes) => super::support::write_bytes_atomic(&self.path, bytes)
-                .with_context(|| format!("restore {}", self.path.display())),
+            Some(bytes) => {
+                super::support::write_bytes_atomic(&self.path, bytes)
+                    .with_context(|| format!("restore {}", self.path.display()))?;
+                #[cfg(unix)]
+                if let Some(mode) = self.mode {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&self.path, fs::Permissions::from_mode(mode))
+                        .with_context(|| format!("restore mode of {}", self.path.display()))?;
+                }
+                Ok(())
+            }
             None => {
                 let _ = remove_file_if_exists(&self.path)?;
                 Ok(())
@@ -303,6 +335,29 @@ pub fn install_archive(
     registry_path: &Path,
     roots: &InstallRoots,
 ) -> anyhow::Result<InstalledApp> {
+    install_archive_with(archive, info, previous, registry_path, roots, false)
+}
+
+/// Install a fresh package payload for `packages on`; a failed install removes
+/// the files this call wrote instead of leaving a partial install.
+pub(super) fn install_archive_fresh(
+    archive: &Path,
+    info: &PayloadInfo<'_>,
+    previous: Option<&InstalledApp>,
+    registry_path: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<InstalledApp> {
+    install_archive_with(archive, info, previous, registry_path, roots, true)
+}
+
+fn install_archive_with(
+    archive: &Path,
+    info: &PayloadInfo<'_>,
+    previous: Option<&InstalledApp>,
+    registry_path: &Path,
+    roots: &InstallRoots,
+    cleanup_on_failure: bool,
+) -> anyhow::Result<InstalledApp> {
     let tmp = tempfile::tempdir().context("create payload staging directory")?;
     let extracted = tmp.path().join("extracted");
     match info.format {
@@ -311,7 +366,14 @@ pub fn install_archive(
         other => bail!("unsupported payload format `{other}`"),
     }
     let payload = package::payload_root(&extracted)?;
-    install_payload_dir(&payload, info, previous, registry_path, roots)
+    install_payload_dir_with(
+        &payload,
+        info,
+        previous,
+        registry_path,
+        roots,
+        cleanup_on_failure,
+    )
 }
 
 /// Install a payload directory already staged by a build. This is the
@@ -322,6 +384,29 @@ pub(super) fn install_payload_dir(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+) -> anyhow::Result<InstalledApp> {
+    install_payload_dir_with(payload, info, previous, registry_path, roots, false)
+}
+
+/// Install a fresh local payload for `packages on`; a failed install removes
+/// the files this call wrote instead of leaving a partial install.
+pub(super) fn install_payload_dir_fresh(
+    payload: &Path,
+    info: &PayloadInfo<'_>,
+    previous: Option<&InstalledApp>,
+    registry_path: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<InstalledApp> {
+    install_payload_dir_with(payload, info, previous, registry_path, roots, true)
+}
+
+fn install_payload_dir_with(
+    payload: &Path,
+    info: &PayloadInfo<'_>,
+    previous: Option<&InstalledApp>,
+    registry_path: &Path,
+    roots: &InstallRoots,
+    cleanup_on_failure: bool,
 ) -> anyhow::Result<InstalledApp> {
     for bin in info.bins {
         let path = if info.platform == "windows-x64" {
@@ -334,9 +419,9 @@ pub(super) fn install_payload_dir(
         }
     }
     let (executable, files) = if info.platform == "windows-x64" {
-        install_windows(payload, info, roots, registry_path)?
+        install_windows(payload, info, roots, registry_path, cleanup_on_failure)?
     } else if info.platform == "linux-x64" {
-        install_linux(payload, info, roots, registry_path)?
+        install_linux(payload, info, roots, registry_path, cleanup_on_failure)?
     } else {
         bail!("unsupported install platform `{}`", info.platform);
     };
@@ -754,6 +839,7 @@ fn install_windows(
     info: &PayloadInfo<'_>,
     roots: &InstallRoots,
     registry_path: &Path,
+    cleanup_on_failure: bool,
 ) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     if info.gui_bin.is_empty() {
         bail!("{} has no GUI executable name in the manifest", info.app_id);
@@ -780,7 +866,10 @@ fn install_windows(
     ));
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&backup);
-    copy_tree(payload, &staging)?;
+    if let Err(error) = copy_tree(payload, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
 
     let had_old = app_dir.exists();
     if had_old {
@@ -800,26 +889,47 @@ fn install_windows(
             )
         });
     }
-    if had_old {
+    if had_old && !cleanup_on_failure {
         let _ = fs::remove_dir_all(&backup);
     }
 
-    let executable = app_dir.join(info.gui_bin);
-    let mut files = walk_files(&app_dir, &[])?
-        .into_iter()
-        .map(|relative| app_dir.join(relative))
-        .collect::<Vec<_>>();
-    files.sort();
-    if !files.contains(&executable) {
-        // walk_files is relative to the app directory, so the executable is in
-        // the list; this is a defensive check for a broken payload copy.
-        bail!("installed payload has no {}", executable.display());
+    let installed = (|| -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+        let executable = app_dir.join(info.gui_bin);
+        let mut files = walk_files(&app_dir, &[])?
+            .into_iter()
+            .map(|relative| app_dir.join(relative))
+            .collect::<Vec<_>>();
+        files.sort();
+        if !files.contains(&executable) {
+            // walk_files is relative to the app directory, so the executable is in
+            // the list; this is a defensive check for a broken payload copy.
+            bail!("installed payload has no {}", executable.display());
+        }
+        registry_set(registry_path, info.app_id, &executable)?;
+        if let Some(shortcut) = create_start_menu_shortcut(info, &executable, &roots.appdata) {
+            files.push(shortcut);
+        }
+        Ok((executable, files))
+    })();
+    match installed {
+        Ok(value) => {
+            if had_old && cleanup_on_failure {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            if cleanup_on_failure {
+                let _ = fs::remove_dir_all(&app_dir);
+                if had_old {
+                    let _ = fs::rename(&backup, &app_dir);
+                } else {
+                    let _ = fs::remove_dir_all(&backup);
+                }
+            }
+            Err(error)
+        }
     }
-    registry_set(registry_path, info.app_id, &executable)?;
-    if let Some(shortcut) = create_start_menu_shortcut(info, &executable, &roots.appdata) {
-        files.push(shortcut);
-    }
-    Ok((executable, files))
 }
 
 fn install_linux(
@@ -827,6 +937,7 @@ fn install_linux(
     info: &PayloadInfo<'_>,
     roots: &InstallRoots,
     registry_path: &Path,
+    cleanup_on_failure: bool,
 ) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     let gui_source = payload.join("bin").join(info.gui_bin);
     if !gui_source.is_file() {
@@ -907,8 +1018,10 @@ fn install_linux(
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            for path in &written {
-                let _ = remove_file_if_exists(path);
+            if cleanup_on_failure {
+                for path in &written {
+                    let _ = remove_file_if_exists(path);
+                }
             }
             Err(error)
         }
@@ -1032,11 +1145,20 @@ pub(super) fn refresh_desktop_caches(data_root: &Path) {
     {}
 }
 
+/// The executable path that may own an HKCU Run value, or `None` for an empty
+/// path. An empty filter would match every Run value in the registry.
+fn autostart_target(executable: &Path) -> Option<&Path> {
+    (!executable.as_os_str().is_empty()).then_some(executable)
+}
+
 /// Remove HKCU Run values that launch the app being uninstalled. Apps own
 /// their autostart setting; this only clears the dangling value left behind
 /// when the installed executable disappears (for example Warp Scribe's
 /// `WarpScribe` value).
 fn remove_autostart_values(executable: &Path) {
+    let Some(target) = autostart_target(executable) else {
+        return;
+    };
     if !cfg!(windows) {
         return;
     }
@@ -1052,17 +1174,17 @@ if (Test-Path $key) { \
 }";
     let status = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("WARP_SUITE_TARGET", executable)
+        .env("WARP_SUITE_TARGET", target)
         .status();
     match status {
         Ok(status) if status.success() => {}
         Ok(status) => eprintln!(
             "warning: could not clear autostart entries for {} ({status})",
-            executable.display()
+            target.display()
         ),
         Err(error) => eprintln!(
             "warning: could not clear autostart entries for {} ({error})",
-            executable.display()
+            target.display()
         ),
     }
 }
@@ -1088,15 +1210,8 @@ pub fn uninstall(
     Ok(removed)
 }
 
-/// Remove the given files of one installed package. Windows app directories
-/// are pruned only when no files remain under them, so a shared or user file
-/// keeps its directory.
-pub(super) fn uninstall_files(
-    executable: &Path,
-    platform: &str,
-    files: &[PathBuf],
-    app_id: &str,
-) -> anyhow::Result<usize> {
+/// Remove files only, without autostart or app-directory side effects.
+pub(super) fn remove_files_only(files: &[PathBuf], app_id: &str) -> anyhow::Result<usize> {
     let mut removed = 0;
     let mut failures = Vec::new();
     for path in files {
@@ -1113,17 +1228,41 @@ pub(super) fn uninstall_files(
             failures.join("\n")
         );
     }
-    if platform == "windows-x64" {
-        remove_autostart_values(executable);
-        let app_dir = executable
-            .parent()
-            .filter(|parent| parent.file_name().is_some_and(|name| name == app_id));
-        if let Some(app_dir) = app_dir
-            && app_dir.is_dir()
-            && walk_files(app_dir, &[]).is_ok_and(|remaining| remaining.is_empty())
-        {
-            let _ = fs::remove_dir_all(app_dir);
-        }
+    Ok(removed)
+}
+
+/// Remove an empty Windows app directory after its files are gone. Never
+/// touches autostart values or a non-empty directory.
+pub(super) fn prune_empty_app_dir(executable: &Path, app_id: &str) {
+    let Some(target) = autostart_target(executable) else {
+        return;
+    };
+    let app_dir = target
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == app_id));
+    if let Some(app_dir) = app_dir
+        && app_dir.is_dir()
+        && walk_files(app_dir, &[]).is_ok_and(|remaining| remaining.is_empty())
+    {
+        let _ = fs::remove_dir_all(app_dir);
+    }
+}
+
+/// Remove the given files of one installed package. Windows app directories
+/// are pruned only when no files remain under them, so a shared or user file
+/// keeps its directory.
+pub(super) fn uninstall_files(
+    executable: &Path,
+    platform: &str,
+    files: &[PathBuf],
+    app_id: &str,
+) -> anyhow::Result<usize> {
+    let removed = remove_files_only(files, app_id)?;
+    if platform == "windows-x64"
+        && let Some(target) = autostart_target(executable)
+    {
+        remove_autostart_values(target);
+        prune_empty_app_dir(target, app_id);
     }
     Ok(removed)
 }
@@ -1764,29 +1903,89 @@ fn bundle_package_files_for_state(
     Ok(files.into_iter().collect())
 }
 
-fn unmatched_suite_records(
+fn normalize_path_for_install(path: &Path) -> PathBuf {
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn bundle_derived_files(bundle: &Path, platform: &str, roots: &InstallRoots) -> Vec<PathBuf> {
+    let mut files = BTreeSet::new();
+    let folders: &[&str] = if platform == "windows-x64" {
+        &["apps"]
+    } else {
+        &["bin", "applications", "icons", "share"]
+    };
+    for folder in folders {
+        let directory = bundle.join(folder);
+        if !directory.is_dir() {
+            continue;
+        }
+        let Ok(relatives) = walk_files(&directory, &[]) else {
+            continue;
+        };
+        for relative in relatives {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            let bundle_relative = format!("{folder}/{relative}");
+            if let Ok(destination) = bundle_destination(platform, &bundle_relative, roots) {
+                files.insert(destination);
+            }
+        }
+    }
+    if platform == "windows-x64" {
+        for name in ["warp-installer.exe", "warp-suite.exe"] {
+            if bundle.join(name).is_file() {
+                files.insert(roots.windows_prefix.join(name));
+            }
+        }
+    }
+    files.into_iter().collect()
+}
+
+fn is_legacy_bundle_state(state: &BundleInstallState) -> bool {
+    !bundle_source_present(state)
+        && state.packages.is_empty()
+        && (!state.apps.is_empty() || !state.files.is_empty())
+}
+
+/// Every Suite record uninstall --bundle may sweep: records identified by the
+/// bundle state, plus records whose own source bundle/index still validates
+/// (recovery from missing or stale bundle state). Unresolvable records fail
+/// clearly instead of being left behind.
+fn suite_records_to_sweep(
     packages: &PackageRegistry,
     state: &BundleInstallState,
-) -> anyhow::Result<Vec<PackageId>> {
+) -> anyhow::Result<Vec<PackageRecord>> {
     let file = packages
         .load()
         .with_context(|| format!("read package registry {}", packages.path().display()))?;
     let matched = bundle_package_ids_for_state(&file, state);
-    Ok(file
-        .packages
-        .iter()
-        .filter(|(id, record)| {
-            matches!(record.source, PackageSource::Suite { .. }) && !matched.contains(*id)
-        })
-        .map(|(id, _)| id.clone())
-        .collect())
-}
-
-fn remove_bundle_package_records(file: &mut PackagesFile, state: &BundleInstallState) {
-    let ids = bundle_package_ids_for_state(file, state);
-    for id in ids {
-        file.remove(&id);
+    let roots = InstallRoots::from_env();
+    let mut sweep = Vec::new();
+    let mut unresolved = Vec::new();
+    for (id, record) in &file.packages {
+        if !matches!(record.source, PackageSource::Suite { .. }) {
+            continue;
+        }
+        if matched.contains(id)
+            || super::packages::suite_record_validates_own_source(record, state, &roots)
+        {
+            sweep.push(record.clone());
+        } else {
+            unresolved.push(id.clone());
+        }
     }
+    if !unresolved.is_empty() {
+        bail!(
+            "the installed bundle state does not identify and the record's own bundle/index \
+             does not validate these suite packages ({}); restore the bundle install state or \
+             remove them with `warp-installer packages off <id>` before uninstalling the bundle",
+            unresolved
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(sweep)
 }
 
 /// Remove app-registry entries whose path is one of the swept package
@@ -2108,23 +2307,20 @@ pub fn uninstall_bundle(
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
-    let unmatched = unmatched_suite_records(packages, &state)?;
-    if !unmatched.is_empty() {
-        bail!(
-            "the installed bundle state does not identify these suite packages ({}); \
-             restore the bundle install state or remove them with \
-             `warp-installer packages off <id>` before uninstalling the bundle",
-            unmatched
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
+    let records = if is_legacy_bundle_state(&state) {
+        Vec::new()
+    } else {
+        suite_records_to_sweep(packages, &state)?
+    };
     let mut targets = state.files.clone();
-    targets.extend(bundle_package_files_for_state(packages, &state)?);
+    for record in &records {
+        targets.extend(record.files.iter().cloned());
+        if let Some(executable) = &record.executable {
+            targets.push(executable.clone());
+        }
+    }
     running::close_running(&targets, close)?;
-    uninstall_bundle_files(state_path, registry_path, packages)
+    uninstall_bundle_files(state_path, registry_path, packages, &records)
 }
 
 fn remove_bundle_state_files(
@@ -2190,20 +2386,39 @@ fn uninstall_bundle_files(
     state_path: &Path,
     registry_path: &Path,
     packages: &PackageRegistry,
+    records: &[PackageRecord],
 ) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
-    let records = bundle_package_records_for_state(packages, &state)?;
     let mut package_files = BTreeSet::new();
     let mut executables = Vec::new();
-    for record in &records {
+    for record in records {
         package_files.extend(record.files.iter().cloned());
         if let Some(executable) = &record.executable {
             executables.push(executable.clone());
         }
     }
+    if state.files.is_empty() {
+        // The bundle state was lost or never recorded its shared files; derive
+        // the bundle's own files from each validated record's source bundle.
+        let roots = InstallRoots::from_env();
+        let mut bundles = BTreeSet::new();
+        for record in records {
+            if let PackageSource::Suite { bundle } = &record.source {
+                let platform = if record.platform.trim().is_empty() {
+                    host_platform()
+                } else {
+                    record.platform.as_str()
+                };
+                bundles.insert((normalize_path_for_install(bundle), platform.to_string()));
+            }
+        }
+        for (bundle, platform) in bundles {
+            package_files.extend(bundle_derived_files(&bundle, &platform, &roots));
+        }
+    }
     let package_files: Vec<PathBuf> = package_files.into_iter().collect();
     let removed = remove_bundle_state_files(&state, &package_files, registry_path)?;
-    for record in &records {
+    for record in records {
         if record.kind == PackageKind::Plugin
             && let Some(install_dir) = &record.install_dir
             && install_dir.is_dir()
@@ -2214,10 +2429,17 @@ fn uninstall_bundle_files(
         }
     }
     remove_app_registry_executables(registry_path, &executables)?;
-    if !state.packages.is_empty() || bundle_source_present(&state) {
+    if !records.is_empty() {
         packages
             .update(|file| {
-                remove_bundle_package_records(file, &state);
+                for record in records {
+                    if file
+                        .record(&record.id)
+                        .is_some_and(|current| current.source == record.source)
+                    {
+                        file.remove(&record.id);
+                    }
+                }
                 Ok(())
             })
             .with_context(|| {
@@ -2942,6 +3164,66 @@ mod tests {
         assert!(
             file.installed(&PackageId::app("warp-notes").expect("app id"))
                 .is_some()
+        );
+    }
+    #[test]
+    fn empty_autostart_target_is_ignored_portably() {
+        assert_eq!(autostart_target(Path::new("")), None);
+        assert_eq!(
+            autostart_target(Path::new("warp-notes")),
+            Some(Path::new("warp-notes"))
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let plain = tmp.path().join("plain-file");
+        fs::write(&plain, "content").expect("write plain file");
+        let removed = uninstall_files(
+            Path::new(""),
+            "windows-x64",
+            std::slice::from_ref(&plain),
+            "warp-demo",
+        )
+        .expect("files-only uninstall with an empty executable");
+        assert_eq!(removed, 1);
+        assert!(!plain.exists());
+    }
+
+    #[test]
+    fn failed_fresh_install_cleans_written_files_but_update_does_not() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let archive = tar_payload(tmp.path());
+        let bins = vec!["demo".to_string()];
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("plugins"),
+        };
+        let registry_path = tmp.path().join("apps.json");
+        let obstruction = roots.data_root.join("applications");
+        if let Some(parent) = obstruction.parent() {
+            fs::create_dir_all(parent).expect("mkdir data root");
+        }
+        fs::write(&obstruction, "not a directory").expect("write obstruction");
+
+        let fresh = install_archive_fresh(&archive, &info(&bins), None, &registry_path, &roots);
+        assert!(fresh.is_err(), "fresh install must fail at the obstruction");
+        assert!(
+            !roots.bin_root.join("demo").exists(),
+            "fresh install cleanup must remove the binary it wrote"
+        );
+
+        fs::create_dir_all(&roots.bin_root).expect("mkdir bin root");
+        fs::write(roots.bin_root.join("demo"), "previous binary").expect("write previous binary");
+        let update = install_archive(&archive, &info(&bins), None, &registry_path, &roots);
+        assert!(
+            update.is_err(),
+            "update install must fail at the obstruction"
+        );
+        assert!(
+            roots.bin_root.join("demo").is_file(),
+            "an update failure must not delete the previously installed binary"
         );
     }
 }

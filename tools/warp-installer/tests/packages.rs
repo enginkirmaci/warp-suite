@@ -2812,15 +2812,7 @@ fn packages_off_refuses_out_of_root_and_mismatched_records_without_deleting() {
             requires: &[],
         }],
     );
-    let bundle_b = write_installable_bundle(
-        &tmp.path().join("bundle-b"),
-        &[BundleApp {
-            id: "warp-notes",
-            name: "Warp Notes",
-            version: "0.1.71",
-            requires: &[],
-        }],
-    );
+    let bundle_b = tmp.path().join("missing-bundle-b");
     let notes_bin = home.join(".local/bin/warp-notes");
     let notes_desktop = home.join(".local/share/applications/warp-notes.desktop");
     write_file(&notes_bin, "app");
@@ -3309,6 +3301,10 @@ fn packages_on_rolls_back_dependency_files_and_registries_when_a_later_install_f
     let apps_before = read_json(&apps_path);
     let state_before = fs::read(&state_path).expect("state before");
     let packages_before = fs::read(&packages_path).expect("packages before");
+    let user_dep = home.join(".local/bin/dep-app");
+    let user_main = home.join(".local/bin/main-app");
+    write_file(&user_dep, "user dependency file");
+    write_file(&user_main, "user main file");
 
     let output = run_in(
         &home,
@@ -3321,9 +3317,17 @@ fn packages_on_rolls_back_dependency_files_and_registries_when_a_later_install_f
         rendered.contains("missing-bin"),
         "the install failure must name the missing payload binary: {rendered}"
     );
+    assert_eq!(
+        fs::read_to_string(&user_dep).expect("pre-existing dependency file"),
+        "user dependency file",
+        "a rolled-back dependency install must restore the file it replaced: {rendered}"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_main).expect("pre-existing main file"),
+        "user main file",
+        "a failed install before writing must not delete a pre-existing planned destination: {rendered}"
+    );
     for file in [
-        home.join(".local/bin/dep-app"),
-        home.join(".local/bin/main-app"),
         home.join(".local/share/applications/dep-app.desktop"),
         home.join(".local/share/applications/main-app.desktop"),
     ] {
@@ -3533,7 +3537,7 @@ fn packages_suite_dependencies_must_come_from_the_installed_bundle() {
 
 #[cfg(unix)]
 #[test]
-fn packages_off_repairs_without_bundle_state_and_unbundle_fails_clearly_without_it() {
+fn packages_off_repairs_without_bundle_state_and_unbundle_resolves_validated_records() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).expect("mkdir home");
@@ -3575,20 +3579,43 @@ fn packages_off_repairs_without_bundle_state_and_unbundle_fails_clearly_without_
         "repairing off records the bundle source again"
     );
 
+    // uninstall --bundle resolves a missing-state Suite record through its own
+    // validated bundle/index and sweeps it.
     let reinstall = install_bundle(&home, &bundle);
     assert!(reinstall.status.success(), "{}", text(&reinstall));
     fs::remove_file(&state_path).expect("remove bundle state again");
     let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
     let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
     assert!(
-        !uninstall.status.success(),
-        "uninstall --bundle must not report success while suite records remain: {uninstall_text}"
+        !home.join(".local/bin/warp-notes").exists(),
+        "{uninstall_text}"
     );
     assert!(
-        uninstall_text.contains("app:warp-notes")
-            && uninstall_text.contains("bundle install state")
-            && uninstall_text.contains("packages off"),
-        "the failure must name the unmatched records and the repair command: {uninstall_text}"
+        !home.join(".local/bin/warp-installer").exists(),
+        "{uninstall_text}"
+    );
+    assert!(!state_path.exists(), "{uninstall_text}");
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_none(),
+        "uninstall --bundle must sweep the own-validated record: {uninstall_text}"
+    );
+
+    // If the record's own bundle/index cannot be validated either, fail
+    // clearly instead of leaving the record behind with a success message.
+    let reinstall = install_bundle(&home, &bundle);
+    assert!(reinstall.status.success(), "{}", text(&reinstall));
+    fs::remove_file(&state_path).expect("remove bundle state a third time");
+    let parked = tmp.path().join("bundle-parked");
+    fs::rename(&bundle, &parked).expect("park bundle");
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(!uninstall.status.success(), "{uninstall_text}");
+    assert!(
+        uninstall_text.contains("app:warp-notes") && uninstall_text.contains("packages off"),
+        "the failure must name the unresolved record and the repair command: {uninstall_text}"
     );
     assert!(
         home.join(".local/bin/warp-notes").is_file(),
@@ -3599,6 +3626,68 @@ fn packages_off_repairs_without_bundle_state_and_unbundle_fails_clearly_without_
             .get("app:warp-notes")
             .is_some(),
         "{uninstall_text}"
+    );
+    fs::rename(&parked, &bundle).expect("restore bundle");
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_off_and_uninstall_recover_mismatched_bundle_records() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+    let state_path = home.join(".warp/bundle-install.json");
+    let wrong_bundle = tmp.path().join("another-bundle");
+    let mut state = read_json(&state_path);
+    state["bundle"] = json!(wrong_bundle);
+    state["packages"] = json!([]);
+    state["apps"] = json!({});
+    write_json(&state_path, &state);
+
+    // packages off validates the record against its own source bundle/index
+    // even when the bundle state names another bundle and has no membership.
+    let off = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!home.join(".local/bin/warp-notes").exists(), "{off_text}");
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_none(),
+        "{off_text}"
+    );
+
+    let reinstall = install_bundle(&home, &bundle);
+    assert!(reinstall.status.success(), "{}", text(&reinstall));
+    let mut state = read_json(&state_path);
+    state["bundle"] = json!(wrong_bundle);
+    state["packages"] = json!([]);
+    state["apps"] = json!({});
+    write_json(&state_path, &state);
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(uninstall.status.success(), "{uninstall_text}");
+    assert!(
+        !home.join(".local/bin/warp-notes").exists(),
+        "{uninstall_text}"
+    );
+    assert!(!state_path.exists(), "{uninstall_text}");
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_none(),
+        "uninstall --bundle must sweep the own-validated mismatched record: {uninstall_text}"
     );
 }
 
@@ -3655,6 +3744,30 @@ fn legacy_bundle_reinstall_does_not_read_or_write_a_corrupt_package_registry() {
         home.join(".warp/bundle-install.json").is_file(),
         "{reinstall_text}"
     );
+
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(
+        uninstall.status.success(),
+        "uninstalling a legacy bundle must not read the package registry: {uninstall_text}"
+    );
+    assert!(
+        !home.join(".local/bin/warp-notes").exists(),
+        "{uninstall_text}"
+    );
+    assert!(
+        !home.join(".warp/bundle-install.json").exists(),
+        "{uninstall_text}"
+    );
+    assert_eq!(
+        fs::read(&packages_path).expect("corrupt registry after uninstall"),
+        corrupt,
+        "uninstalling a legacy bundle must leave the package registry untouched: {uninstall_text}"
+    );
+    assert!(
+        !home.join(".warp/packages.json.lock").exists(),
+        "uninstalling a legacy bundle must not create a package registry lock: {uninstall_text}"
+    );
 }
 
 #[cfg(unix)]
@@ -3683,6 +3796,8 @@ fn packages_local_on_cleans_up_a_partial_install_failure() {
     // applications directory because a regular file occupies its path.
     let obstruction = home.join(".local/share/applications");
     write_file(&obstruction, "user file");
+    let user_bin = home.join(".local/bin/partial-app");
+    write_file(&user_bin, "user binary");
 
     let output = run_in(
         &home,
@@ -3701,9 +3816,10 @@ fn packages_local_on_cleans_up_a_partial_install_failure() {
         rendered.contains("applications"),
         "the failure must name the blocked destination: {rendered}"
     );
-    assert!(
-        !home.join(".local/bin/partial-app").exists(),
-        "a partial install must clean up the binary it already wrote: {rendered}"
+    assert_eq!(
+        fs::read_to_string(&user_bin).expect("pre-existing binary"),
+        "user binary",
+        "a partial install must restore a pre-existing file it overwrote: {rendered}"
     );
     assert_eq!(
         fs::read_to_string(&obstruction).expect("obstruction"),

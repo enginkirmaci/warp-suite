@@ -1028,7 +1028,11 @@ struct RollbackInstall {
     app_id: String,
     platform: String,
     executable: Option<PathBuf>,
-    files: Vec<PathBuf>,
+    /// Snapshots of every destination this node could touch, captured before
+    /// the installer writes. Restoring an untouched existing file is a no-op;
+    /// a newly written file is removed; an overwritten file gets its previous
+    /// contents back.
+    files: Vec<install::FileSnapshot>,
 }
 
 /// A reversible package-registry transition. The undo only touches ids whose
@@ -1243,6 +1247,30 @@ fn restore_state_snapshots(snapshots: &[install::FileSnapshot]) -> anyhow::Resul
     }
 }
 
+fn capture_planned_snapshots(paths: &[PathBuf]) -> anyhow::Result<Vec<install::FileSnapshot>> {
+    let mut seen = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    for path in paths {
+        if seen.insert(path.clone()) {
+            snapshots.push(install::FileSnapshot::capture(path)?);
+        }
+    }
+    Ok(snapshots)
+}
+
+fn extend_rollback_files(entry: &mut RollbackInstall, paths: &[PathBuf]) {
+    let mut seen: BTreeSet<PathBuf> = entry
+        .files
+        .iter()
+        .map(|snapshot| snapshot.path().to_path_buf())
+        .collect();
+    for path in paths {
+        if seen.insert(path.clone()) {
+            entry.files.push(install::FileSnapshot::missing(path));
+        }
+    }
+}
+
 fn rollback_on(
     committed: &[RollbackInstall],
     state_snapshots: &[install::FileSnapshot],
@@ -1253,18 +1281,22 @@ fn rollback_on(
 ) -> anyhow::Result<()> {
     let mut failures = Vec::new();
     for item in committed.iter().rev() {
-        let mut files: BTreeSet<PathBuf> = item.files.iter().cloned().collect();
-        if let Some(executable) = &item.executable {
-            files.insert(executable.clone());
+        for snapshot in item.files.iter().rev() {
+            if let Err(error) = snapshot.restore() {
+                failures.push(format!(
+                    "{}: {}: {error:#}",
+                    item.app_id,
+                    snapshot.path().display()
+                ));
+            }
         }
-        let files: Vec<PathBuf> = files.into_iter().collect();
-        if let Err(error) = install::uninstall_files(
-            item.executable.as_deref().unwrap_or_else(|| Path::new("")),
-            &item.platform,
-            &files,
-            &item.app_id,
-        ) {
-            failures.push(format!("{}: {error:#}", item.app_id));
+        if item.platform == "windows-x64"
+            && let Some(executable) = item
+                .executable
+                .as_deref()
+                .filter(|path| !path.as_os_str().is_empty())
+        {
+            install::prune_empty_app_dir(executable, &item.app_id);
         }
     }
     if let Err(error) = restore_state_snapshots(state_snapshots) {
@@ -1583,7 +1615,7 @@ fn on_with(
                         app_id: app.clone(),
                         platform: platform.clone(),
                         executable: None,
-                        files: planned_files,
+                        files: capture_planned_snapshots(&planned_files)?,
                     });
                     let after_executable =
                         app_target_executable(&platform, &roots, &app, &entry.gui_bin);
@@ -1605,7 +1637,7 @@ fn on_with(
                         display_name: &entry.display_name,
                         channel: &channel_name,
                     };
-                    let installed = install::install_archive(
+                    let installed = install::install_archive_fresh(
                         &archive,
                         &payload,
                         previous.as_ref(),
@@ -1614,8 +1646,8 @@ fn on_with(
                     )
                     .with_context(|| format!("install `{id}` from channel `{channel_name}`"))?;
                     if let Some(last) = committed.last_mut() {
+                        extend_rollback_files(last, &installed.files);
                         last.executable = Some(installed.executable.clone());
-                        last.files = installed.files.clone();
                     }
                     let name = if entry.display_name.trim().is_empty() {
                         app.clone()
@@ -1654,7 +1686,7 @@ fn on_with(
                         app_id: spec.channel_key.clone(),
                         platform: spec.platform.clone(),
                         executable: None,
-                        files: planned_files,
+                        files: capture_planned_snapshots(&planned_files)?,
                     });
                     let after_executable = app_target_executable(
                         &spec.platform,
@@ -1680,7 +1712,7 @@ fn on_with(
                         display_name: &spec.display_name,
                         channel: "local",
                     };
-                    let mut installed = install::install_payload_dir(
+                    let mut installed = install::install_payload_dir_fresh(
                         &spec.payload_root,
                         &payload,
                         previous.as_ref(),
@@ -1692,8 +1724,8 @@ fn on_with(
                     })?;
                     installed.mode = "local".to_string();
                     if let Some(last) = committed.last_mut() {
+                        extend_rollback_files(last, &installed.files);
                         last.executable = Some(installed.executable.clone());
-                        last.files = installed.files.clone();
                     }
                     let mut record = PackageRecord::new(
                         id.clone(),
@@ -1725,11 +1757,15 @@ fn on_with(
                         bundle_state.bundle =
                             Some(canonicalize(&bundle).unwrap_or_else(|_| bundle.clone()));
                     }
+                    let mut planned_files = plan.files.clone();
+                    if let Some(executable) = &plan.executable {
+                        planned_files.push(executable.clone());
+                    }
                     committed.push(RollbackInstall {
                         app_id: id.name().to_string(),
                         platform: source.platform.clone(),
-                        executable: plan.executable.clone(),
-                        files: plan.files.clone(),
+                        executable: None,
+                        files: capture_planned_snapshots(&planned_files)?,
                     });
                     if let Some((key, after_executable)) =
                         suite_app_registry_target(&plan, &source.platform)
@@ -1750,8 +1786,8 @@ fn on_with(
                         &roots,
                     )?;
                     if let Some(last) = committed.last_mut() {
+                        extend_rollback_files(last, &record.files);
                         last.executable = record.executable.clone();
-                        last.files = record.files.clone();
                     }
                     install::refresh_desktop_caches(&roots.data_root);
                     new_records.push(record);
@@ -1881,6 +1917,50 @@ fn resolved_set(files: &[PathBuf]) -> BTreeSet<PathBuf> {
     files.iter().filter_map(|file| resolve_path(file)).collect()
 }
 
+/// Whether a Suite record validates against its own source bundle and package
+/// index (files, executable and platform), independent of the bundle install
+/// state. Used to recover records whose recorded state is missing or stale.
+pub(super) fn suite_record_validates_own_source(
+    record: &PackageRecord,
+    bundle_state: &BundleInstallState,
+    roots: &InstallRoots,
+) -> bool {
+    let PackageSource::Suite { bundle } = &record.source else {
+        return false;
+    };
+    let bundle = normalize_path(bundle);
+    if !bundle.is_dir() {
+        return false;
+    }
+    let Ok(Some(index)) = package::load_index(&bundle) else {
+        return false;
+    };
+    let Some(entry) = index.package(&record.id) else {
+        return false;
+    };
+    if entry.kind != record.kind {
+        return false;
+    }
+    let platform = if record.platform.trim().is_empty() {
+        host_platform()
+    } else {
+        record.platform.as_str()
+    };
+    let Ok(plan) = install::plan_bundle_package(&bundle, platform, entry, roots) else {
+        return false;
+    };
+    if record
+        .executable
+        .as_ref()
+        .and_then(|path| resolve_path(path))
+        != plan.executable.as_ref().and_then(|path| resolve_path(path))
+    {
+        return false;
+    }
+    let expected = install::expected_bundle_record_files(&plan, bundle_state, roots);
+    resolved_set(&record.files) == resolved_set(&expected)
+}
+
 fn validate_removal(
     id: &PackageId,
     record: &PackageRecord,
@@ -1964,16 +2044,8 @@ fn validate_removal(
                 .bundle
                 .as_ref()
                 .filter(|bundle| !bundle.as_os_str().is_empty());
-            if let Some(state_bundle) = state_bundle {
-                let state_bundle = normalize_path(state_bundle);
-                if !same_normalized_path(&state_bundle, &recorded_bundle) {
-                    bail!(
-                        "package `{id}` record source {} does not match the installed bundle {}",
-                        recorded_bundle.display(),
-                        state_bundle.display()
-                    );
-                }
-            }
+            let mismatched_installed_bundle = state_bundle
+                .is_some_and(|state_bundle| !same_normalized_path(state_bundle, &recorded_bundle));
             let belongs_to_recorded_bundle =
                 state_bundle.is_some_and(|bundle| same_normalized_path(bundle, &recorded_bundle));
             let mut index_validated = false;
@@ -2062,9 +2134,18 @@ fn validate_removal(
                 }
                 index_validated = true;
             }
+            if mismatched_installed_bundle && !index_validated {
+                bail!(
+                    "package `{id}` record source {} does not match the installed bundle {} and its own bundle/index could not be validated; refusing to remove it",
+                    recorded_bundle.display(),
+                    state_bundle
+                        .map(|bundle| normalize_path(bundle).display().to_string())
+                        .unwrap_or_default()
+                );
+            }
             if !bundle_state.packages.contains(id)
                 && !belongs_to_recorded_bundle
-                && !(state_bundle.is_none() && index_validated)
+                && !index_validated
             {
                 bail!(
                     "package `{id}` is not registered in the installed suite bundle and the bundle state has no recorded source; refusing to remove it"
@@ -2185,13 +2266,19 @@ fn off_with(
     running::close_running(&removal.delete_files, close)?;
     let mut app_edits: Vec<AppRegistryEdit> = Vec::new();
     let outcome = (|| -> anyhow::Result<usize> {
-        let executable = record.executable.clone().unwrap_or_default();
-        let removed = install::uninstall_files(
-            &executable,
-            &record.platform,
-            &removal.delete_files,
-            id.name(),
-        )?;
+        let executable = record
+            .executable
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty());
+        let removed = match executable {
+            Some(executable) => install::uninstall_files(
+                executable,
+                &record.platform,
+                &removal.delete_files,
+                id.name(),
+            )?,
+            None => install::remove_files_only(&removal.delete_files, id.name())?,
+        };
         install::refresh_desktop_caches(&roots.data_root);
         if let Some(executable) = &record.executable {
             for key in &removal.app_registry_keys {
