@@ -3306,7 +3306,7 @@ fn packages_on_rolls_back_dependency_files_and_registries_when_a_later_install_f
     let apps_path = home.join(".warp/apps.json");
     let state_path = home.join(".warp/channel-state.json");
     let packages_path = home.join(".warp/packages.json");
-    let apps_before = fs::read(&apps_path).expect("apps before");
+    let apps_before = read_json(&apps_path);
     let state_before = fs::read(&state_path).expect("state before");
     let packages_before = fs::read(&packages_path).expect("packages before");
 
@@ -3334,9 +3334,9 @@ fn packages_on_rolls_back_dependency_files_and_registries_when_a_later_install_f
         );
     }
     assert_eq!(
-        fs::read(&apps_path).expect("apps after"),
+        read_json(&apps_path),
         apps_before,
-        "the app registry must be restored to its previous bytes: {rendered}"
+        "the app registry must be restored to its previous entries: {rendered}"
     );
     assert_eq!(
         fs::read(&state_path).expect("state after"),
@@ -3528,5 +3528,198 @@ fn packages_suite_dependencies_must_come_from_the_installed_bundle() {
         !home.join(".local/bin/suite-target").exists()
             && !home.join(".local/bin/suite-dep").exists(),
         "the refused suite install must not write files: {rendered}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_off_repairs_without_bundle_state_and_unbundle_fails_clearly_without_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-notes",
+            name: "Warp Notes",
+            version: "0.1.71",
+            requires: &[],
+        }],
+    );
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+    let state_path = home.join(".warp/bundle-install.json");
+    fs::remove_file(&state_path).expect("remove bundle state");
+
+    // Without bundle-install.json the Suite record is validated against its
+    // own source bundle and package index.
+    let off = run_in(&home, &home, &["packages", "off", "app:warp-notes"]);
+    let off_text = text(&off);
+    assert!(off.status.success(), "{off_text}");
+    assert!(!home.join(".local/bin/warp-notes").exists(), "{off_text}");
+    assert!(
+        !home
+            .join(".local/share/applications/warp-notes.desktop")
+            .exists(),
+        "{off_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_none(),
+        "{off_text}"
+    );
+    assert_eq!(
+        read_json(&state_path)["bundle"],
+        json!(canonical(&bundle)),
+        "repairing off records the bundle source again"
+    );
+
+    let reinstall = install_bundle(&home, &bundle);
+    assert!(reinstall.status.success(), "{}", text(&reinstall));
+    fs::remove_file(&state_path).expect("remove bundle state again");
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    let uninstall_text = text(&uninstall);
+    assert!(
+        !uninstall.status.success(),
+        "uninstall --bundle must not report success while suite records remain: {uninstall_text}"
+    );
+    assert!(
+        uninstall_text.contains("app:warp-notes")
+            && uninstall_text.contains("bundle install state")
+            && uninstall_text.contains("packages off"),
+        "the failure must name the unmatched records and the repair command: {uninstall_text}"
+    );
+    assert!(
+        home.join(".local/bin/warp-notes").is_file(),
+        "a refused whole-bundle uninstall must not delete app files: {uninstall_text}"
+    );
+    assert!(
+        read_json(&home.join(".warp/packages.json"))["packages"]
+            .get("app:warp-notes")
+            .is_some(),
+        "{uninstall_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_bundle_reinstall_does_not_read_or_write_a_corrupt_package_registry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = tmp.path().join("legacy-bundle");
+    write_file(&bundle.join("bin/warp-installer"), "helper");
+    write_file(&bundle.join("bin/warp-notes"), "app");
+    set_executable(&bundle.join("bin/warp-installer"));
+    set_executable(&bundle.join("bin/warp-notes"));
+    write_file(
+        &bundle.join("applications/warp-notes.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/warp-notes\n",
+    );
+    assert!(
+        !bundle.join("package-index.json").exists(),
+        "this fixture is an index-less legacy bundle"
+    );
+
+    let first = install_bundle(&home, &bundle);
+    assert!(first.status.success(), "{}", text(&first));
+    let packages_path = home.join(".warp/packages.json");
+    assert!(
+        !packages_path.exists(),
+        "a legacy bundle install must not create the package registry"
+    );
+    let corrupt = b"{ not a package registry".to_vec();
+    fs::write(&packages_path, &corrupt).expect("write corrupt registry");
+
+    let reinstall = install_bundle(&home, &bundle);
+    let reinstall_text = text(&reinstall);
+    assert!(
+        reinstall.status.success(),
+        "reinstalling a legacy bundle must not read the package registry: {reinstall_text}"
+    );
+    assert_eq!(
+        fs::read(&packages_path).expect("corrupt registry after"),
+        corrupt,
+        "reinstalling a legacy bundle must leave the package registry untouched: {reinstall_text}"
+    );
+    assert!(
+        !home.join(".warp/packages.json.lock").exists(),
+        "reinstalling a legacy bundle must not create a package registry lock: {reinstall_text}"
+    );
+    assert!(
+        home.join(".local/bin/warp-notes").is_file(),
+        "{reinstall_text}"
+    );
+    assert!(
+        home.join(".warp/bundle-install.json").is_file(),
+        "{reinstall_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_local_on_cleans_up_a_partial_install_failure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let suite_root = tmp.path().join("warp-suite");
+    write_suite_checkout(
+        &suite_root,
+        &[("partial-app", "Partial App", "0.2.0")],
+        &[("partial-app", "0.2.0")],
+    );
+    let payload = suite_root
+        .join("dist")
+        .join(host_platform())
+        .join("partial-app")
+        .join(payload_name("partial-app", "0.2.0"));
+    write_file(
+        &payload.join("applications/partial-app.desktop"),
+        "[Desktop Entry]\nExec=__WARP_SUITE_BIN__/partial-app\n",
+    );
+    write_file(&payload.join("LICENSE"), "license");
+    // The installer writes the binary first and then fails to create the
+    // applications directory because a regular file occupies its path.
+    let obstruction = home.join(".local/share/applications");
+    write_file(&obstruction, "user file");
+
+    let output = run_in(
+        &home,
+        &suite_root,
+        &[
+            "packages",
+            "on",
+            "app:partial-app",
+            "--source",
+            "local-build",
+        ],
+    );
+    let rendered = text(&output);
+    assert!(!output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("applications"),
+        "the failure must name the blocked destination: {rendered}"
+    );
+    assert!(
+        !home.join(".local/bin/partial-app").exists(),
+        "a partial install must clean up the binary it already wrote: {rendered}"
+    );
+    assert_eq!(
+        fs::read_to_string(&obstruction).expect("obstruction"),
+        "user file",
+        "the user's obstructing file must not be removed: {rendered}"
+    );
+    assert!(
+        !home.join(".warp/apps.json").exists(),
+        "a partial install must not write the app registry: {rendered}"
+    );
+    assert!(
+        !home.join(".warp/channel-state.json").exists(),
+        "a partial install must not write channel state: {rendered}"
+    );
+    assert!(
+        !home.join(".warp/packages.json").exists(),
+        "a partial install must not write the package registry: {rendered}"
     );
 }

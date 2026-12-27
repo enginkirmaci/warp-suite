@@ -24,6 +24,7 @@ use super::support::{canonicalize, host_platform};
 use warpui_kit_platform::packages::{
     PackageId, PackageKind, PackageRecord, PackageRegistry, PackageSource, PackagesFile, SourceKind,
 };
+use warpui_kit_platform::registry;
 
 /// Which packages a catalog request includes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1030,19 +1031,205 @@ struct RollbackInstall {
     files: Vec<PathBuf>,
 }
 
-fn capture_toggle_snapshots(env: &ToggleEnv) -> anyhow::Result<Vec<install::FileSnapshot>> {
+/// A reversible package-registry transition. The undo only touches ids whose
+/// live value still equals what this run wrote, so concurrent writers (for
+/// example Station registering a local plugin) are preserved.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RegistryUndo {
+    packages: Vec<(PackageId, Option<PackageRecord>, Option<PackageRecord>)>,
+    local_sources: Vec<(PackageId, Option<PackageSource>, Option<PackageSource>)>,
+}
+
+impl RegistryUndo {
+    fn diff(before: &PackagesFile, after: &PackagesFile) -> Self {
+        let package_ids: BTreeSet<PackageId> = before
+            .packages
+            .keys()
+            .chain(after.packages.keys())
+            .cloned()
+            .collect();
+        let mut packages = Vec::new();
+        for id in package_ids {
+            let old = before.packages.get(&id).cloned();
+            let new = after.packages.get(&id).cloned();
+            if old != new {
+                packages.push((id, old, new));
+            }
+        }
+        let source_ids: BTreeSet<PackageId> = before
+            .local_sources
+            .keys()
+            .chain(after.local_sources.keys())
+            .cloned()
+            .collect();
+        let mut local_sources = Vec::new();
+        for id in source_ids {
+            let old = before.local_sources.get(&id).cloned();
+            let new = after.local_sources.get(&id).cloned();
+            if old != new {
+                local_sources.push((id, old, new));
+            }
+        }
+        Self {
+            packages,
+            local_sources,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packages.is_empty() && self.local_sources.is_empty()
+    }
+}
+
+/// Run a registry mutation as one locked transaction and return its inverse.
+pub(super) fn update_registry_recording(
+    registry: &PackageRegistry,
+    mutate: impl FnOnce(&mut PackagesFile) -> anyhow::Result<()>,
+) -> anyhow::Result<RegistryUndo> {
+    let mut undo = RegistryUndo::default();
+    registry
+        .update(|file| {
+            let before = file.clone();
+            mutate(file)?;
+            undo = RegistryUndo::diff(&before, file);
+            Ok(())
+        })
+        .with_context(|| format!("update package registry {}", registry.path().display()))?;
+    Ok(undo)
+}
+
+/// Undo only the registry records/local sources this run actually changed,
+/// leaving any concurrent writer's records untouched.
+pub(super) fn undo_registry_change(
+    registry: &PackageRegistry,
+    undo: &RegistryUndo,
+) -> anyhow::Result<()> {
+    if undo.is_empty() {
+        return Ok(());
+    }
+    registry
+        .update(|file| {
+            for (id, before, after) in &undo.packages {
+                if file.record(id) == after.as_ref() {
+                    match before {
+                        Some(record) => {
+                            file.insert(record.clone())?;
+                        }
+                        None => {
+                            file.remove(id);
+                        }
+                    }
+                }
+            }
+            for (id, before, after) in &undo.local_sources {
+                if file.known_local_source(id) == after.as_ref() {
+                    match before {
+                        Some(source) => {
+                            file.set_local_source(id, source.clone())?;
+                        }
+                        None => {
+                            file.remove_local_source(id);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .with_context(|| {
+            format!(
+                "undo package registry change in {}",
+                registry.path().display()
+            )
+        })?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct AppRegistryEdit {
+    key: String,
+    before: Option<PathBuf>,
+    after: Option<PathBuf>,
+}
+
+fn app_registry_value(registry_path: &Path, key: &str) -> anyhow::Result<Option<PathBuf>> {
+    Ok(registry::read_at(registry_path)?.apps.get(key).cloned())
+}
+
+fn record_app_registry_install(
+    edits: &mut Vec<AppRegistryEdit>,
+    registry_path: &Path,
+    key: &str,
+    after: &Path,
+) -> anyhow::Result<()> {
+    let before = app_registry_value(registry_path, key)?;
+    if before.as_deref() == Some(after) {
+        return Ok(());
+    }
+    edits.push(AppRegistryEdit {
+        key: key.to_string(),
+        before,
+        after: Some(after.to_path_buf()),
+    });
+    Ok(())
+}
+
+fn remove_app_registry_entry_recording(
+    registry_path: &Path,
+    key: &str,
+    executable: &Path,
+    edits: &mut Vec<AppRegistryEdit>,
+) -> anyhow::Result<()> {
+    let _lock = crate::lock_registry(registry_path)?;
+    let mut file = registry::read_at(registry_path)?;
+    if file.apps.get(key).is_some_and(|path| path == executable) {
+        let previous = file.apps.remove(key);
+        registry::write_at(registry_path, &file)?;
+        edits.push(AppRegistryEdit {
+            key: key.to_string(),
+            before: previous,
+            after: None,
+        });
+    }
+    Ok(())
+}
+
+fn undo_app_registry_edits(registry_path: &Path, edits: &[AppRegistryEdit]) -> anyhow::Result<()> {
+    if edits.is_empty() || !registry_path.exists() {
+        return Ok(());
+    }
+    let _lock = crate::lock_registry(registry_path)?;
+    let mut file = registry::read_at(registry_path)?;
+    let mut changed = false;
+    for edit in edits.iter().rev() {
+        if file.apps.get(&edit.key).cloned() == edit.after {
+            match &edit.before {
+                Some(previous) => {
+                    file.set(&edit.key, previous.clone());
+                    changed = true;
+                }
+                None => {
+                    changed |= file.remove(&edit.key);
+                }
+            }
+        }
+    }
+    if changed {
+        registry::write_at(registry_path, &file)?;
+    }
+    Ok(())
+}
+
+fn capture_state_snapshots(env: &ToggleEnv) -> anyhow::Result<Vec<install::FileSnapshot>> {
     [
-        env.apps_registry_path.as_path(),
         env.channel_state_path.as_path(),
         env.bundle_state_path.as_path(),
-        env.package_registry.path(),
     ]
     .into_iter()
     .map(install::FileSnapshot::capture)
     .collect()
 }
 
-fn restore_snapshots(snapshots: &[install::FileSnapshot]) -> anyhow::Result<()> {
+fn restore_state_snapshots(snapshots: &[install::FileSnapshot]) -> anyhow::Result<()> {
     let mut failures = Vec::new();
     for snapshot in snapshots {
         if let Err(error) = snapshot.restore() {
@@ -1056,9 +1243,13 @@ fn restore_snapshots(snapshots: &[install::FileSnapshot]) -> anyhow::Result<()> 
     }
 }
 
-fn rollback_committed_installs(
+fn rollback_on(
     committed: &[RollbackInstall],
-    snapshots: &[install::FileSnapshot],
+    state_snapshots: &[install::FileSnapshot],
+    registry: &PackageRegistry,
+    registry_undo: Option<&RegistryUndo>,
+    apps_registry_path: &Path,
+    app_edits: &[AppRegistryEdit],
 ) -> anyhow::Result<()> {
     let mut failures = Vec::new();
     for item in committed.iter().rev() {
@@ -1076,10 +1267,16 @@ fn rollback_committed_installs(
             failures.push(format!("{}: {error:#}", item.app_id));
         }
     }
-    for snapshot in snapshots {
-        if let Err(error) = snapshot.restore() {
-            failures.push(format!("{}: {error:#}", snapshot.path().display()));
-        }
+    if let Err(error) = restore_state_snapshots(state_snapshots) {
+        failures.push(format!("installer state: {error:#}"));
+    }
+    if let Some(undo) = registry_undo
+        && let Err(error) = undo_registry_change(registry, undo)
+    {
+        failures.push(format!("package registry: {error:#}"));
+    }
+    if let Err(error) = undo_app_registry_edits(apps_registry_path, app_edits) {
+        failures.push(format!("app registry: {error:#}"));
     }
     if failures.is_empty() {
         Ok(())
@@ -1093,6 +1290,39 @@ fn rollback_error(error: anyhow::Error, rollback: anyhow::Result<()>) -> anyhow:
         Ok(()) => error,
         Err(rollback) => error.context(format!("rollback also failed: {rollback:#}")),
     }
+}
+
+fn app_target_executable(
+    platform: &str,
+    roots: &InstallRoots,
+    app_key: &str,
+    gui_bin: &str,
+) -> PathBuf {
+    if platform == "windows-x64" {
+        roots.windows_prefix.join(app_key).join(gui_bin)
+    } else {
+        roots.bin_root.join(gui_bin)
+    }
+}
+
+fn suite_app_registry_target(
+    plan: &install::PlannedBundlePackage,
+    platform: &str,
+) -> Option<(String, PathBuf)> {
+    let executable = plan.executable.as_ref()?;
+    let key = if platform == "windows-x64" {
+        plan.package.files.iter().find_map(|relative| {
+            relative
+                .strip_prefix("apps/")
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_string)
+        })
+    } else {
+        executable
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+    }?;
+    registry::is_suite_app(&key).then(|| (key, executable.clone()))
 }
 
 /// Install an app package and its missing dependencies, then record them in the
@@ -1321,7 +1551,7 @@ fn on_with(
             PreparedInstall::ChannelDeferred => {}
         }
     }
-    let snapshots = capture_toggle_snapshots(env)?;
+    let state_snapshots = capture_state_snapshots(env)?;
     running::close_running(&targets, close)?;
 
     let planned_lines: Vec<String> = prepared
@@ -1329,6 +1559,8 @@ fn on_with(
         .map(|node| plan_line(&node.node, "installed"))
         .collect();
     let mut committed: Vec<RollbackInstall> = Vec::new();
+    let mut app_edits: Vec<AppRegistryEdit> = Vec::new();
+    let mut registry_undo: Option<RegistryUndo> = None;
     let outcome = (|| -> anyhow::Result<()> {
         let mut new_records = Vec::new();
         let mut channel_state_changed = false;
@@ -1344,6 +1576,23 @@ fn on_with(
                         anyhow::anyhow!("channel source for `{id}` has no channel name")
                     })?;
                     let previous = channel_state.apps.get(&app).cloned();
+                    // Journal the planned destinations before the installer
+                    // writes any file, so a mid-node failure is cleaned up.
+                    let planned_files = channel_target_paths(&platform, &app, &entry.bins, &roots);
+                    committed.push(RollbackInstall {
+                        app_id: app.clone(),
+                        platform: platform.clone(),
+                        executable: None,
+                        files: planned_files,
+                    });
+                    let after_executable =
+                        app_target_executable(&platform, &roots, &app, &entry.gui_bin);
+                    record_app_registry_install(
+                        &mut app_edits,
+                        registry_path,
+                        &app,
+                        &after_executable,
+                    )?;
                     let payload = install::PayloadInfo {
                         app_id: &app,
                         platform: &platform,
@@ -1364,12 +1613,10 @@ fn on_with(
                         &roots,
                     )
                     .with_context(|| format!("install `{id}` from channel `{channel_name}`"))?;
-                    committed.push(RollbackInstall {
-                        app_id: app.clone(),
-                        platform: platform.clone(),
-                        executable: Some(installed.executable.clone()),
-                        files: installed.files.clone(),
-                    });
+                    if let Some(last) = committed.last_mut() {
+                        last.executable = Some(installed.executable.clone());
+                        last.files = installed.files.clone();
+                    }
                     let name = if entry.display_name.trim().is_empty() {
                         app.clone()
                     } else {
@@ -1396,6 +1643,31 @@ fn on_with(
                 }
                 PreparedInstall::Local(spec) => {
                     let previous = channel_state.apps.get(&spec.channel_key).cloned();
+                    let target_dir = if spec.platform == "windows-x64" {
+                        roots.windows_prefix.join(&spec.channel_key)
+                    } else {
+                        roots.bin_root.clone()
+                    };
+                    let planned_files: Vec<PathBuf> =
+                        spec.bins.iter().map(|bin| target_dir.join(bin)).collect();
+                    committed.push(RollbackInstall {
+                        app_id: spec.channel_key.clone(),
+                        platform: spec.platform.clone(),
+                        executable: None,
+                        files: planned_files,
+                    });
+                    let after_executable = app_target_executable(
+                        &spec.platform,
+                        &roots,
+                        &spec.channel_key,
+                        &spec.gui_bin,
+                    );
+                    record_app_registry_install(
+                        &mut app_edits,
+                        registry_path,
+                        &spec.channel_key,
+                        &after_executable,
+                    )?;
                     let payload = install::PayloadInfo {
                         app_id: &spec.channel_key,
                         platform: &spec.platform,
@@ -1419,12 +1691,10 @@ fn on_with(
                         format!("install `{id}` from {}", spec.payload_root.display())
                     })?;
                     installed.mode = "local".to_string();
-                    committed.push(RollbackInstall {
-                        app_id: spec.channel_key.clone(),
-                        platform: spec.platform.clone(),
-                        executable: Some(installed.executable.clone()),
-                        files: installed.files.clone(),
-                    });
+                    if let Some(last) = committed.last_mut() {
+                        last.executable = Some(installed.executable.clone());
+                        last.files = installed.files.clone();
+                    }
                     let mut record = PackageRecord::new(
                         id.clone(),
                         spec.display_name.clone(),
@@ -1461,6 +1731,16 @@ fn on_with(
                         executable: plan.executable.clone(),
                         files: plan.files.clone(),
                     });
+                    if let Some((key, after_executable)) =
+                        suite_app_registry_target(&plan, &source.platform)
+                    {
+                        record_app_registry_install(
+                            &mut app_edits,
+                            registry_path,
+                            &key,
+                            &after_executable,
+                        )?;
+                    }
                     let record = install::install_bundle_package(
                         &bundle,
                         &source.platform,
@@ -1482,13 +1762,10 @@ fn on_with(
                 }
             }
         }
-        write_registry_transition(
-            package_registry,
-            &raw,
-            &before_channel_state,
-            &new_records,
-            &[],
-        )?;
+        let undo = update_registry_recording(package_registry, |file| {
+            merged_registry(file, &before_channel_state, &new_records, &[])
+        })?;
+        registry_undo = Some(undo);
         if channel_state_changed {
             install::save_state(&env.channel_state_path, &channel_state)?;
         }
@@ -1498,7 +1775,15 @@ fn on_with(
         Ok(())
     })();
     if let Err(error) = outcome {
-        let rollback = rollback_committed_installs(&committed, &snapshots);
+        let rollback = rollback_on(
+            &committed,
+            &state_snapshots,
+            package_registry,
+            registry_undo.as_ref(),
+            registry_path,
+            &app_edits,
+        );
+        install::refresh_desktop_caches(&roots.data_root);
         return Err(rollback_error(error, rollback));
     }
     for line in planned_lines {
@@ -1674,11 +1959,11 @@ fn validate_removal(
                 );
             }
             let recorded_bundle = normalize_path(bundle);
-            if let Some(state_bundle) = bundle_state
+            let state_bundle = bundle_state
                 .bundle
                 .as_ref()
-                .filter(|bundle| !bundle.as_os_str().is_empty())
-            {
+                .filter(|bundle| !bundle.as_os_str().is_empty());
+            if let Some(state_bundle) = state_bundle {
                 let state_bundle = normalize_path(state_bundle);
                 if !same_normalized_path(&state_bundle, &recorded_bundle) {
                     bail!(
@@ -1688,16 +1973,9 @@ fn validate_removal(
                     );
                 }
             }
-            let belongs_to_recorded_bundle = bundle_state
-                .bundle
-                .as_ref()
-                .filter(|bundle| !bundle.as_os_str().is_empty())
-                .is_some_and(|bundle| same_normalized_path(bundle, &recorded_bundle));
-            if !bundle_state.packages.contains(id) && !belongs_to_recorded_bundle {
-                bail!(
-                    "package `{id}` is not registered in the installed suite bundle; refusing to remove it"
-                );
-            }
+            let belongs_to_recorded_bundle =
+                state_bundle.is_some_and(|bundle| same_normalized_path(bundle, &recorded_bundle));
+            let mut index_validated = false;
             if recorded_bundle.is_dir() {
                 let index = package::load_index(&recorded_bundle).with_context(|| {
                     format!("read package index in {}", recorded_bundle.display())
@@ -1781,6 +2059,15 @@ fn validate_removal(
                             .is_none_or(|resolved| !shared_destinations.contains(&resolved))
                     });
                 }
+                index_validated = true;
+            }
+            if !bundle_state.packages.contains(id)
+                && !belongs_to_recorded_bundle
+                && !(state_bundle.is_none() && index_validated)
+            {
+                bail!(
+                    "package `{id}` is not registered in the installed suite bundle and the bundle state has no recorded source; refusing to remove it"
+                );
             }
             let bundle_app_keys = record
                 .executable
@@ -1893,8 +2180,9 @@ fn off_with(
         println!("dry run: no files or settings were changed");
         return Ok(());
     }
-    let snapshots = capture_toggle_snapshots(env)?;
+    let state_snapshots = capture_state_snapshots(env)?;
     running::close_running(&removal.delete_files, close)?;
+    let mut app_edits: Vec<AppRegistryEdit> = Vec::new();
     let outcome = (|| -> anyhow::Result<usize> {
         let executable = record.executable.clone().unwrap_or_default();
         let removed = install::uninstall_files(
@@ -1903,12 +2191,15 @@ fn off_with(
             &removal.delete_files,
             id.name(),
         )?;
-        if removal.bundle_membership {
-            install::refresh_desktop_caches(&roots.data_root);
-        }
+        install::refresh_desktop_caches(&roots.data_root);
         if let Some(executable) = &record.executable {
             for key in &removal.app_registry_keys {
-                install::remove_app_registry_entry(registry_path, key, executable)?;
+                remove_app_registry_entry_recording(
+                    registry_path,
+                    key,
+                    executable,
+                    &mut app_edits,
+                )?;
             }
         }
         if !removal.channel_state_keys.is_empty() {
@@ -1944,7 +2235,18 @@ fn off_with(
     let removed = match outcome {
         Ok(removed) => removed,
         Err(error) => {
-            let rollback = restore_snapshots(&snapshots);
+            let rollback = rollback_on(
+                &[],
+                &state_snapshots,
+                package_registry,
+                None,
+                registry_path,
+                &app_edits,
+            );
+            install::refresh_desktop_caches(&roots.data_root);
+            let error = error.context(format!(
+                "removing `{id}` did not complete; files may already be removed and the package state was restored; retry `warp-installer packages off {id}` to finish removing it"
+            ));
             return Err(rollback_error(error, rollback));
         }
     };
@@ -2907,9 +3209,11 @@ mod tests {
             .expect("restore registry permissions");
 
         let error = first.expect_err("the registry write must fail");
+        let error_text = format!("{error:#}");
+        assert!(error_text.contains("package registry"), "{error_text}");
         assert!(
-            format!("{error:#}").contains("package registry"),
-            "{error:#}"
+            error_text.contains("retry `warp-installer packages off app:warp-notes`"),
+            "the failure must explain how to finish the removal: {error_text}"
         );
         assert_eq!(
             fs::read(&registry_path).expect("registry after failure"),
@@ -2940,5 +3244,119 @@ mod tests {
         let apps = registry::read_at(&apps_registry_path).expect("apps after retry");
         assert!(!apps.apps.contains_key("warp-notes"), "{apps:?}");
         assert!(!installed_bin.exists() && !installed_desktop.exists());
+    }
+    #[test]
+    fn registry_undo_preserves_concurrent_changes_written_after_capture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = PackageRegistry::at(tmp.path().join("packages.json"));
+        let platform = host_platform();
+        let id = PackageId::app("mine").expect("app id");
+        let record = PackageRecord::new(
+            id.clone(),
+            "Mine",
+            "1.0.0",
+            platform,
+            PackageSource::Suite {
+                bundle: tmp.path().join("bundle"),
+            },
+        );
+        let undo = update_registry_recording(&registry, |file| {
+            file.insert(record.clone())?;
+            Ok(())
+        })
+        .expect("recorded insert");
+
+        let plugin_id = PackageId::plugin("focus-timer").expect("plugin id");
+        let plugin = PackageRecord::new(
+            plugin_id.clone(),
+            "Focus Timer",
+            "1.0.0",
+            platform,
+            PackageSource::LocalPlugin {
+                folder: tmp.path().join("plugin-src"),
+            },
+        );
+        registry
+            .update(|file| {
+                file.insert(plugin.clone())?;
+                Ok(())
+            })
+            .expect("concurrent local-plugin write");
+
+        undo_registry_change(&registry, &undo).expect("undo our change");
+        let file = registry.load().expect("load registry");
+        assert!(file.installed(&id).is_none(), "{file:?}");
+        assert_eq!(
+            file.installed(&plugin_id),
+            Some(&plugin),
+            "a concurrent registry change must survive the rollback: {file:?}"
+        );
+
+        // A concurrent writer that replaced the very record we inserted also
+        // keeps its newer value.
+        let id2 = PackageId::app("replaced").expect("app id");
+        let original = PackageRecord::new(
+            id2.clone(),
+            "Replaced",
+            "1.0.0",
+            platform,
+            PackageSource::Suite {
+                bundle: tmp.path().join("bundle"),
+            },
+        );
+        let undo2 = update_registry_recording(&registry, |file| {
+            file.insert(original.clone())?;
+            Ok(())
+        })
+        .expect("recorded second insert");
+        let mut newer = original.clone();
+        newer.version = "2.0.0".to_string();
+        registry
+            .update(|file| {
+                file.insert(newer.clone())?;
+                Ok(())
+            })
+            .expect("concurrent replacement");
+        undo_registry_change(&registry, &undo2).expect("undo second change");
+        let file = registry.load().expect("load registry");
+        assert_eq!(
+            file.installed(&id2).map(|record| record.version.as_str()),
+            Some("2.0.0"),
+            "a concurrent replacement must not be overwritten: {file:?}"
+        );
+    }
+
+    #[test]
+    fn app_registry_undo_preserves_a_concurrent_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("apps.json");
+        let old = tmp.path().join("old-notes");
+        let new = tmp.path().join("new-notes");
+        let mut initial = registry::AppsFile::default();
+        initial.set("warp-notes", old.clone());
+        registry::write_at(&path, &initial).expect("seed app registry");
+
+        let mut edits = Vec::new();
+        record_app_registry_install(&mut edits, &path, "warp-notes", &new)
+            .expect("record app install");
+        let mut apps = registry::read_at(&path).expect("read app registry");
+        apps.set("warp-notes", new.clone());
+        registry::write_at(&path, &apps).expect("simulate our app registry write");
+        let mut apps = registry::read_at(&path).expect("read app registry");
+        apps.set("concurrent-app", tmp.path().join("concurrent"));
+        registry::write_at(&path, &apps).expect("concurrent app registry write");
+
+        undo_app_registry_edits(&path, &edits).expect("undo app registry edits");
+        let apps = registry::read_at(&path).expect("read app registry");
+        assert_eq!(
+            apps.apps.get("warp-notes"),
+            Some(&old),
+            "the previous key value must be restored: {apps:?}"
+        );
+        assert_eq!(
+            apps.apps.get("concurrent-app"),
+            Some(&tmp.path().join("concurrent")),
+            "a concurrent app registry key must survive: {apps:?}"
+        );
     }
 }

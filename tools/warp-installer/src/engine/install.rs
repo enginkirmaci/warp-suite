@@ -843,58 +843,71 @@ fn install_linux(
         }
     }
 
-    let mut files = BTreeSet::new();
-    let bin_dir = payload.join("bin");
-    for relative in walk_files(&bin_dir, &[])? {
-        let source = bin_dir.join(&relative);
-        let destination = roots.bin_root.join(&relative);
-        // A running Linux app keeps its executable open. Replace by rename so
-        // installing or updating it from `install --local` does not fail with
-        // ETXTBSY; the old inode survives until the process exits.
-        replace_file(&source, &destination)?;
-        make_executable(&destination)?;
-        files.insert(destination);
-    }
-    let applications = payload.join("applications");
-    for relative in walk_files(&applications, &[])? {
-        let source = applications.join(&relative);
-        let text =
-            fs::read_to_string(&source).with_context(|| format!("read {}", source.display()))?;
-        let text = text.replace("__WARP_SUITE_BIN__", &roots.bin_root.to_string_lossy());
-        let destination = roots.data_root.join("applications").join(&relative);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        }
-        write_text(&destination, &text)?;
-        files.insert(destination);
-    }
-    let icons = payload.join("icons");
-    for relative in walk_files(&icons, &[])? {
-        let source = icons.join(&relative);
-        let destination = roots.data_root.join("icons").join(&relative);
-        replace_file(&source, &destination)?;
-        files.insert(destination);
-    }
-    let share = payload.join("share");
-    for relative in walk_files(&share, &[])? {
-        let source = share.join(&relative);
-        let destination = roots.data_root.join(&relative);
-        replace_file(&source, &destination)?;
-        files.insert(destination);
-    }
-    for name in ["LICENSE", "NOTICE"] {
-        let source = payload.join(name);
-        if source.is_file() {
-            let destination = roots.data_root.join("doc").join(info.app_id).join(name);
+    let mut written = BTreeSet::new();
+    let result = (|| -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+        let bin_dir = payload.join("bin");
+        for relative in walk_files(&bin_dir, &[])? {
+            let source = bin_dir.join(&relative);
+            let destination = roots.bin_root.join(&relative);
+            // A running Linux app keeps its executable open. Replace by rename so
+            // installing or updating it from `install --local` does not fail with
+            // ETXTBSY; the old inode survives until the process exits.
             replace_file(&source, &destination)?;
-            files.insert(destination);
+            written.insert(destination.clone());
+            make_executable(&destination)?;
+        }
+        let applications = payload.join("applications");
+        for relative in walk_files(&applications, &[])? {
+            let source = applications.join(&relative);
+            let text = fs::read_to_string(&source)
+                .with_context(|| format!("read {}", source.display()))?;
+            let text = text.replace("__WARP_SUITE_BIN__", &roots.bin_root.to_string_lossy());
+            let destination = roots.data_root.join("applications").join(&relative);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            write_text(&destination, &text)?;
+            written.insert(destination);
+        }
+        let icons = payload.join("icons");
+        for relative in walk_files(&icons, &[])? {
+            let source = icons.join(&relative);
+            let destination = roots.data_root.join("icons").join(&relative);
+            replace_file(&source, &destination)?;
+            written.insert(destination);
+        }
+        let share = payload.join("share");
+        for relative in walk_files(&share, &[])? {
+            let source = share.join(&relative);
+            let destination = roots.data_root.join(&relative);
+            replace_file(&source, &destination)?;
+            written.insert(destination);
+        }
+        for name in ["LICENSE", "NOTICE"] {
+            let source = payload.join(name);
+            if source.is_file() {
+                let destination = roots.data_root.join("doc").join(info.app_id).join(name);
+                replace_file(&source, &destination)?;
+                written.insert(destination);
+            }
+        }
+
+        let executable = roots.bin_root.join(info.gui_bin);
+        written.insert(executable.clone());
+        registry_set(registry_path, info.app_id, &executable)?;
+        refresh_desktop_caches(&roots.data_root);
+        Ok((executable, written.iter().cloned().collect()))
+    })();
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            for path in &written {
+                let _ = remove_file_if_exists(path);
+            }
+            Err(error)
         }
     }
-
-    let executable = roots.bin_root.join(info.gui_bin);
-    registry_set(registry_path, info.app_id, &executable)?;
-    refresh_desktop_caches(&roots.data_root);
-    Ok((executable, files.into_iter().collect()))
 }
 
 fn make_executable(path: &Path) -> anyhow::Result<()> {
@@ -1240,69 +1253,38 @@ pub fn install_bundle(
     let records = records.unwrap_or_default();
     // Write the registry before the new bundle state so a failed registry write
     // leaves the previous state and registry membership consistent. If the
-    // state write then fails, compensate by restoring the touched records.
-    let existing = if previous.is_some() || !records.is_empty() {
-        let file = packages
-            .load()
-            .with_context(|| format!("read package registry {}", packages.path().display()))?;
-        Some(file)
-    } else {
-        None
-    };
-    let old_ids: BTreeSet<PackageId> = match (&existing, &previous) {
-        (Some(file), Some(previous)) => bundle_package_ids_for_state(file, previous),
-        _ => BTreeSet::new(),
-    };
-    let new_ids: BTreeSet<PackageId> = records.iter().map(|record| record.id.clone()).collect();
-    let previous_records: Vec<PackageRecord> = match &existing {
-        Some(file) => file
-            .packages
-            .values()
-            .filter(|record| old_ids.contains(&record.id) || new_ids.contains(&record.id))
-            .cloned()
-            .collect(),
-        None => Vec::new(),
-    };
-    if !old_ids.is_empty() || !records.is_empty() {
-        packages
-            .update(|file| {
-                for id in &old_ids {
-                    file.remove(id);
+    // state write then fails, undo only the records this run actually changed.
+    // Legacy installs with no package state never read or write the registry.
+    let needs_registry = !records.is_empty()
+        || previous
+            .as_ref()
+            .is_some_and(|state| !state.packages.is_empty() || bundle_source_present(state));
+    if needs_registry {
+        let previous_for_cleanup = previous.clone();
+        let records_for_insert = records.clone();
+        let undo = super::packages::update_registry_recording(packages, |file| {
+            if let Some(previous) = &previous_for_cleanup {
+                for id in bundle_package_ids_for_state(file, previous) {
+                    file.remove(&id);
                 }
-                for record in &records {
-                    file.insert(record.clone())?;
-                }
-                Ok(())
-            })
-            .with_context(|| {
-                format!("register bundle packages in {}", packages.path().display())
-            })?;
-    }
-    if let Err(error) = save_bundle_state(state_path, &state) {
-        if !old_ids.is_empty() || !records.is_empty() {
-            let rollback = packages
-                .update(|file| {
-                    for id in &new_ids {
-                        file.remove(id);
-                    }
-                    for record in &previous_records {
-                        file.insert(record.clone())?;
-                    }
-                    Ok(())
-                })
-                .with_context(|| {
-                    format!(
-                        "restore package registry after a failed bundle state write in {}",
-                        packages.path().display()
-                    )
-                });
+            }
+            for record in &records_for_insert {
+                file.insert(record.clone())?;
+            }
+            Ok(())
+        })
+        .with_context(|| format!("register bundle packages in {}", packages.path().display()))?;
+        if let Err(error) = save_bundle_state(state_path, &state) {
+            let rollback = super::packages::undo_registry_change(packages, &undo);
             if let Err(rollback) = rollback {
                 return Err(error.context(format!(
                     "the previous package registry could not be restored: {rollback:#}"
                 )));
             }
+            return Err(error);
         }
-        return Err(error);
+    } else {
+        save_bundle_state(state_path, &state)?;
     }
     Ok(state)
 }
@@ -1666,6 +1648,24 @@ fn bundle_package_files_for_state(
     Ok(files.into_iter().collect())
 }
 
+fn unmatched_suite_records(
+    packages: &PackageRegistry,
+    state: &BundleInstallState,
+) -> anyhow::Result<Vec<PackageId>> {
+    let file = packages
+        .load()
+        .with_context(|| format!("read package registry {}", packages.path().display()))?;
+    let matched = bundle_package_ids_for_state(&file, state);
+    Ok(file
+        .packages
+        .iter()
+        .filter(|(id, record)| {
+            matches!(record.source, PackageSource::Suite { .. }) && !matched.contains(*id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect())
+}
+
 fn remove_bundle_package_records(file: &mut PackagesFile, state: &BundleInstallState) {
     let ids = bundle_package_ids_for_state(file, state);
     for id in ids {
@@ -1959,6 +1959,19 @@ pub fn uninstall_bundle(
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<usize> {
     let state = load_bundle_state(state_path)?;
+    let unmatched = unmatched_suite_records(packages, &state)?;
+    if !unmatched.is_empty() {
+        bail!(
+            "the installed bundle state does not identify these suite packages ({}); \
+             restore the bundle install state or remove them with \
+             `warp-installer packages off <id>` before uninstalling the bundle",
+            unmatched
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     let mut targets = state.files.clone();
     targets.extend(bundle_package_files_for_state(packages, &state)?);
     running::close_running(&targets, close)?;
