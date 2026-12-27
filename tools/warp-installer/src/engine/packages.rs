@@ -1840,6 +1840,7 @@ fn confined_path(id: &PackageId, path: &Path, roots: &InstallRoots) -> anyhow::R
         &roots.bin_root,
         &roots.data_root,
         &roots.appdata,
+        &roots.station_plugins,
     ]
     .into_iter()
     .filter_map(|root| resolve_path(root))
@@ -2029,9 +2030,9 @@ fn validate_removal(
                     }
                 }
                 let folders: &[&str] = if platform == "windows-x64" {
-                    &["apps"]
+                    &["apps", "plugins"]
                 } else {
-                    &["bin", "applications", "icons", "share"]
+                    &["bin", "applications", "icons", "share", "plugins"]
                 };
                 let mut shared_destinations = BTreeSet::new();
                 for folder in folders {
@@ -3144,6 +3145,7 @@ mod tests {
             bin_root: base.join("bin"),
             data_root: base.join("share"),
             appdata: base.join("appdata"),
+            station_plugins: base.join("station-plugins"),
         };
         let installed_bin = roots.bin_root.join("warp-notes");
         let installed_desktop = roots.data_root.join("applications/warp-notes.desktop");

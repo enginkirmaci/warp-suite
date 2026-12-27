@@ -42,16 +42,18 @@ Release
         write the kit source snapshot, fact file and checksums under dist/kits/,
         named by the kit line ([kit].version), not by the suite version
   suite assemble --version V [--artifacts DIR] [--out DIR] [--helper-linux PATH] [--helper-windows PATH]
-        assemble the combined suite from pinned app releases without rebuilding them
+        assemble the combined suite from pinned app releases and configured plugin packages
+        without rebuilding them
 
 Publish
   channel list
   channel set <name> <repo> [--branch BRANCH] [--default] [--platform PLATFORM]...
         platforms default to the current host for a new channel and are preserved otherwise
   channel default <name>
-  channel publish [NAME] [--app NAME]... [--local] [--no-sync] [--dry-run]
-        sync apps, build only changed apps, and publish their artifact tags and manifest;
-        --local publishes the payloads that local builds already produced under dist/
+  channel publish [NAME] [--app NAME]... [--plugin NAME]... [--local] [--no-sync] [--dry-run]
+        sync apps and plugin checkouts, build only changed packages, and publish their artifact
+        tags and manifest; --app/--plugin narrow the scope; --local publishes the payloads that
+        local builds already produced under dist/
 
 Install
   install [--bundle DIR] [--yes]
@@ -671,6 +673,7 @@ fn channel_default(rest: &[String]) -> anyhow::Result<()> {
 struct PublishCli {
     name: Option<String>,
     apps: Vec<String>,
+    plugins: Vec<String>,
     root: Option<PathBuf>,
     sync: bool,
     local: bool,
@@ -681,6 +684,7 @@ fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
     let mut parsed = PublishCli {
         name: None,
         apps: Vec::new(),
+        plugins: Vec::new(),
         root: None,
         sync: true,
         local: false,
@@ -699,6 +703,9 @@ fn parse_publish(rest: &[String]) -> anyhow::Result<PublishCli> {
             "--app" => parsed
                 .apps
                 .push(value(rest, &mut index, "--app")?.to_string()),
+            "--plugin" => parsed
+                .plugins
+                .push(value(rest, &mut index, "--plugin")?.to_string()),
             "--root" => parsed.root = Some(PathBuf::from(value(rest, &mut index, "--root")?)),
             "--no-sync" => parsed.sync = false,
             "--local" => parsed.local = true,
@@ -730,23 +737,38 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
     let root = suite_root(cli.root.as_deref())?;
     let mut suite = Suite::load(&root)?;
     let mut blocked = Vec::new();
+    let mut blocked_plugins = Vec::new();
+    let publish_apps = !cli.apps.is_empty() || cli.plugins.is_empty();
+    let publish_plugins = !cli.plugins.is_empty() || cli.apps.is_empty();
     if cli.local {
         if cli.dry_run {
-            println!("dry run: local builds will be published; app checkouts were not synced");
+            println!(
+                "dry run: local builds will be published; app and plugin checkouts were not synced"
+            );
         }
     } else if cli.sync && !cli.dry_run {
-        let results = setup::sync_apps(&suite, &cli.apps, false, false)?;
+        let mut results = Vec::new();
+        if publish_apps {
+            results.extend(setup::sync_apps(&suite, &cli.apps, false, false)?);
+        }
+        if publish_plugins {
+            results.extend(setup::sync_plugins(&suite, &cli.plugins, false, false)?);
+        }
         setup::report_sync(&results);
         for result in &results {
             if result.outcome.is_error() {
-                blocked.push(result.name.clone());
+                if let Some(entry) = result.name.strip_prefix("plugin:") {
+                    blocked_plugins.push(entry.to_string());
+                } else {
+                    blocked.push(result.name.clone());
+                }
             }
         }
         suite = Suite::load(&root)?;
     } else if !cli.dry_run {
-        println!("no-sync: using the current app checkouts without fetching");
+        println!("no-sync: using the current app and plugin checkouts without fetching");
     } else if cli.dry_run {
-        println!("dry run: app checkouts were not synced");
+        println!("dry run: app and plugin checkouts were not synced");
     }
     let summary = channel::publish(
         &config,
@@ -754,9 +776,11 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
         &suite,
         &PublishOptions {
             apps: cli.apps,
+            plugins: cli.plugins,
             dry_run: cli.dry_run,
             local: cli.local,
             blocked,
+            blocked_plugins,
         },
     )?;
     println!(
@@ -787,7 +811,7 @@ fn channel_publish(rest: &[String]) -> anyhow::Result<()> {
     }
     if !summary.failed.is_empty() {
         bail!(
-            "{} app build(s) failed: {}",
+            "{} package build(s) failed: {}",
             summary.failed.len(),
             summary.failed.join(", ")
         );
@@ -1073,11 +1097,25 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         &install::bundle_state_file(),
         &mut close,
     )?;
-    println!(
-        "installed bundle: {} files, {} app(s)",
-        state.files.len(),
-        state.apps.len()
-    );
+    let plugins = state
+        .packages
+        .iter()
+        .filter(|id| id.kind() == PackageKind::Plugin)
+        .count();
+    if plugins == 0 {
+        println!(
+            "installed bundle: {} files, {} app(s)",
+            state.files.len(),
+            state.apps.len()
+        );
+    } else {
+        println!(
+            "installed bundle: {} files, {} app(s), {} plugin(s)",
+            state.files.len(),
+            state.apps.len(),
+            plugins
+        );
+    }
     Ok(())
 }
 

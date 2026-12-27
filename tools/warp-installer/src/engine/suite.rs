@@ -12,6 +12,7 @@ use super::config::Suite;
 use super::facts;
 use super::git;
 use super::package;
+use super::plugins;
 use super::support::{
     copy_file, copy_tree, digest_of_file, relative_slash, walk_files, write_text,
 };
@@ -50,6 +51,7 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
             suite.config.suite.version
         );
     }
+    let configured_plugins = plugins::suite_plugins(&suite)?;
     let helper_linux = options
         .helper_linux
         .clone()
@@ -136,6 +138,20 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
         bail!("no Linux bundle in any pinned app release");
     }
 
+    // Plugin packages come from their suite-configured sources: the payload is
+    // copied into each platform bundle that the plugin supports, and the
+    // package index owns exactly the files under `plugins/<id>/`.
+    for plugin in &configured_plugins {
+        if let Some(entry) = stage_bundle_plugin(plugin, "linux-x64", &linux_bundle)? {
+            linux_packages.push(entry);
+        }
+        if windows_seen
+            && let Some(entry) = stage_bundle_plugin(plugin, "windows-x64", &windows_bundle)?
+        {
+            windows_packages.push(entry);
+        }
+    }
+
     // New app builds look for warp-installer; releases built against the
     // previous kit still look for warp-suite in the same directory, so the
     // bundle carries both names until every published app has moved over.
@@ -158,6 +174,13 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
     );
     for app in &suite.apps {
         revisions.push_str(&format!("app {} {}\n", app.name, app.pin.tag));
+    }
+    for plugin in &configured_plugins {
+        let pin = match &plugin.source {
+            plugins::PluginSource::Repo { tag, .. } => tag.clone(),
+            plugins::PluginSource::Directory { .. } => plugin.manifest.version.clone(),
+        };
+        revisions.push_str(&format!("plugin {} {}\n", plugin.entry, pin));
     }
     write_text(&linux_bundle.join("REVISIONS.txt"), &revisions)?;
 
@@ -366,6 +389,85 @@ fn bundle_package(
         requires: Vec::new(),
         executable,
     })
+}
+
+fn slash_relative_path(relative: &Path) -> String {
+    relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Stage one configured plugin package into a platform bundle and build its
+/// package-index entry. A plugin whose manifest declares executables for other
+/// platforms only is left out of this bundle; a declared executable that is
+/// missing from the package is an error.
+fn stage_bundle_plugin(
+    plugin: &plugins::SuitePlugin,
+    platform: &str,
+    bundle: &Path,
+) -> anyhow::Result<Option<package::BundlePackage>> {
+    let platform_key = if platform == "windows-x64" {
+        "windows"
+    } else {
+        "linux"
+    };
+    let executable = match plugin.manifest.executable_for(platform_key) {
+        Some(executable) => Some(executable.to_string()),
+        None if plugin.manifest.executable.is_empty() => None,
+        None => return Ok(None),
+    };
+    let files = plugins::package_files(plugin.dir())?;
+    let listed: BTreeSet<String> = files.iter().map(|file| slash_relative_path(file)).collect();
+    if !listed.contains(plugins::PLUGIN_MANIFEST_FILE) {
+        bail!(
+            "plugin `{}` package is missing {}",
+            plugin.id,
+            plugins::PLUGIN_MANIFEST_FILE
+        );
+    }
+    let executable_relative = match &executable {
+        Some(executable) => {
+            let normalized = plugins::normalize_manifest_path(executable);
+            if !listed.contains(&normalized) {
+                bail!(
+                    "plugin `{}` is missing its declared {platform_key} executable {executable:?}",
+                    plugin.id
+                );
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    let id = plugin.id.name();
+    let destination_root = bundle.join("plugins").join(id);
+    let mut owned = Vec::with_capacity(files.len());
+    for relative in &files {
+        let relative = slash_relative_path(relative);
+        let source = plugin.dir().join(&relative);
+        let destination = destination_root.join(&relative);
+        copy_file(&source, &destination)?;
+        if platform == "linux-x64" && executable_relative.as_deref() == Some(relative.as_str()) {
+            make_executable(&destination)?;
+        }
+        owned.push(format!("plugins/{id}/{relative}"));
+    }
+    owned.sort();
+    let executable = executable_relative.map(|relative| format!("plugins/{id}/{relative}"));
+    Ok(Some(package::BundlePackage {
+        id: plugin.id.clone(),
+        kind: plugin.id.kind(),
+        name: plugin.manifest.name.clone(),
+        version: plugin.manifest.version.clone(),
+        platform: platform.to_string(),
+        files: owned,
+        requires: plugin.requires.clone(),
+        executable,
+    }))
 }
 
 fn finish_index(

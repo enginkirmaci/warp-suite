@@ -11,13 +11,14 @@ use std::process::{Command, Stdio};
 
 use crate::{lock_registry, register_at, scan_bundle};
 use warpui_kit_platform::packages::{
-    PackageId, PackageRecord, PackageRegistry, PackageSource, PackagesFile,
+    PackageId, PackageKind, PackageRecord, PackageRegistry, PackageSource, PackagesFile,
 };
 use warpui_kit_platform::{paths, registry};
 
 use super::config::{App, Suite};
 use super::git::{remove_file_if_exists, short_head};
 use super::package;
+use super::plugins;
 use super::running::{self, ClosePrompt};
 use super::support::{
     canonicalize, copy_file, copy_tree, host_platform, sha256_hex, walk_files, write_text,
@@ -239,6 +240,8 @@ pub struct InstallRoots {
     pub bin_root: PathBuf,
     pub data_root: PathBuf,
     pub appdata: PathBuf,
+    /// Station's installed plugin packages, `~/.warp/station/plugins/`.
+    pub station_plugins: PathBuf,
 }
 
 impl InstallRoots {
@@ -266,11 +269,13 @@ impl InstallRoots {
         let appdata = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        let station_plugins = paths::suite_root().join("station").join("plugins");
         Self {
             windows_prefix,
             bin_root,
             data_root,
             appdata,
+            station_plugins,
         }
     }
 }
@@ -1218,6 +1223,13 @@ pub fn install_bundle(
         None
     };
     let mut targets = bundle_targets(&kind, bundle, roots)?;
+    if let Some(plans) = &plans {
+        for plan in plans {
+            if let Some(executable) = &plan.executable {
+                targets.push(executable.clone());
+            }
+        }
+    }
     let mut previous_package_files = Vec::new();
     if let Some(previous) = &previous {
         targets.extend(previous.files.iter().cloned());
@@ -1244,7 +1256,7 @@ pub fn install_bundle(
             Some(
                 plans
                     .into_iter()
-                    .map(|plan| bundle_package_record(plan, &source, &shortcuts, &state))
+                    .map(|plan| bundle_package_record(plan, &source, &shortcuts, &state, roots))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             )
         }
@@ -1304,6 +1316,22 @@ pub(super) fn bundle_destination(
     relative: &str,
     roots: &InstallRoots,
 ) -> anyhow::Result<PathBuf> {
+    if let Some(rest) = relative.strip_prefix("plugins/") {
+        let (plugin, inner) = rest.split_once('/').ok_or_else(|| {
+            anyhow::anyhow!("package file `{relative}` has no path below plugins/<plugin-id>/")
+        })?;
+        if plugin.is_empty()
+            || plugin == "."
+            || plugin == ".."
+            || inner.is_empty()
+            || inner
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            bail!("package file `{relative}` is not a normalized plugin package path");
+        }
+        return Ok(roots.station_plugins.join(plugin).join(inner));
+    }
     match platform {
         "linux-x64" => {
             let (folder, rest) = relative.split_once('/').ok_or_else(|| {
@@ -1392,12 +1420,93 @@ pub(super) fn plan_bundle_package(
         }
         None => None,
     };
+    if package.kind == PackageKind::Plugin {
+        validate_bundle_plugin_package(bundle, platform, package)?;
+    }
     Ok(PlannedBundlePackage {
         package: package.clone(),
         files,
         executable,
         placements,
     })
+}
+
+/// Validate a bundle's plugin payload against the package-index entry with the
+/// same manifest rules a plugin build uses: the entry must own `plugin.json`,
+/// and on the host platform the packaged manifest must match the entry's id,
+/// name, version, requirements and declared executable.
+fn validate_bundle_plugin_package(
+    bundle: &Path,
+    platform: &str,
+    package: &package::BundlePackage,
+) -> anyhow::Result<()> {
+    let id = package.id.name();
+    let manifest_relative = format!("plugins/{id}/{}", plugins::PLUGIN_MANIFEST_FILE);
+    if !package.files.iter().any(|file| file == &manifest_relative) {
+        bail!(
+            "plugin package `{}` does not own its {}",
+            package.id,
+            plugins::PLUGIN_MANIFEST_FILE
+        );
+    }
+    if platform != host_platform() {
+        return Ok(());
+    }
+    let payload = bundle.join("plugins").join(id);
+    let manifest = plugins::PluginManifest::from_package(&payload).with_context(|| {
+        format!(
+            "validate plugin package `{}` in {}",
+            package.id,
+            bundle.display()
+        )
+    })?;
+    if manifest.id != id {
+        bail!(
+            "plugin package `{}` contains a manifest for `{}`",
+            package.id,
+            manifest.id
+        );
+    }
+    if manifest.name != package.name {
+        bail!(
+            "plugin package `{}` manifest name {:?} does not match the package index name {:?}",
+            package.id,
+            manifest.name,
+            package.name
+        );
+    }
+    if manifest.version != package.version {
+        bail!(
+            "plugin package `{}` manifest version {} does not match the package index version {}",
+            package.id,
+            manifest.version,
+            package.version
+        );
+    }
+    if manifest.requires != package.requires {
+        bail!(
+            "plugin package `{}` manifest requirements do not match the package index",
+            package.id
+        );
+    }
+    let platform_key = if platform == "windows-x64" {
+        "windows"
+    } else {
+        "linux"
+    };
+    let declared = manifest.executable_for(platform_key).map(|relative| {
+        format!(
+            "plugins/{id}/{}",
+            plugins::normalize_manifest_path(relative)
+        )
+    });
+    if declared != package.executable {
+        bail!(
+            "plugin package `{}` executable in the package index does not match its manifest",
+            package.id
+        );
+    }
+    Ok(())
 }
 
 /// The package files a bundle install-created record owns, including Windows
@@ -1451,7 +1560,7 @@ pub(super) fn install_bundle_package(
                             text.replace("__WARP_SUITE_BIN__", &roots.bin_root.to_string_lossy());
                         write_text(destination, &text)?;
                     }
-                    "icons" | "share" => copy_file(source, destination)?,
+                    "icons" | "share" | "plugins" => copy_file(source, destination)?,
                     other => bail!(
                         "package file `{relative}` is in unsupported Linux bundle folder `{other}`"
                     ),
@@ -1513,6 +1622,9 @@ pub(super) fn install_bundle_package(
     record.files = files;
     record.executable = plan.executable.clone();
     record.requires = plan.package.requires.clone();
+    if record.kind == PackageKind::Plugin {
+        record.install_dir = Some(roots.station_plugins.join(plan.package.id.name()));
+    }
     for file in &record.files {
         if !file.is_file() {
             bail!(
@@ -1537,6 +1649,7 @@ fn bundle_package_record(
     source: &Path,
     shortcuts: &BTreeMap<String, PathBuf>,
     state: &BundleInstallState,
+    roots: &InstallRoots,
 ) -> anyhow::Result<PackageRecord> {
     let PlannedBundlePackage {
         package,
@@ -1567,6 +1680,9 @@ fn bundle_package_record(
     record.files.sort();
     record.files.dedup();
     record.requires = package.requires;
+    if record.kind == PackageKind::Plugin {
+        record.install_dir = Some(roots.station_plugins.join(record.id.name()));
+    }
     for file in &record.files {
         if !file.is_file() {
             bail!(
@@ -1777,6 +1893,7 @@ fn install_linux_bundle(
             files.insert(destination);
         }
     }
+    install_bundle_plugins(bundle, roots, &mut files)?;
     let scanned = scan_bundle(&roots.bin_root);
     register_at(registry_path, &scanned, false)?;
     refresh_desktop_caches(&roots.data_root);
@@ -1860,6 +1977,7 @@ fn install_windows_bundle(
             files.insert(destination.join(relative));
         }
     }
+    install_bundle_plugins(bundle, roots, &mut files)?;
     let scanned = scan_bundle(prefix);
     register_at(registry_path, &scanned, false)?;
     let mut shortcuts = BTreeMap::new();
@@ -1880,6 +1998,37 @@ fn install_windows_bundle(
         },
         shortcuts,
     ))
+}
+
+/// Copy the plugin payloads carried by a combined bundle into Station's
+/// installed plugin folder. The files land at
+/// `~/.warp/station/plugins/<plugin-id>/` on both platforms and are recorded so
+/// the bundle uninstall removes exactly what this install wrote.
+fn install_bundle_plugins(
+    bundle: &Path,
+    roots: &InstallRoots,
+    files: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    let plugins_dir = bundle.join("plugins");
+    if !plugins_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in
+        fs::read_dir(&plugins_dir).with_context(|| format!("read {}", plugins_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        let destination_root = roots.station_plugins.join(&id);
+        for relative in walk_files(&entry.path(), &[])? {
+            let destination = destination_root.join(&relative);
+            copy_file(&entry.path().join(&relative), &destination)?;
+            files.insert(destination);
+        }
+    }
+    Ok(())
 }
 
 fn replace_directory(source: &Path, destination: &Path) -> anyhow::Result<()> {
@@ -2054,6 +2203,16 @@ fn uninstall_bundle_files(
     }
     let package_files: Vec<PathBuf> = package_files.into_iter().collect();
     let removed = remove_bundle_state_files(&state, &package_files, registry_path)?;
+    for record in &records {
+        if record.kind == PackageKind::Plugin
+            && let Some(install_dir) = &record.install_dir
+            && install_dir.is_dir()
+        {
+            // Only an empty package folder is removed; stray unowned files and
+            // the separate plugin-data directory are never touched.
+            let _ = fs::remove_dir(install_dir);
+        }
+    }
     remove_app_registry_executables(registry_path, &executables)?;
     if !state.packages.is_empty() || bundle_source_present(&state) {
         packages
@@ -2119,6 +2278,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("apps.json");
         let installed =
@@ -2194,6 +2354,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let state_path = tmp.path().join("state.json");
@@ -2260,6 +2421,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let state_path = tmp.path().join("state.json");
@@ -2337,6 +2499,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let bins = vec!["demo.exe".to_string()];
@@ -2431,6 +2594,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let packages = PackageRegistry::at(tmp.path().join("registry/packages.json"));
@@ -2512,6 +2676,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let packages = PackageRegistry::at(tmp.path().join("registry/packages.json"));
@@ -2620,6 +2785,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let state_path = tmp.path().join("state.json");
@@ -2717,6 +2883,7 @@ mod tests {
             bin_root: tmp.path().join("bin"),
             data_root: tmp.path().join("share-root"),
             appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("registry/apps.json");
         let registry_dir = tmp.path().join("readonly-registry");

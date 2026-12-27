@@ -9,11 +9,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use super::build::{self, BuildOptions, PackageInfo};
+use super::build::{self, BuildOptions, PackageInfo, PluginPackageInfo};
 use super::config::{App, Suite};
 use super::git;
 use super::install::{self, InstallRoots};
 use super::package;
+use super::plugins;
 use super::running::{self, ClosePrompt};
 use super::support::{self, host_platform, sha256_hex, write_text};
 use warpui_kit_platform::packages::{PackageId, PackageRecord, PackageSource};
@@ -298,6 +299,9 @@ pub struct ChannelEntry {
     pub source_available: bool,
     #[serde(default)]
     pub display_name: String,
+    /// Manifest name carried by plugin entries; empty (and omitted) for apps.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     #[serde(default)]
     pub gui_bin: String,
     #[serde(default)]
@@ -305,6 +309,10 @@ pub struct ChannelEntry {
     /// Canonical package ids this app package requires.
     #[serde(default)]
     pub requires: Vec<PackageId>,
+    /// The plugin executable relative to the package root, when declared.
+    /// App entries omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -317,6 +325,11 @@ pub struct ChannelManifest {
     pub schema_version: u32,
     #[serde(default)]
     pub apps: BTreeMap<String, BTreeMap<String, ChannelEntry>>,
+    /// Plugin packages, keyed by bare plugin id and then platform. Absent from
+    /// manifests published before plugins were supported and omitted when the
+    /// channel has no plugin packages; older Installer clients ignore it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, BTreeMap<String, ChannelEntry>>,
 }
 
 fn manifest_schema() -> u32 {
@@ -328,6 +341,7 @@ impl Default for ChannelManifest {
         Self {
             schema_version: MANIFEST_SCHEMA_VERSION,
             apps: BTreeMap::new(),
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -349,8 +363,18 @@ impl ChannelManifest {
             .and_then(|platforms| platforms.get(platform))
     }
 
+    pub fn plugin_entry(&self, plugin: &str, platform: &str) -> Option<&ChannelEntry> {
+        self.plugins
+            .get(plugin)
+            .and_then(|platforms| platforms.get(platform))
+    }
+
     fn entry_mut(&mut self, app: &str) -> &mut BTreeMap<String, ChannelEntry> {
         self.apps.entry(app.to_string()).or_default()
+    }
+
+    fn plugin_entry_mut(&mut self, plugin: &str) -> &mut BTreeMap<String, ChannelEntry> {
+        self.plugins.entry(plugin.to_string()).or_default()
     }
 }
 
@@ -367,6 +391,14 @@ pub fn read_manifest(config: &ChannelConfig) -> anyhow::Result<Option<ChannelMan
 pub fn artifact_tag(app: &str, platform: &str, digest: &str) -> String {
     let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
     format!("artifacts/{app}/{platform}/{hex}")
+}
+
+/// The tag name for one plugin artifact. Plugin artifacts live under their own
+/// `artifacts/plugins/` namespace so a plugin id can never collide with an app
+/// name, and the digest still makes the tag content-addressed.
+pub fn plugin_artifact_tag(plugin: &str, platform: &str, digest: &str) -> String {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    format!("artifacts/plugins/{plugin}/{platform}/{hex}")
 }
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {
@@ -636,6 +668,9 @@ impl OpenChannel {
 #[derive(Clone, Debug, Default)]
 pub struct PublishOptions {
     pub apps: Vec<String>,
+    /// Plugin suite entry names to publish. Empty publishes every configured
+    /// plugin unless apps were selected explicitly.
+    pub plugins: Vec<String>,
     pub dry_run: bool,
     /// Publish the payloads that local builds already produced under
     /// `dist/<platform>/<app>/` instead of syncing and building the source
@@ -645,6 +680,8 @@ pub struct PublishOptions {
     /// Apps whose sync failed or diverged in this run; their previous artifact
     /// stays published, but the current source must not be claimed as built.
     pub blocked: Vec<String>,
+    /// Plugin entries whose sync failed or diverged in this run.
+    pub blocked_plugins: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -689,9 +726,38 @@ fn entry_from_package(info: &PackageInfo, previous: Option<&ChannelEntry>) -> Ch
         retained_tags,
         source_available: true,
         display_name: info.display_name.clone(),
+        name: String::new(),
         gui_bin: info.gui_bin.clone(),
         bins: info.bins.clone(),
         requires: Vec::new(),
+        executable: None,
+    }
+}
+
+fn plugin_entry_from_package(
+    info: &PluginPackageInfo,
+    previous: Option<&ChannelEntry>,
+) -> ChannelEntry {
+    let tag = plugin_artifact_tag(info.id.name(), &info.platform, &info.digest);
+    let retained_tags = retained_with(previous, &tag);
+    ChannelEntry {
+        version: info.version.clone(),
+        commit: info.commit.clone(),
+        kit: String::new(),
+        fingerprint: info.fingerprint.clone(),
+        format: info.format.clone(),
+        archive: info.archive_name.clone(),
+        digest: info.digest.clone(),
+        size: info.size,
+        tag,
+        retained_tags,
+        source_available: true,
+        display_name: info.name.clone(),
+        name: info.name.clone(),
+        gui_bin: String::new(),
+        bins: Vec::new(),
+        requires: info.requires.clone(),
+        executable: info.executable.clone(),
     }
 }
 
@@ -709,6 +775,26 @@ fn mark_available(manifest: &mut ChannelManifest, app: &str, platform: &str) {
     if let Some(entry) = manifest
         .apps
         .get_mut(app)
+        .and_then(|platforms| platforms.get_mut(platform))
+    {
+        entry.source_available = true;
+    }
+}
+
+fn mark_plugin_unavailable(manifest: &mut ChannelManifest, plugin: &str, platform: &str) {
+    if let Some(entry) = manifest
+        .plugins
+        .get_mut(plugin)
+        .and_then(|platforms| platforms.get_mut(platform))
+    {
+        entry.source_available = false;
+    }
+}
+
+fn mark_plugin_available(manifest: &mut ChannelManifest, plugin: &str, platform: &str) {
+    if let Some(entry) = manifest
+        .plugins
+        .get_mut(plugin)
         .and_then(|platforms| platforms.get_mut(platform))
     {
         entry.source_available = true;
@@ -753,9 +839,24 @@ pub fn publish(
     let remote = OpenChannel::open(channel, false, true)?;
     let mut manifest = remote.manifest();
     manifest.validate()?;
-    let selected = suite.select(&options.apps)?;
+    // With no selectors every configured app and plugin is published. An
+    // app selector narrows the run to apps, a plugin selector to plugins, and
+    // both together publish the chosen subset of each.
+    let publish_apps = !options.apps.is_empty() || options.plugins.is_empty();
+    let publish_plugins = !options.plugins.is_empty() || options.apps.is_empty();
+    let selected = if publish_apps {
+        suite.select(&options.apps)?
+    } else {
+        Vec::new()
+    };
+    let selected_plugins = if publish_plugins {
+        plugins::suite_plugins_for(suite, &options.plugins)?
+    } else {
+        Vec::new()
+    };
     let mut summary = PublishSummary::default();
     let mut pending: Vec<(String, PackageInfo, Option<ChannelEntry>)> = Vec::new();
+    let mut pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)> = Vec::new();
 
     for app in selected {
         if !app.supports(platform) {
@@ -848,11 +949,93 @@ pub fn publish(
         }
     }
 
+    for plugin in &selected_plugins {
+        let key = plugin.id.name().to_string();
+        let label = plugin.id.to_string();
+        let previous = manifest.plugin_entry(&key, platform).cloned();
+        if options
+            .blocked_plugins
+            .iter()
+            .any(|entry| entry == &plugin.entry)
+        {
+            println!("unavailable  {label}: sync did not reach a usable state");
+            summary.unavailable.push(label);
+            if previous.is_some() {
+                mark_plugin_unavailable(&mut manifest, &key, platform);
+            }
+            continue;
+        }
+        let fingerprint = match build::fingerprint_plugin(plugin) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                mark_plugin_unavailable(&mut manifest, &key, platform);
+                continue;
+            }
+        };
+        if fingerprint.dirty {
+            println!("unavailable  {label}: uncommitted or untracked files");
+            summary.unavailable.push(label);
+            if previous.is_some() {
+                mark_plugin_unavailable(&mut manifest, &key, platform);
+            }
+            continue;
+        }
+        if let Some(previous) = previous.as_ref()
+            && previous.fingerprint == fingerprint.value
+        {
+            mark_plugin_available(&mut manifest, &key, platform);
+            println!(
+                "reuse        {label}: fingerprint unchanged ({})",
+                short_commit(&fingerprint.commit)
+            );
+            summary.reused.push(label);
+            continue;
+        }
+        if options.dry_run {
+            println!(
+                "would build  {label}: {} -> {}",
+                previous
+                    .as_ref()
+                    .map(|entry| short_commit(&entry.commit))
+                    .unwrap_or_else(|| "none".to_string()),
+                short_commit(&fingerprint.commit)
+            );
+            summary.built.push(label);
+            continue;
+        }
+        let build_options = BuildOptions {
+            require_clean: true,
+        };
+        match build::build_suite_plugin(suite, plugin, &build_options) {
+            Ok(package) => {
+                println!(
+                    "built        {label}: {} ({channel_name}/{platform})",
+                    package.version
+                );
+                pending_plugins.push((key, package, previous));
+            }
+            Err(error) => {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                mark_plugin_unavailable(&mut manifest, &key, platform);
+            }
+        }
+    }
+
     if options.dry_run {
         return Ok(summary);
     }
 
-    finish_publish(&remote, platform, &mut manifest, &mut summary, pending)?;
+    finish_publish(
+        &remote,
+        platform,
+        &mut manifest,
+        &mut summary,
+        pending,
+        pending_plugins,
+    )?;
     Ok(summary)
 }
 
@@ -871,11 +1054,24 @@ fn publish_local(
     let remote = OpenChannel::open(channel, false, true)?;
     let mut manifest = remote.manifest();
     manifest.validate()?;
-    let selected = suite.select(&options.apps)?;
+    let publish_apps = !options.apps.is_empty() || options.plugins.is_empty();
+    let publish_plugins = !options.plugins.is_empty() || options.apps.is_empty();
+    let selected = if publish_apps {
+        suite.select(&options.apps)?
+    } else {
+        Vec::new()
+    };
+    let selected_plugins = if publish_plugins {
+        plugins::suite_plugins_for(suite, &options.plugins)?
+    } else {
+        Vec::new()
+    };
     let explicit = !options.apps.is_empty();
+    let explicit_plugins = !options.plugins.is_empty();
     let dist_root = suite.root.join("dist").join(platform);
     let mut summary = PublishSummary::default();
     let mut pending: Vec<(String, PackageInfo, Option<ChannelEntry>)> = Vec::new();
+    let mut pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)> = Vec::new();
     let mut found = 0usize;
 
     for app in selected {
@@ -986,18 +1182,237 @@ fn publish_local(
         pending.push((app.name.clone(), package, previous));
     }
 
+    for plugin in &selected_plugins {
+        let key = plugin.id.name().to_string();
+        let label = plugin.id.to_string();
+        let previous = manifest.plugin_entry(&key, platform).cloned();
+        let fingerprint = match build::fingerprint_plugin(plugin) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                if previous.is_some() {
+                    mark_plugin_unavailable(&mut manifest, &key, platform);
+                }
+                continue;
+            }
+        };
+        let archive_path = match build::plugin_archive_path(&suite.root, plugin, platform) {
+            Ok(path) => path,
+            Err(error) => {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                if previous.is_some() {
+                    mark_plugin_unavailable(&mut manifest, &key, platform);
+                }
+                continue;
+            }
+        };
+        if !archive_path.is_file() {
+            let message = format!(
+                "no local plugin build at {}; run `warp-installer build --plugin {}` first",
+                archive_path.display(),
+                plugin.entry
+            );
+            if explicit_plugins {
+                bail!("{label}: {message}");
+            }
+            println!("missing      {label}: {message}");
+            summary.unavailable.push(label);
+            if previous.is_some() {
+                mark_plugin_unavailable(&mut manifest, &key, platform);
+            }
+            continue;
+        }
+        found += 1;
+        let archive_name = archive_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let payload_name = archive_name
+            .strip_suffix(".zip")
+            .or_else(|| archive_name.strip_suffix(".tar.gz"))
+            .unwrap_or(&archive_name)
+            .to_string();
+        let payload_dir = archive_path
+            .parent()
+            .map(|parent| parent.join(&payload_name))
+            .unwrap_or_else(|| archive_path.with_file_name(&payload_name));
+        let unpack = match tempfile::tempdir() {
+            Ok(unpack) => unpack,
+            Err(error) => {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                if previous.is_some() {
+                    mark_plugin_unavailable(&mut manifest, &key, platform);
+                }
+                continue;
+            }
+        };
+        let unpacked = unpack.path().join("payload");
+        let extracted = if platform == "windows-x64" {
+            package::extract_zip(&archive_path, &unpacked)
+        } else {
+            package::extract_tar_gz(&archive_path, &unpacked)
+        };
+        let verification = extracted.and_then(|()| {
+            let payload = package::payload_root(&unpacked)?;
+            verify_local_plugin_artifact(plugin, &payload)
+        });
+        if let Err(error) = verification {
+            println!("error        {label}: {error:#}");
+            summary.failed.push(label);
+            if previous.is_some() {
+                mark_plugin_unavailable(&mut manifest, &key, platform);
+            }
+            continue;
+        }
+        let digest = match support::digest_of_file(&archive_path) {
+            Ok(digest) => digest,
+            Err(error) => {
+                println!("error        {label}: {error:#}");
+                summary.failed.push(label);
+                if previous.is_some() {
+                    mark_plugin_unavailable(&mut manifest, &key, platform);
+                }
+                continue;
+            }
+        };
+        let size = match fs::metadata(&archive_path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) => {
+                println!(
+                    "error        {label}: stat {}: {error}",
+                    archive_path.display()
+                );
+                summary.failed.push(label);
+                if previous.is_some() {
+                    mark_plugin_unavailable(&mut manifest, &key, platform);
+                }
+                continue;
+            }
+        };
+        if let Some(previous) = previous.as_ref()
+            && previous.fingerprint == fingerprint.value
+            && previous.digest == digest
+            && previous.size == size
+        {
+            mark_plugin_available(&mut manifest, &key, platform);
+            println!(
+                "reuse        {label}: local plugin build unchanged ({})",
+                short_commit(&fingerprint.commit)
+            );
+            summary.reused.push(label);
+            continue;
+        }
+        if options.dry_run {
+            println!(
+                "would publish {label}: {} from local plugin build ({channel_name}/{platform})",
+                plugin.manifest.version
+            );
+            summary.built.push(label);
+            continue;
+        }
+        let executable = plugin
+            .manifest
+            .executable_for(plugin_platform_key(platform))
+            .map(str::to_string);
+        let package = PluginPackageInfo {
+            id: plugin.id.clone(),
+            entry: plugin.entry.clone(),
+            name: plugin.manifest.name.clone(),
+            version: plugin.manifest.version.clone(),
+            platform: platform.to_string(),
+            format: package::archive_format(platform)?.to_string(),
+            archive_name,
+            archive: archive_path,
+            payload_dir,
+            size,
+            digest,
+            requires: plugin.requires.clone(),
+            executable,
+            window: plugin.manifest.window,
+            fingerprint: fingerprint.value.clone(),
+            commit: fingerprint.commit.clone(),
+        };
+        println!(
+            "packaged     {label}: {} ({channel_name}/{platform})",
+            package.version
+        );
+        pending_plugins.push((key, package, previous));
+    }
+
     if found == 0 {
         bail!(
             "no local builds found for {platform} under {}; run \
-             `warp-installer install --local --build` first",
+             `warp-installer install --local --build` or `warp-installer build --plugin <entry>` first",
             dist_root.display()
         );
     }
     if options.dry_run {
         return Ok(summary);
     }
-    finish_publish(&remote, platform, &mut manifest, &mut summary, pending)?;
+    finish_publish(
+        &remote,
+        platform,
+        &mut manifest,
+        &mut summary,
+        pending,
+        pending_plugins,
+    )?;
     Ok(summary)
+}
+
+fn plugin_platform_key(platform: &str) -> &'static str {
+    if platform == "windows-x64" {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// A locally built plugin archive is only publishable when its payload is the
+/// configured package: same manifest, same file list and same bytes. This
+/// rejects stale, tampered or half-written archives before a tag is pushed.
+fn verify_local_plugin_artifact(
+    plugin: &plugins::SuitePlugin,
+    payload: &Path,
+) -> anyhow::Result<()> {
+    let packaged = plugins::PluginManifest::from_package(payload)
+        .with_context(|| format!("read packaged manifest for `{}`", plugin.id))?;
+    let guidance = format!(
+        "local plugin artifact does not match the configured package; rebuild it with \
+         `warp-installer build --plugin {}`",
+        plugin.entry
+    );
+    if packaged != plugin.manifest {
+        bail!("{guidance}");
+    }
+    let slash = |files: &[PathBuf]| {
+        let mut listed = files
+            .iter()
+            .map(|file| file.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        listed.sort();
+        listed
+    };
+    let source_files = plugins::package_files(plugin.dir())?;
+    let payload_files = support::walk_files(payload, &[])?;
+    if slash(&source_files) != slash(&payload_files) {
+        bail!("{guidance} (files differ)");
+    }
+    for relative in &source_files {
+        let source = plugin.dir().join(relative);
+        let packaged = payload.join(relative);
+        let source_bytes =
+            fs::read(&source).with_context(|| format!("read package file {}", source.display()))?;
+        let packaged_bytes = fs::read(&packaged)
+            .with_context(|| format!("read artifact file {}", packaged.display()))?;
+        if source_bytes != packaged_bytes {
+            bail!("{guidance} (contents differ)");
+        }
+    }
+    Ok(())
 }
 
 fn package_local_payload(
@@ -1050,6 +1465,7 @@ fn finish_publish(
     manifest: &mut ChannelManifest,
     summary: &mut PublishSummary,
     pending: Vec<(String, PackageInfo, Option<ChannelEntry>)>,
+    pending_plugins: Vec<(String, PluginPackageInfo, Option<ChannelEntry>)>,
 ) -> anyhow::Result<()> {
     for (name, package, _) in &pending {
         let tag = artifact_tag(&package.app_id, &package.platform, &package.digest);
@@ -1061,16 +1477,29 @@ fn finish_publish(
             .push_artifact(&package.archive, &package.archive_name, &tag, &message)
             .with_context(|| format!("publish artifact for {name}"))?;
     }
+    for (name, package, _) in &pending_plugins {
+        let tag = plugin_artifact_tag(package.id.name(), &package.platform, &package.digest);
+        let message = format!(
+            "artifact: {} {} {}",
+            package.id, package.version, package.commit
+        );
+        remote
+            .push_artifact(&package.archive, &package.archive_name, &tag, &message)
+            .with_context(|| format!("publish plugin artifact for {name}"))?;
+    }
 
     let mut pruned_tags = Vec::new();
+    let pruned_from = |previous: &ChannelEntry| {
+        let mut old = previous.retained_tags.clone();
+        if !previous.tag.is_empty() {
+            old.push(previous.tag.clone());
+        }
+        old
+    };
     for (name, package, previous) in pending {
         let entry = entry_from_package(&package, previous.as_ref());
         if let Some(previous) = previous.as_ref() {
-            let mut old = previous.retained_tags.clone();
-            if !previous.tag.is_empty() {
-                old.push(previous.tag.clone());
-            }
-            for tag in old {
+            for tag in pruned_from(previous) {
                 if !entry.retained_tags.contains(&tag) {
                     pruned_tags.push(tag);
                 }
@@ -1080,6 +1509,20 @@ fn finish_publish(
             .entry_mut(&name)
             .insert(platform.to_string(), entry);
         summary.built.push(name);
+    }
+    for (name, package, previous) in pending_plugins {
+        let entry = plugin_entry_from_package(&package, previous.as_ref());
+        if let Some(previous) = previous.as_ref() {
+            for tag in pruned_from(previous) {
+                if !entry.retained_tags.contains(&tag) {
+                    pruned_tags.push(tag);
+                }
+            }
+        }
+        manifest
+            .plugin_entry_mut(&name)
+            .insert(platform.to_string(), entry);
+        summary.built.push(package.id.to_string());
     }
 
     remote.write_manifest(manifest)?;
@@ -1391,6 +1834,25 @@ fn fetch_verified_archive(
     entry: &ChannelEntry,
     scratch: &Path,
 ) -> anyhow::Result<PathBuf> {
+    fetch_verified_artifact(remote, app, app, entry, scratch)
+}
+
+fn fetch_verified_plugin_archive(
+    remote: &OpenChannel,
+    plugin: &str,
+    entry: &ChannelEntry,
+    scratch: &Path,
+) -> anyhow::Result<PathBuf> {
+    fetch_verified_artifact(remote, plugin, &format!("plugin-{plugin}"), entry, scratch)
+}
+
+fn fetch_verified_artifact(
+    remote: &OpenChannel,
+    label: &str,
+    file_label: &str,
+    entry: &ChannelEntry,
+    scratch: &Path,
+) -> anyhow::Result<PathBuf> {
     let bytes = remote.fetch_artifact(entry)?;
     let actual = format!("sha256:{}", sha256_hex(&bytes));
     if !digest_matches(&actual, &entry.digest) {
@@ -1410,15 +1872,19 @@ fn fetch_verified_archive(
     let archive_name = Path::new(&entry.archive)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("{app}.archive"));
-    let archive_path = scratch.join(format!("{}-{app}-{archive_name}", std::process::id()));
+        .unwrap_or_else(|| format!("{label}.archive"));
+    let archive_path = scratch.join(format!(
+        "{}-{file_label}-{archive_name}",
+        std::process::id()
+    ));
     fs::write(&archive_path, &bytes)
         .with_context(|| format!("write artifact {}", archive_path.display()))?;
     Ok(archive_path)
 }
 
 /// One fetched, digest- and size-verified channel artifact ready to install.
-pub(super) struct PreparedChannelArtifact {
+#[derive(Debug)]
+pub struct PreparedChannelArtifact {
     pub entry: ChannelEntry,
     pub archive: PathBuf,
 }
@@ -1448,6 +1914,49 @@ pub(super) fn prepare_channel_install(
         anyhow!("channel `{channel_name}` has no {platform} artifact for `{app}`")
     })?;
     let archive = fetch_verified_archive(&remote, app, &entry, scratch)?;
+    Ok(PreparedChannelArtifact { entry, archive })
+}
+
+/// Resolve one plugin's manifest entry on a channel, fetch its artifact and
+/// verify its digest and size before any file is installed.
+pub fn prepare_channel_plugin_install(
+    channel_name: &str,
+    plugin_id: &str,
+    platform: &str,
+    scratch: &Path,
+) -> anyhow::Result<PreparedChannelArtifact> {
+    let config = load_channels(&channels_file())?;
+    let channel = config.channels.get(channel_name).ok_or_else(|| {
+        anyhow!(
+            "channel `{channel_name}` is not configured; run `warp-installer channel set <name> <repo>` first"
+        )
+    })?;
+    prepare_channel_plugin_install_with(channel, channel_name, plugin_id, platform, scratch)
+}
+
+fn prepare_channel_plugin_install_with(
+    channel: &ChannelConfig,
+    channel_name: &str,
+    plugin_id: &str,
+    platform: &str,
+    scratch: &Path,
+) -> anyhow::Result<PreparedChannelArtifact> {
+    ensure_channel_platform(channel, channel_name, platform)?;
+    let remote = OpenChannel::open(channel, true, false)?;
+    let manifest = remote
+        .manifest
+        .clone()
+        .ok_or_else(|| anyhow!("channel `{channel_name}` has no manifest"))?;
+    manifest.validate()?;
+    let entry = manifest
+        .plugin_entry(plugin_id, platform)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "channel `{channel_name}` has no {platform} plugin artifact for `plugin:{plugin_id}`"
+            )
+        })?;
+    let archive = fetch_verified_plugin_archive(&remote, plugin_id, &entry, scratch)?;
     Ok(PreparedChannelArtifact { entry, archive })
 }
 
@@ -1715,9 +2224,11 @@ mod tests {
             retained_tags: vec![tag.clone()],
             source_available: true,
             display_name: "Demo".into(),
+            name: String::new(),
             gui_bin: "demo".into(),
             bins: vec!["demo".into()],
             requires: Vec::new(),
+            executable: None,
         };
         let mut manifest = ChannelManifest::default();
         manifest
@@ -1774,6 +2285,7 @@ mod tests {
                 bin_root: fixture._tmp.path().join("bin"),
                 data_root: fixture._tmp.path().join("share"),
                 appdata: fixture._tmp.path().join("appdata"),
+                station_plugins: fixture._tmp.path().join("station-plugins"),
             },
         };
         let update_options = UpdateOptions::default();
@@ -2087,6 +2599,7 @@ mod tests {
                 bin_root: fixture._tmp.path().join("bin"),
                 data_root: fixture._tmp.path().join("share"),
                 appdata: fixture._tmp.path().join("appdata"),
+                station_plugins: fixture._tmp.path().join("station-plugins"),
             },
         };
         let packages = install::package_registry_for(&context.state_path);
@@ -2181,5 +2694,140 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("combined suite bundle"), "{message}");
         assert!(message.contains("uninstall --bundle"), "{message}");
+    }
+
+    fn plugin_only_fixture() -> (tempfile::TempDir, Suite, ChannelConfig) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let suite_root = tmp.path().join("suite");
+        write(
+            &suite_root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n",
+        );
+        write(
+            &suite_root.join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n\
+             [plugins.pomodoro]\npath = \"plugins/pomodoro\"\nrequires = [\"app:warp-pomodoro\"]\n",
+        );
+        write(
+            &suite_root.join("plugins/pomodoro/plugin.json"),
+            r#"{"schema_version":1,"id":"pomodoro","name":"Pomodoro","version":"1.0.0","requires":["app:warp-pomodoro"]}"#,
+        );
+        let remote = tmp.path().join("channel.git");
+        init_bare(&remote);
+        let config = ChannelConfig {
+            repo: remote.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+            platforms: vec![host_platform().to_string()],
+        };
+        let suite = Suite::load(&suite_root).expect("load suite");
+        (tmp, suite, config)
+    }
+
+    #[test]
+    fn plugin_channel_entries_are_optional_and_artifacts_are_verified() {
+        let (tmp, suite, config) = plugin_only_fixture();
+        let platform = host_platform();
+        let summary =
+            publish(&config, "test", &suite, &PublishOptions::default()).expect("publish plugin");
+        assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+        assert_eq!(summary.built, vec!["plugin:pomodoro".to_string()]);
+
+        let remote = OpenChannel::open(&config, true, false).expect("open channel");
+        let manifest = remote.manifest();
+        let entry = manifest
+            .plugin_entry("pomodoro", platform)
+            .expect("plugin entry");
+        assert_eq!(entry.version, "1.0.0");
+        assert_eq!(entry.display_name, "Pomodoro");
+        assert_eq!(entry.name, "Pomodoro");
+        assert_eq!(
+            entry.requires,
+            vec![PackageId::app("warp-pomodoro").expect("app id")]
+        );
+        assert_eq!(entry.executable, None);
+        assert!(
+            entry
+                .tag
+                .starts_with(&format!("artifacts/plugins/pomodoro/{platform}/"))
+        );
+        assert!(entry.digest.starts_with("sha256:"));
+        assert!(entry.size > 0);
+        assert_eq!(entry.retained_tags, vec![entry.tag.clone()]);
+        let original = entry.clone();
+
+        // Old manifests without a `plugins` section still load, and old clients
+        // that only know `apps` ignore the new section.
+        let legacy_manifest: ChannelManifest =
+            serde_json::from_str(r#"{"schema_version":1,"apps":{}}"#).expect("legacy manifest");
+        assert!(legacy_manifest.plugins.is_empty());
+        assert!(
+            !serde_json::to_string(&ChannelManifest::default())
+                .expect("app-only manifest")
+                .contains("\"plugins\"")
+        );
+        #[derive(serde::Deserialize)]
+        struct LegacyManifest {
+            schema_version: u32,
+            #[serde(default)]
+            apps: BTreeMap<String, serde_json::Value>,
+        }
+        let text = serde_json::to_string(&manifest).expect("serialize manifest");
+        let legacy: LegacyManifest = serde_json::from_str(&text).expect("old client parses");
+        assert_eq!(legacy.schema_version, 1);
+        assert!(legacy.apps.is_empty());
+
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir_all(&scratch).expect("create scratch");
+        let prepared =
+            prepare_channel_plugin_install_with(&config, "test", "pomodoro", platform, &scratch)
+                .expect("prepare plugin artifact");
+        assert_eq!(prepared.entry.tag, original.tag);
+        assert!(prepared.archive.is_file());
+        assert!(fs::metadata(&prepared.archive).expect("stat").len() > 0);
+
+        let rewrite = |mutate: &dyn Fn(&mut ChannelEntry)| {
+            let producer = OpenChannel::open(&config, false, true).expect("producer");
+            let mut manifest = producer.manifest();
+            let entry = manifest
+                .plugins
+                .get_mut("pomodoro")
+                .and_then(|platforms| platforms.get_mut(platform))
+                .expect("plugin entry");
+            mutate(entry);
+            producer.write_manifest(&manifest).expect("write manifest");
+            producer
+                .commit_and_push_manifest("test tamper")
+                .expect("push manifest");
+        };
+
+        rewrite(&|entry| entry.digest = format!("sha256:{}", "0".repeat(64)));
+        let error =
+            prepare_channel_plugin_install_with(&config, "test", "pomodoro", platform, &scratch)
+                .expect_err("digest mismatch");
+        assert!(
+            format!("{error:#}").contains("digest mismatch"),
+            "{error:#}"
+        );
+
+        rewrite(&|entry| {
+            entry.digest = original.digest.clone();
+            entry.size = original.size + 1;
+        });
+        let error =
+            prepare_channel_plugin_install_with(&config, "test", "pomodoro", platform, &scratch)
+                .expect_err("size mismatch");
+        assert!(format!("{error:#}").contains("size mismatch"), "{error:#}");
+
+        rewrite(&|entry| {
+            entry.size = original.size;
+            entry.tag = format!("artifacts/plugins/pomodoro/{platform}/missing");
+        });
+        let error =
+            prepare_channel_plugin_install_with(&config, "test", "pomodoro", platform, &scratch)
+                .expect_err("missing artifact tag");
+        assert!(
+            format!("{error:#}").contains("fetch artifact tag"),
+            "{error:#}"
+        );
     }
 }

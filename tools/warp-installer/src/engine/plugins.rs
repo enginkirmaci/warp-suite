@@ -576,7 +576,7 @@ fn slash_relative(relative: &Path) -> String {
         .join("/")
 }
 
-fn normalize_manifest_path(path: &str) -> String {
+pub(crate) fn normalize_manifest_path(path: &str) -> String {
     path.split(['/', '\\'])
         .filter(|segment| !segment.is_empty() && *segment != ".")
         .collect::<Vec<_>>()
