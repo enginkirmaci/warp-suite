@@ -750,7 +750,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -8626,7 +8626,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station"
-version = "0.1.207"
+version = "0.1.208"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8653,7 +8653,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.207"
+version = "0.1.208"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8732,7 +8732,7 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.226"
+version = "0.2.227"
 dependencies = [
  "anyhow",
  "gpui",
