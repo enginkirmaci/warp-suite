@@ -182,13 +182,16 @@ directory in the suite checkout and has no separate checkout to sync. `sync`
 never merges, rebases,
 resets or stashes: an uncommitted tree, a feature branch or diverged history is
 reported and left alone. `--check` only fetches and reports; `--dry-run` prints
-the git operations. `warp-installer channel publish` runs the same app sync
-before it decides what to build, then publishes changed apps to the configured
-team channel; `warp-installer channel publish --local` instead publishes the
-payloads already produced under `dist/<platform>/<app>/` without syncing or
-building, which is how a machine without access to the app origins ships its
-local builds. `warp-installer update` is the consumer side. Those commands are
-documented in [`README.md`](../../README.md#team-channel).
+the git operations. `warp-installer channel publish` runs the same app and
+pinned-plugin sync before it decides what to build, then publishes changed
+apps and plugin packages to the configured team channel (`--app`/`--plugin`
+narrow the scope); `warp-installer channel publish --local` instead publishes
+the payloads already produced under `dist/<platform>/<app>/` and
+`dist/<platform>/plugins/<id>/` without syncing or building, which is how a
+machine without access to the app origins ships its local builds.
+`warp-installer update` is the consumer side and updates channel plugin
+packages too unless `--app` selects apps only. Those commands are documented in
+[`README.md`](../../README.md#team-channel).
 
 Apps resolve each other through `~/.warp/apps.json`; they do not search `PATH`
 or their own folder. A plain `cargo build` does not register anything. After
@@ -200,8 +203,9 @@ channel updater and the portable bundle's `warp-installer` all write the same re
 `warp-installer install --local` installs the payloads that `warp-installer
 build` wrote under `dist/<platform>/<app>/`: binaries, desktop entries, icons
 and `share/` go to `~/.local`, `LICENSE`/`NOTICE` go to `~/.local/share/doc/<app>/`,
-and the apps are recorded in `~/.warp/channel-state.json` with channel `local`.
-Use `--app NAME` for one app, `--root DIR` from outside the suite, or
+and the apps are recorded in `~/.warp/channel-state.json` with channel `local`
+and in `~/.warp/packages.json` as `local-build` sources. Use `--app NAME` for
+one app, `--root DIR` from outside the suite, or
 `--dry-run` to preview. Uninstall a combined bundle first
 (`warp-installer uninstall --bundle`), and uninstall a channel-managed app
 before installing its local build. Remove local apps with

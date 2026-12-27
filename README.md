@@ -4,7 +4,8 @@ The kit and release repository for Engin's connected apps. The seven
 `warpui-kit-*` crates live under `kits/`; every app lives in its own repository
 and pins a kit tag. warp-suite owns the shared kits, the pin table and the one
 delivery engine: the `warp-installer` binary does setup, sync, changed-only
-builds, packaging, team-channel publish/update, install/uninstall and the
+builds and packaging for apps and plugin packages, team-channel publish/update,
+package install/remove (`packages list/on/off`), install/uninstall and the
 combined suite assembly. App repositories keep their source, manifests and
 packaging assets, and call reusable CI and release workflows from this
 repository.
@@ -63,9 +64,11 @@ There are three delivery surfaces, all built by the same engine:
 - independent app GitHub releases, published by tag push in each app repository;
 - the team channel, a configurable internal Git repository with a manifest on
   `main` and one orphan artifact tag per payload; the Windows work computer is
-  the reference producer, and team machines fetch only changed apps;
+  the reference producer, and team machines fetch only changed apps and plugin
+  packages;
 - the combined suite release, assembled from the pinned app releases without
-  rebuilding an app.
+  rebuilding an app, with configured plugin packages staged into the same
+  bundles.
 
 ### Build and install warp-installer
 
@@ -92,6 +95,10 @@ writer of `~/.warp/apps.json`; the registry commands (`register`, `ensure`,
 release, publish, install), and `warp-installer --version` names the engine
 build. [`docs/agents/delivery.md`](docs/agents/delivery.md) is the
 intent-to-command map agents follow for every build, publish and install.
+The same engine owns the shared package registry (`~/.warp/packages.json`) and
+the `packages list/on/off` commands, which install, remove and list app and
+plugin packages from channels, suite bundles, local builds and recorded local
+plugins; they never activate anything in Warp Station.
 
 Combined bundles also carry a legacy `warp-suite` / `warp-suite.exe` copy next
 to `warp-installer` so app releases built before the rename can still ask the
@@ -145,7 +152,7 @@ Windows work computer so a Linux checkout cannot publish to it:
 On the work computer, once:
 
 ```sh
-warp-installer setup                         # clone missing apps, links and target/kit links
+warp-installer setup                         # clone missing apps/plugins, links and target/kit links
 warp-installer channel set team <repo-url> --platform windows-x64
 # or let the first publish/update ask; a new channel then defaults to this host
 ```
@@ -153,70 +160,93 @@ warp-installer channel set team <repo-url> --platform windows-x64
 For every publish:
 
 ```sh
-warp-installer channel publish team          # sync main, build only changed apps, push
+warp-installer channel publish team          # sync main, build only changed apps and plugins, push
 warp-installer channel publish team --dry-run
 warp-installer channel publish team --app warp-notes
+warp-installer channel publish team --plugin pomodoro
 warp-installer channel publish team --local  # publish local dist payloads, no sync or build
 ```
 
-`channel publish` fast-forwards each linked app's `main` first (a dirty,
-non-main or diverged checkout is left alone), computes the fingerprint and
-builds only changed apps. A checkout that is missing or unusable keeps its
-previous entry in the manifest and is marked `source_available: false`; an app
-never published at all is reported missing. A build failure is reported and
-makes the command exit non-zero. Fingerprints cover the app commit/dirty
-state, the workspace config with the suite version normalized out, the kit
-crates that app actually compiles byte for byte (each kit manifest version
-included), the toolchain, the app manifest and config, the platform and the
-packaging schema. The suite's own version line is not an input, so a docs-only
-commit in warp-suite rebuilds nothing, and a kit change rebuilds only the apps
-whose kit closure includes it.
+`channel publish` fast-forwards each linked app and pinned plugin checkout's
+`main` first (a dirty, non-main or diverged checkout is left alone), computes
+the fingerprint and builds only changed apps and plugin packages. With no
+selector it publishes both kinds; `--app` narrows to apps and `--plugin` narrows
+to plugins (both may be given). A checkout that is missing or unusable keeps its
+previous entry in the manifest and is marked `source_available: false`; a
+package never published at all is reported missing. A build failure is reported
+and makes the command exit non-zero. App fingerprints cover the app
+commit/dirty state, the workspace config with the suite version normalized out,
+the kit crates that app actually compiles byte for byte (each kit manifest
+version included), the toolchain, the app manifest and config, the platform and
+the packaging schema. A plugin fingerprint covers the package's tracked files
+and `plugin.json` metadata, the platform and the plugin packaging version. The
+suite's own version line is not an input, so a docs-only commit in warp-suite
+rebuilds nothing, and a kit change rebuilds only the apps whose kit closure
+includes it.
 
 `channel publish --local` publishes the payloads that local builds already
-produced under `dist/<platform>/<app>/` (the same payloads `install --local`
-installs). It never syncs or fetches the app checkouts and never starts cargo:
-the checkout may be dirty or on any branch, and the manifest fingerprint
-records the payload bytes and app facts so an unchanged local payload is
-reused while a rebuilt one is published. Only the channel repository itself is
-contacted. Use it when the local machine cannot reach the app origins (for
-example GitHub is unreachable on the work computer) or when the whole point is
-to ship exactly what was built and installed locally.
+produced under `dist/<platform>/<app>/` and `dist/<platform>/plugins/<id>/`
+(the same payloads `install --local` installs for apps). It never syncs or
+fetches the app and plugin checkouts and never starts cargo: the checkout may
+be dirty or on any branch, and the manifest fingerprint records the payload
+bytes and app facts so an unchanged local payload is reused while a rebuilt one
+is published. A staged plugin payload is verified against its configured
+package before publishing. Only the channel repository itself is contacted.
+Use it when the local machine cannot reach the app origins (for example GitHub
+is unreachable on the work computer) or when the whole point is to ship exactly
+what was built and installed locally.
 
 The channel repository has no LFS. `main` holds only `manifest.json`; each
-payload is one orphan commit behind its own tag
-`artifacts/<app>/<platform>/<sha256hex>`. Artifact tags are pushed before the
-manifest. The publisher keeps the last three versions of each app and deletes
-older tags after the manifest push. A client fetches the manifest first, then
-only the artifact tags it needs with `--depth 1`, and verifies size and
-SHA-256 before installing.
+app payload is one orphan commit behind its own tag
+`artifacts/<app>/<platform>/<sha256hex>`, and each plugin payload behind
+`artifacts/plugins/<plugin>/<platform>/<sha256hex>`. Plugin entries live in the
+manifest's optional `plugins` map, keyed by bare plugin id then platform, with
+their name, version, `requires`, optional `executable`, digest, size, archive
+and tag; older manifest readers ignore the section and `schema_version` stays 1.
+Artifact tags are pushed before the manifest. The publisher keeps the last three
+versions of each app and of each plugin package, and deletes older tags after
+the manifest push. A client fetches the manifest first, then only the artifact
+tags it needs with `--depth 1`, and verifies size and SHA-256 before installing.
 
 On a team machine (Git + warp-installer; no Rust required):
 
 ```sh
 warp-installer channel set team <repo-url> --platform windows-x64
-warp-installer update --channel team         # install missing apps, update changed digests
+warp-installer update --channel team         # install missing apps/plugins, update changed digests
 warp-installer update --channel team --only-missing
 warp-installer update --channel team --adopt # adopt unmanaged installs
 warp-installer update --channel team --app warp-notes --dry-run
+warp-installer packages list --installed     # installed packages and their sources
+warp-installer packages on plugin:pomodoro   # install a plugin and its app dependency
+warp-installer packages off app:warp-notes
 warp-installer status
 warp-installer uninstall --app warp-notes
 ```
 
 The installed state is `~/.warp/channel-state.json` (app, channel, platform,
-version, commit, digest, format, mode, executable and recorded files). A digest
+version, commit, digest, format, mode, executable and recorded files; its
+optional `plugins` map carries the same channel metadata for channel-installed
+plugins) and `~/.warp/packages.json`, the canonical package registry shared with
+Warp Station (package records and local sources; no activation state). A digest
 that matches is not downloaded or reinstalled; a different digest updates the
-app. Unmanaged registry entries are skipped unless `--adopt`. The manifest is
-the only mutable ref and the last three retained versions are the rollback
+package. Unmanaged registry entries are skipped unless `--adopt`. The manifest
+is the only mutable ref and the last three retained versions are the rollback
 window. Locally built apps installed with `install --local` use the same state
-with channel and mode `local`.
+with channel and mode `local`. `warp-installer packages list/on/off` reads and
+updates the package registry; `update` updates channel-sourced plugins with
+their missing dependencies unless `--app` narrows it to apps.
 
 ### Combined suite release
 
-A suite release is the pin table in `suite.toml`: the kit tag plus one tag per
-app. Each app release is built and published in its own repository; this
-repository's `suite-release.yml` downloads those pinned releases, verifies
-their `SHA256SUMS`, builds `warp-installer` for Linux and Windows, and runs the
-engine's `suite assemble`. It never rebuilds an app.
+A suite release is the pin table in `suite.toml`: the kit tag, one tag per app,
+and the configured plugin package sources (`path` packages from the suite
+checkout, `repo` + `tag` pins from their checkouts). Each app release is built
+and published in its own repository; this repository's `suite-release.yml`
+downloads those pinned releases, verifies their `SHA256SUMS`, builds
+`warp-installer` for Linux and Windows, and runs the engine's `suite assemble`.
+It never rebuilds an app; the assembler stages every configured plugin package
+into the platform bundles it supports (under `plugins/<id>/`) and writes each
+bundle's `package-index.json` ownership map.
 
 Tag this repository with the suite version and dispatch:
 
@@ -226,11 +256,11 @@ git push origin "v0.1.0"
 gh workflow run suite-release.yml --ref v0.1.0 -f version=0.1.0
 ```
 
-The engine merges the Linux bundles and portable Windows zips plus `warp-installer`
-into `warp-suite-<version>-linux.tar.gz` and
+The engine merges the Linux bundles, portable Windows zips, configured plugin
+packages and `warp-installer` into `warp-suite-<version>-linux.tar.gz` and
 `warp-suite-<version>-windows-x64.zip`, with `SHA256SUMS` and `REVISIONS.txt`
-recording the pins. All app repositories are public, so `GITHUB_TOKEN` is
-enough.
+recording the app pins and each `plugin <entry> <tag or manifest version>`.
+All app repositories are public, so `GITHUB_TOKEN` is enough.
 
 ### Install the combined suite
 
@@ -238,21 +268,39 @@ enough.
   `./bundle-install.sh`. The small shim invokes the bundled `warp-installer`
   (`warp-installer install --bundle .`), which copies the binaries, desktop
   entries, icons and `share/` payloads into `~/.local`, registers the apps and
-  records the installed files in `~/.warp/bundle-install.json`. No root is
-  needed. `./bundle-install.sh --uninstall` (or the installed
+  records the installed files in `~/.warp/bundle-install.json`. On an indexed
+  bundle it also installs plugin packages under
+  `~/.warp/station/plugins/<id>/`, records every package in
+  `~/.warp/packages.json` and the bundle state, and reports the app and plugin
+  counts when plugin packages are present. No root is needed.
+  `./bundle-install.sh --uninstall` (or the installed
   `warp-installer uninstall --bundle`) removes exactly the recorded files and the
   registry entries that point at those installed copies, leaving user data
-  (for example `~/.warp` state) alone.
+  (for example `~/.warp` state and `~/.warp/station/plugin-data/`) alone.
 - **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it and
   run `install.cmd`. The shim calls
   `warp-installer.exe install --bundle <extracted folder>`, which installs under
   `%LOCALAPPDATA%\Programs\warp-suite`, creates the `warp-suite` Start Menu
-  folder, registers the apps and records what it wrote. Use `uninstall.cmd`
-  (or `%LOCALAPPDATA%\Programs\warp-suite\warp-installer.exe uninstall --bundle`)
+  folder, registers the apps, installs indexed plugin packages under
+  `%USERPROFILE%\.warp\station\plugins\<id>\` and records what it wrote. Use
+  `uninstall.cmd` (or
+  `%LOCALAPPDATA%\Programs\warp-suite\warp-installer.exe uninstall --bundle`)
   to remove it; Windows cannot unlink a running `warp-installer`, so delete it
   after the command exits if you used the installed copy. The same
   ZIP is portable: run the executables under `apps\` without installing; the
   `warp-installer.exe` at the bundle root serves `register` and `ensure`.
+
+After an indexed bundle is installed, its packages can be managed one at a
+time: `warp-installer packages list` shows them, `packages off app:<id>` or
+`packages off plugin:<id>` removes only that package's owned files, app
+registration, channel-state entry and bundle membership while the other
+packages and the bundle source stay, and `packages on <id>` reinstalls from the
+recorded bundle directory (or another source). `uninstall --bundle` removes the
+whole bundle. An older bundle without `package-index.json` keeps whole-bundle
+behavior: it installs and uninstalls as one unit (plugin payloads in its
+`plugins/` folder included), `packages list` reports that it has no package
+index, and `packages on/off` cannot toggle its packages. Plugin user data under
+`~/.warp/station/plugin-data/<id>/` is never removed.
 
 Each app also ships on its own from its repository's release: the Linux
 tarball and the Windows portable ZIP. A standalone app release does not ship
@@ -279,32 +327,39 @@ cargo build --release -p warp-installer
 # On Windows: .build\target\release\warp-installer.exe setup
 ```
 
-`setup` clones every missing app repository named in `suite.toml` to the
-sibling directory (or `--source DIR`), checks Git and the pinned Rust toolchain,
-creates `apps/<name>` links, links each app's `target/` at `.build/target`, and
-writes each app's gitignored `.cargo/config.toml` with the local kit paths.
-`--check` reports, `--dry-run` prints, `--no-clone` only links, and
-`--replace-target` moves a real app `target/` aside. Run `python3
-scripts/meta/version.py install-hooks` and each app's `python3
-scripts/version.py install-hooks` once to enable the version pre-commit hooks.
+`setup` clones every missing app repository and repository-pinned plugin
+checkout named in `suite.toml` to the sibling directory (or `--source DIR`),
+checks Git and the pinned Rust toolchain, creates `apps/<name>` links and
+`plugins/<name>` links for pinned plugin entries (the first-party
+`plugins/pomodoro` package is tracked in this repository), links each app's
+`target/` at `.build/target`, and writes each app's gitignored
+`.cargo/config.toml` with the local kit paths. `--check` reports, `--dry-run`
+prints, `--no-clone` only links, and `--replace-target` moves a real app
+`target/` aside. Run `python3 scripts/meta/version.py install-hooks` and each
+app's `python3 scripts/version.py install-hooks` once to enable the version
+pre-commit hooks.
 
 Daily work:
 
 ```sh
 cargo build -p warp-notes                          # direct cargo build, local kits
-warp-installer sync                                    # fast-forward suite and linked apps' main
+warp-installer sync                                    # fast-forward suite, linked apps and pinned plugins
 warp-installer sync --app warp-notes --check
+warp-installer sync --plugin pomodoro --dry-run
 warp-installer build --changed --dry-run               # report what would rebuild
 warp-installer build --app warp-notes                  # suite-local build + package
-warp-installer build --changed                         # only apps whose fingerprint changed
+warp-installer build --plugin pomodoro                 # one plugin package under dist/
+warp-installer build --changed                         # only apps and plugins whose fingerprint changed
 warp-installer build --standalone --root ../warp-notes # app-repo release build
 warp-installer kit build                               # kits snapshot under dist/kits/
 ```
 
-`sync` fast-forwards the warp-suite checkout itself and every linked app on
-`main`; `--app` narrows the run to the named apps. It never merges, rebases,
-resets or stashes: dirty checkouts, other branches and diverged histories are
-reported and left alone. After a local build,
+`sync` fast-forwards the warp-suite checkout itself and every linked app and
+repository-pinned plugin checkout on `main`; `--app` and `--plugin` narrow the
+run to the named entries. It never merges, rebases, resets or stashes: dirty
+checkouts, other branches and diverged histories are reported and left alone.
+A `path`-sourced plugin is part of the suite checkout and has no checkout to
+sync. After a local build,
 register the binaries for app-to-app launches with
 `warp-installer register --bundle .build/target/release` (debug:
 `.build/target/debug`); a plain `cargo build` does not do that. The combined
@@ -334,6 +389,11 @@ warp-installer install --local
 # Build and install in one command (uncommitted dev trees allowed):
 warp-installer install --local --build --app warp-notes
 warp-installer install --local --build
+
+# Or manage the staged payloads as packages:
+warp-installer packages list --available --kind app
+warp-installer packages on app:warp-notes --source local-build
+warp-installer packages off app:warp-notes
 ```
 
 `install --local` reads the current app version's staged payload directory,
@@ -351,18 +411,72 @@ dev trees by default, and skips the `.tar.gz`/`.zip` archive step. Plain
 requires a clean tree unless `--allow-dirty` is passed. `--build` and `--dry-run`
 are mutually exclusive.
 
-Before `install`, `update` or `uninstall` replaces or removes installed files,
-it lists any suite apps and CLI companions (`warp-agent-cli`, `warp-flow-cli`,
-`warp-scribe-cli`, …) running from them and asks before closing them. Answering
-no aborts before anything changes. `--yes` approves closing without the
-question and is required when the command has no interactive terminal;
-`--dry-run` never closes anything.
+`install --local`, like the other install/update/uninstall and `packages`
+paths, keeps the shared package registry (`~/.warp/packages.json`) in step:
+staged suite-local payloads appear as `local-build` sources, `packages list`
+shows them, and `packages on app:<id> --source local-build` installs one
+without a rebuild (`packages off` removes it while keeping the recorded payload
+root). Schema and ownership are in
+[`docs/agents/settings-schema.md`](docs/agents/settings-schema.md#package-registry).
 
-Local installs are separate from the combined bundle. Uninstall a combined
-bundle (`warp-installer uninstall --bundle`) before using `install --local`; an
-app already managed by a channel must be uninstalled before its local build is
-installed. This command installs suite-local builds; standalone
-`build --standalone` output under an app's own `dist/` is not picked up.
+Before `install`, `update`, `uninstall`, `packages on` or `packages off`
+replaces or removes installed files, it lists any suite apps, CLI companions
+(`warp-agent-cli`, `warp-flow-cli`, `warp-scribe-cli`, …) and plugin
+executables running from them and asks before closing them. Answering no aborts
+before anything changes. `--yes` approves closing without the question and is
+required when the command has no interactive terminal; `--dry-run` never
+closes anything.
+
+Local installs are separate from the combined bundle for app packages.
+Uninstall a combined bundle (`warp-installer uninstall --bundle`) before using
+`install --local`; an app already managed by a channel must be uninstalled
+before its local build is installed. Plugin packages are independent of that
+app-mode split and install from a channel, suite bundle or recorded local
+folder; an indexed bundle install still refuses a plugin id already installed
+from a channel or a local plugin source. This command installs suite-local
+builds; standalone `build --standalone` output under an app's own `dist/` is
+not picked up.
+
+### Packages and plugins
+
+`warp-installer` manages apps and plugin packages from one list. Canonical
+package ids are `app:<id>` and `plugin:<id>`; the sources are `channel`, `suite`
+(the installed combined bundle's package index), `local-build` (a suite-local
+payload under `dist/<platform>/<app>/`) and `local-plugin` (a local folder
+recorded for a plugin). `packages list` merges every source into one read-only
+catalog; `packages on <id>` installs the package and its missing dependencies
+(preferring the requiring package's source, then the single available source);
+`packages off <id>` removes only that package's owned files and refuses while
+another installed package still requires it. `on` and `off` are idempotent,
+`--dry-run` changes nothing, and installing a package offered by several
+sources needs `--source`. Installing is not activation: the Installer never
+writes Warp Station's activation settings, and it has no GUI.
+
+Plugins go through the same lifecycle as apps. `plugin.json` (schema version 1)
+declares `requires` and, for a standalone plugin, `executable`; an app-backed
+plugin such as the first-party `plugin:pomodoro` omits the executable and
+requires `app:warp-pomodoro`, which `packages on plugin:pomodoro` (or channel
+`update`) installs automatically. Plugin sources live in `suite.toml` as
+`[plugins.<name>]` (`path`, or `repo` + `tag` provisioned by `setup`/`sync`).
+Builds use `build --plugin <name>` and the same `--changed` fingerprints; a
+channel's `plugins` section and `artifacts/plugins/...` tag namespace are
+separate from app artifacts; `suite assemble` puts plugins under
+`plugins/<id>/` in the combined bundles and records their file ownership in
+`package-index.json`; `install --bundle` puts them under
+`~/.warp/station/plugins/<id>/` and preserves
+`~/.warp/station/plugin-data/<id>/` across `off` and uninstall.
+
+Installer-installed apps and plugins are recorded in the shared
+`~/.warp/packages.json`; Warp Station's Add plugin flow is the one Station
+writer (a `local-plugin` record through the same API), and activation is never
+stored there. `~/.warp/channel-state.json` stays the channel digest/file cache
+(with an optional `plugins` map) and `~/.warp/bundle-install.json` records the
+bundle source and package membership; legacy channel-state installs migrate on
+the first mutating command that touches package state, and legacy bundles
+without a package index keep whole-bundle behavior. See
+[`docs/agents/delivery.md`](docs/agents/delivery.md#packages) and
+[`docs/agents/settings-schema.md`](docs/agents/settings-schema.md#package-registry)
+for the command rules, fields and migration details.
 
 ### Packaging rules
 
@@ -392,7 +506,12 @@ the console companion `warp-agent-cli` beside it, which clients resolve through
 `warp-installer build` in the suite home writes `dist/<platform>/<app>/`; the
 standalone form (used by app releases) writes flat assets under the app's
 `dist/`. The channel publisher builds in suite mode and reads the payload and
-fingerprint; the combined suite assembler never runs cargo.
+fingerprint; the combined suite assembler never runs cargo. Configured plugin
+packages use the same engine: `plugin.json` and the package's tracked files are
+staged under `dist/<platform>/plugins/<id>/`, published to the channel's
+`plugins` section, and assembled into the combined bundles under
+`plugins/<id>/` with package-index entries (see
+[`docs/agents/delivery.md`](docs/agents/delivery.md#plugin-packages)).
 
 ## Layout
 
@@ -400,17 +519,18 @@ fingerprint; the combined suite assembler never runs cargo.
 |---|---|
 | `AGENTS.md` | suite-wide agent instructions (pins, gates, contracts, traps) |
 | `apps/<name>` | local links to the sibling app checkouts (gitignored), created by `warp-installer setup` |
+| `plugins/<name>` | local links to repository-pinned plugin checkouts (gitignored); `plugins/pomodoro/` is the tracked first-party plugin package |
 | `plans/` | suite-level plans and proposals (kits, release, cross-app contracts), one file per topic; app plans live in the app repository |
 | `docs/agents/` | the agent playbook: design system, app recipe, testing, settings, delivery, versioning, setup |
 | `docs/adr/` | the family's contract decisions (the door protocol, the worktree rule); app decisions live in the app's `docs/adr/` |
 | `GLOSSARY.md` | the suite's domain vocabulary |
 | `.flow/workflow.toml` | this repository's workflow template for warp-flow |
-| `suite.toml` | the pin table: the kit tag and one tag per app |
+| `suite.toml` | the pin table: the kit tag, one tag per app, and plugin package sources (`[plugins.<name>]`) |
 | `version.toml` | the suite line, the kit line with one version per crate, and the engine line; `scripts/meta/version.py` writes the literal manifest versions and keeps `Cargo.lock` in step |
 | `scripts/meta/` | manifest, version, pin, documentation, naming and icon checks used by suite CI |
 | `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` |
 | `kits/` | the seven `warpui-kit-*` crates |
-| [tools/warp-installer/](tools/warp-installer/README.md) | the `warp-installer` engine: registry commands and the delivery engine (`setup`, `sync`, `build`, `channel`, `update`, `install`, `uninstall`, `status`, `suite assemble`, `kit build`); command examples in its README |
+| [tools/warp-installer/](tools/warp-installer/README.md) | the `warp-installer` engine: registry commands and the delivery engine (`setup`, `sync`, `build`, `channel`, `update`, `install`, `uninstall`, `status`, `packages list/on/off`, `suite assemble`, `kit build`); command examples in its README |
 | `.github/workflows/app-ci.yml` | reusable app CI gate |
 | `.github/workflows/app-release.yml` | reusable app release (standalone engine build, one `SHA256SUMS`, GitHub release) |
 | `.github/workflows/suite-release.yml` | combined suite release: pinned app releases plus engine `suite assemble` |
@@ -452,6 +572,23 @@ together. When one changes, update the other side in the **same** commit.
   suite-app executable settings (agent, notes, pomodoro, SnapIt) are removed;
   their enable switches, the Notes store path and external-tool paths stay.
   Old hand-entered executable paths are ignored, not migrated.
+- **Shared package registry** (`~/.warp/packages.json`): the canonical install
+  state for apps and plugins (`schema_version` 1), read and written only through
+  `warpui-kit-platform::packages`. `warp-installer` writes every app record and
+  every plugin it installs (`channel`, `suite`, or a reinstall from a recorded
+  local source); Warp Station writes only the `local-plugin` record created by
+  its Add plugin flow through the same API. Records carry the canonical id,
+  kind, name, version, platform, source, owned files, executable/plugin install
+  dir and `requires`; `local_sources` keeps local build payload roots and local
+  plugin folders after the installed record is removed. Activation is never
+  stored there: Installer `packages on/off` and every other Installer command
+  never enable or disable anything in Station, and the Installer never writes
+  Station's settings. Writes are atomic under the sidecar lock; a corrupt or
+  foreign-version file is refused and never overwritten.
+  `~/.warp/channel-state.json` and `~/.warp/bundle-install.json` stay
+  Installer-owned, with the channel-state `plugins` map as channel digest
+  metadata and legacy index-less bundles keeping whole-bundle behavior. Schemas:
+  [`settings-schema.md#package-registry`](docs/agents/settings-schema.md#package-registry).
 - **Warp Agent runtime and protocol-4 door** (`~/.warp/agent/ipc.port` +
   `ipc.token`, token-authenticated NDJSON on `127.0.0.1`, protocol **4**): the
   CLI-owned headless host serves the door; the Warp Agent GUI, Warp Station and
@@ -597,11 +734,16 @@ together. When one changes, update the other side in the **same** commit.
   settings; Warp Station keeps only `pomodoro.enable_pomodoro`, and launches
   the binary named by the app registry.
 - **Per-user layout** (`~/.warp`): every app's own data sits in its own
-  folder — `station/`, `agent/`, `notes/`, `pomodoro/`, `scribe/` — beside the
-  SnapIt settings in `snapit/`, the shared `ui.json`, the app registry
-  (`apps.json`, written only by the `warp-installer` engine) at the root and one
-  `logs/` for every app's rolling daily files, kept for the last 30 days. Warp
-  Scribe keeps its versioned `settings.json`, private `api-key` (`0600`),
+  folder — `station/` (including installed plugins in `station/plugins/<id>/`
+  and their data in `station/plugin-data/<id>/`), `agent/`, `notes/`,
+  `pomodoro/`, `scribe/` — beside the SnapIt settings in `snapit/`, the shared
+  `ui.json`, the app registry (`apps.json`, written only by the
+  `warp-installer` engine), the shared package registry (`packages.json`), the
+  Installer's local channel configuration (`channels.json`) and its
+  channel/bundle state (`channel-state.json`, `bundle-install.json`) at the root
+  and one `logs/` for every app's rolling daily files, kept for the last 30
+  days. Warp Scribe keeps its versioned `settings.json`, private `api-key`
+  (`0600`),
   `history.json` and transient
   `recordings/` under `scribe/`; on Windows the same tree is
   `%USERPROFILE%\.warp` (Warp Scribe resolves `USERPROFILE` before `HOME`) and
@@ -616,7 +758,9 @@ together. When one changes, update the other side in the **same** commit.
   contract is in [`docs/agents/settings-schema.md`](docs/agents/settings-schema.md).
   Every app, SnapIt included, reads only its current `schema_version`; a
   pre-versioning or older document is not imported and falls back to
-  defaults.
+  defaults. The package registry and Installer state files are separate strict
+  current-version readers (a corrupt or foreign-version file is an error, never
+  rewritten); their schemas are in the same document.
 - **Shared text size and palette** (`~/.warp/ui.json`: `text_size` is `small`,
   `normal`, `large` or `larger` — the old `compact` spelling reads as normal —
   and `palette` is `copper`, `plum`, `pine`, `blue` or `gray`):
@@ -672,9 +816,11 @@ ZIP for Windows; there is no per-app setup exe.
 - The apps live in their own repositories. `warp-suite` is the kit source, the
   release control plane and the delivery engine; it is not a second source of
   truth for app code.
-- `suite.toml` pins one tag per app and the kit tag. A suite release names
-  exactly those tags; `REVISIONS.txt` records them. Channel entries name the
-  source commit and digest reached by the producer build.
+- `suite.toml` pins one tag per app, one tag per repository-pinned plugin
+  package, and the kit tag; `path` plugin packages live in the suite checkout.
+  A suite release names exactly those tags and package versions;
+  `REVISIONS.txt` records them. Channel entries name the source commit and
+  digest reached by the producer build.
 - The channel repository and its internal URL are local configuration
   (`~/.warp/channels.json`), never committed here.
 - **Kit crates:** the apps depend on `warpui-kit-core`/`-diff`/`-markdown`/`-picker`/`-platform`

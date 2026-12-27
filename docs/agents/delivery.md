@@ -4,7 +4,9 @@
 `cargo build` + copy + tar + install steps for a deliverable: they pick the
 subcommand that matches the intent, run it from a warp-suite checkout, and read
 its output. This guide maps intent to command and explains when the engine is
-allowed to skip work.
+allowed to skip work. The same engine owns package-level install and removal
+for apps and plugin packages (`packages list/on/off`); the guides below cover
+the build and publish side first and the package lifecycle after.
 
 The exit status is the contract: `0` means every selected step succeeded, any
 other value prints `warp-installer: <cause>` on stderr. `--help` is grouped by
@@ -13,7 +15,8 @@ workflow, and `warp-installer --version` names the engine build.
 ## Know which checkout you are in
 
 - **warp-suite checkout** — the suite root (`suite.toml`, `kits/`, `apps/*`
-  links). Suite-mode commands run here; `--root DIR` points at another one.
+  and `plugins/*` links). Suite-mode commands run here; `--root DIR` points at
+  another one.
 - **app checkout** — an app repository (`apps/<name>` is a link to the sibling
   clone). `build --standalone` runs here or with `--root`.
 
@@ -25,9 +28,9 @@ cargo build --release -p warp-installer            # the engine comes from this 
 python3 scripts/meta/version.py install-hooks      # suite version hook
 ```
 
-`warp-installer sync` fast-forwards the suite and the linked app checkouts on
-`main`; it never merges, rebases, resets or stashes, and leaves dirty, diverged
-or non-`main` trees alone and reported.
+`warp-installer sync` fast-forwards the suite and the linked app and pinned
+plugin checkouts on `main`; it never merges, rebases, resets or stashes, and
+leaves dirty, diverged or non-`main` trees alone and reported.
 
 ## Choose the command by intent
 
@@ -36,13 +39,16 @@ or non-`main` trees alone and reported.
 | Tight inner loop | `cargo build -p <app>` | `.build/target` |
 | Suite-local package of one app | `warp-installer build --app <app>` | `dist/<platform>/<app>/` |
 | Package only what changed | `warp-installer build --changed` | `dist/…` and `.build/warp-suite-build.json` |
+| Package one configured plugin | `warp-installer build --plugin <name>` | `dist/<platform>/plugins/<id>/` |
 | Preview the changed-only decision | `warp-installer build --changed --dry-run` | nothing |
 | One app's release asset (app repo) | `warp-installer build --standalone` | `<app>/dist/` (flat) |
 | Kit source snapshot | `warp-installer kit build` | `dist/kits/` |
-| Publish changed apps to the team | `warp-installer channel publish [name]` | the channel repository |
+| Publish changed apps and plugins to the team | `warp-installer channel publish [name]` | the channel repository |
 | Publish local builds without sync | `warp-installer channel publish [name] --local` | the channel repository |
 | Install locally built payloads | `warp-installer install --local [--build]` | `~/.local`, `~/.warp/*.json` |
 | Install a combined bundle | `warp-installer install --bundle <dir>` | prefix, registry, bundle state |
+| Install or remove one package from any source | `warp-installer packages on <id>` / `packages off <id>` | prefix, registries, package state |
+| List installed and available packages | `warp-installer packages list` | nothing |
 | Update a team machine | `warp-installer update --channel <name>` | prefix, registry, channel state |
 | Remove what an engine installed | `warp-installer uninstall …` | prefix, registry, state |
 | Let apps launch each other in dev | `warp-installer register --bundle .build/target/release` | `~/.warp/apps.json` |
@@ -155,6 +161,16 @@ Each `[plugins.<name>]` entry names exactly one source:
 mismatched requirement, a duplicate plugin id, and any manifest or executable
 that fails the Station plugin-manifest rules.
 
+A plugin package root carries `plugin.json` (schema version 1). Its `requires`
+lists canonical `app:`/`plugin:` package ids (no self-reference, no duplicates;
+the engine rejects dependency cycles before publishing or installing).
+`executable` is optional: when present, the current platform's entry is
+required and must resolve inside the package to an executable file; when it is
+absent, `requires` must be non-empty and the package is **app-backed**, with
+its runtime supplied by Station's built-in adapter. The first-party
+`plugin:pomodoro` package is app-backed. The full manifest contract is in
+[`settings-schema.md#plugin-manifest`](settings-schema.md#plugin-manifest).
+
 For a git checkout, a plugin package is its **tracked files only**: ignored
 and untracked files, a root `.git` file and nested `.git` metadata are never
 packaged or fingerprinted, and `plugin.json` plus any declared executable must
@@ -186,6 +202,174 @@ plugin. Reference builds still refuse a dirty package checkout unless
 `--allow-dirty` is passed. `build --plugin <name>` validates only the selected
 plugin entries; a full build validates every configured entry and a missing
 repo checkout tells the user to run `warp-installer setup`.
+
+### Publishing, updating and bundling plugins
+
+- `channel publish [name]` publishes configured plugins beside apps: with no
+  selector it publishes both kinds, `--app` narrows to apps and `--plugin`
+  narrows to plugins (both may be given). `--local` verifies the staged plugin
+  payload against its configured package before publishing. Plugin entries go
+  in the channel manifest's optional `plugins` map (keyed by bare plugin id,
+  then platform) with `name`, `requires`, optional `executable`, version,
+  digest, size, format, archive and tags; the manifest stays at
+  `schema_version` 1 and older clients ignore the section. Plugin artifacts use
+  their own tag namespace `artifacts/plugins/<plugin>/<platform>/<sha256hex>`,
+  separate from apps, and each plugin keeps its own last-three retention window.
+  `channel update` installs and updates channel-sourced plugins together with
+  their missing dependencies; `--app` narrows update to apps only.
+- `suite assemble` stages each configured plugin into every platform bundle it
+  supports, under `plugins/<id>/`, and adds a package-index entry that owns
+  those `plugins/<id>/...` files (plus the platform executable when declared).
+  Shared or colliding bundle files stay unowned. `REVISIONS.txt` records
+  `plugin <entry> <tag or manifest version>`.
+- `install --bundle` on an indexed bundle installs plugins to
+  `~/.warp/station/plugins/<id>/`, records them in `~/.warp/packages.json` and
+  the bundle state, and reports the plugin count. `uninstall --bundle` removes
+  them; `packages off plugin:<id>` removes one plugin and its bundle membership
+  while the bundle's apps and other plugins stay. User data under
+  `~/.warp/station/plugin-data/<id>/` is never touched by either command.
+
+## Packages
+
+`warp-installer packages` is the package-level front end over every app and
+plugin source. `on` installs on this machine, `off` removes, and neither
+activates anything in Warp Station. Canonical package ids are `app:<slug>` and
+`plugin:<slug>` (lowercase ASCII, digits and single hyphens, at most 40
+characters).
+
+```sh
+warp-installer packages list
+warp-installer packages list --installed
+warp-installer packages list --available --kind plugin --channel team
+warp-installer packages on plugin:pomodoro --dry-run
+warp-installer packages on app:warp-notes --source local-build
+warp-installer packages off app:warp-notes --yes
+```
+
+`packages list` is read-only (it may fetch the selected channel manifest). It
+lists every installed package, even when its source is gone or another channel
+is selected, plus available packages from the selected channel manifest, the
+installed suite bundle's package index, suite-local `dist/` payloads and
+recorded local sources, merged once per canonical id. `--installed` and
+`--available` are exclusive; `--kind` and `--channel` filter; `--available` is
+every not-installed entry, even when its source currently reports unavailable.
+Each line shows the state (`installed` or `not installed`), id, kind, name,
+version, platform, `requires` and source labels; a source offering another
+version shows `@version`, and an unavailable source is listed with its reason.
+Unreadable sources print an `unavailable <source>: <reason>` line without
+failing the listing; a corrupt package registry is an error and is never
+rewritten.
+
+The flags belong to their commands: `packages list` takes `--installed`,
+`--available`, `--kind` and `--channel`; `packages on` takes the package id,
+`--source`, `--channel`, `--dry-run` and `--yes` (`-y`); `packages off` takes
+only the package id, `--dry-run` and `--yes` (`-y`).
+
+Sources and what `on` / `off` do:
+
+| Source | Kinds | Where it comes from | `on` | `off` |
+|---|---|---|---|---|
+| `channel` | app, plugin | selected channel manifest (`--channel`, else default or sole channel) | fetch, verify and install the artifact | remove the installed copy |
+| `suite` | app, plugin | installed combined suite bundle's package index and recorded bundle directory | install that package from the index | remove only that package's owned files and membership |
+| `local-build` | app only | suite checkout's `dist/<platform>/<app>/` payload | install the payload | remove the installed copy |
+| `local-plugin` | plugin only | folder recorded as a `local-plugin` source | reinstall from the folder | remove the installed copy; source record and data stay |
+
+None of the `packages` commands takes `--root`; suite-local builds are read from
+the current directory's warp-suite checkout.
+
+- **Source selection.** With one available source, `on` selects it
+  automatically. Multiple available sources are an ambiguity error listing
+  them and telling the caller to pass `--source channel|suite|local-build|local-plugin`;
+  no available source is an error listing each source's reason. An explicit
+  `--source` must match the package kind (the Installer also refuses an
+  incompatible source) and be available. `--channel` selects the manifest used
+  when the source is `channel` and is rejected together with an explicit
+  non-channel `--source`. Missing dependencies are resolved first from the
+  requiring package's source when it uniquely offers them, otherwise from their
+  single available source; an ambiguous or unavailable dependency fails before
+  anything is changed.
+- **Dependencies.** `on` installs missing `requires` packages before the
+  requested package (a dry run prints them in that order). A missing
+  dependency or a dependency cycle is an error and changes nothing. `off`
+  refuses while another installed package requires the target and names the
+  dependents; there is no cascade. Turning a dependent off never removes its
+  dependency; switch the dependent off first, then the package it required.
+  `plugin:pomodoro` requires `app:warp-pomodoro`, so `packages on
+  plugin:pomodoro` installs the app package too and `packages off
+  app:warp-pomodoro` refuses while the plugin is installed.
+- **Idempotence.** `on` of an installed package prints `already installed` with
+  its version and source and changes no package state (a pending legacy
+  channel-state migration may still be recorded once); change source by turning
+  it off first. `off` of an absent package prints `already off` and succeeds. A
+  package that belongs only to a legacy index-less bundle is refused instead
+  (see below).
+- **`--dry-run`.** When there is work it prints the resolved plan (`would install`,
+  `would update` or `would remove`) and ends with `dry run: no files or settings
+  were changed`; an idempotent no-op prints its `already installed` or
+  `already off` line instead. It exits without installing, writing, removing or
+  closing anything (resolving a channel source still reads the channel
+  manifest).
+- **Close prompts.** Before `on` or `off` replaces or removes files, it lists
+  processes running from those target files (apps, CLI companions and plugin
+  executables) and asks before closing them. `--yes` (`-y`) approves closing
+  without asking; from a non-interactive session `--yes` is required while such
+  processes run; a declined prompt aborts before any change. `--dry-run` never
+  closes anything, and `packages list` never asks.
+- **What `off` removes and keeps.** It removes the package's owned files (empty
+  plugin folders are pruned; a folder holding unowned files stays), the app
+  registry entry for an app, the channel-state entry, the bundle membership and
+  the package record. It keeps user data (including
+  `~/.warp/station/plugin-data/<id>/` and app settings), recorded local sources
+  and Station activation preferences.
+- **Activation is not installation.** Neither command writes Station's
+  activation settings; the Installer has no GUI and does not enable, disable or
+  restart anything in Warp Station.
+
+## Package state, install modes and legacy bundles
+
+- **One registry, shared ownership.** `~/.warp/packages.json` is the canonical
+  package state and is written only through `warpui_kit_platform::packages`.
+  The Installer writes every app record and every plugin it installs; Station
+  writes only its `local-plugin` Add plugin record through the same API.
+  Activation stays in Station's settings and the Installer never touches it;
+  `~/.warp/apps.json` stays the Installer-only app execution registry. Schema,
+  atomic/locked writes and field rules are in
+  [`settings-schema.md#package-registry`](settings-schema.md#package-registry).
+- **Local sources survive removal.** `local-build` payload roots and
+  `local-plugin` folders are recorded in `local_sources`; `off` keeps them (and
+  never deletes the plugin source folder or user data), so a later `on` can
+  reinstall from the recorded source. A missing folder or payload is a
+  source-unavailable error; a `local-plugin` manifest must still match its id
+  and the plugin manifest contract.
+- **Legacy channel state.** Mutating Installer commands that touch package
+  state mirror channel-state app installs into the registry; existing records
+  win and the migration is idempotent. `packages list` reports legacy installs
+  without writing. `channel-state.json` remains the channel digest/file cache
+  and keeps an optional `plugins` map for channel-installed plugin metadata;
+  every existing Installer install, update, uninstall and `packages on/off`
+  keeps it and the registry in step.
+- **App install modes.** A combined suite bundle's app packages and
+  channel/local-build app packages cannot coexist. An indexed `install --bundle`
+  refuses while channel or local app records exist;
+  `packages on` of a channel or local-build app refuses while a bundle is
+  installed and says to run `uninstall --bundle` first; a suite-source `on`
+  requires the installed bundle and a matching bundle path; `install --local`
+  still refuses over a bundle. Plugin packages are independent of this app split
+  and can coexist with either app mode and with each other, except that an
+  indexed `install --bundle` refuses a plugin id already installed from channel
+  or `local-plugin`, and a suite plugin source must be the installed bundle.
+- **Whole bundle versus per package.** An indexed suite bundle installs and
+  records every package with its owned files: `install --bundle` registers them
+  all, `packages on/off <kind:id>` toggles one package (removing only its owned
+  files, app registration, channel-state entry and bundle membership while the
+  other packages and the bundle source stay), and `uninstall --bundle` removes
+  the whole bundle. If the extracted bundle directory is gone, `off` still
+  works and `on` reports the suite source unavailable. A legacy bundle without
+  `package-index.json` keeps whole-bundle behavior: it has no per-package
+  records, `packages list` reports that it has no package index,
+  `packages on`/`off` refuse its packages, and `install --bundle` /
+  `uninstall --bundle` install or remove everything (including any plugin
+  payloads under `plugins/`). Plugin user data is never removed either way.
 
 ## Version lines and who moves them
 
@@ -222,15 +406,19 @@ version that crept back into the root `Cargo.toml`.
   that flag only for a local preview, never for something published.
 - **Read the prefix, not the exit status alone.** `unchanged`, `reuse` and
   `skip` are successes; `unavailable`, `missing` and `error` are not silent.
-- **One install mode at a time.** A combined bundle and `install --local`
-  cannot coexist; uninstall the bundle (`uninstall --bundle`) or the local app
-  first.
-- **Running suite apps are closed only with approval.** Before `install`,
-  `update` or `uninstall` replaces or removes files, it lists any suite apps
-  and CLI companions (`warp-agent-cli`, `warp-flow-cli`, `warp-scribe-cli`, …)
-  running from them and asks before closing them. `--yes` approves closing
-  without the question; without an interactive terminal the command refuses to
-  continue while they run. `--dry-run` never closes anything.
+- **App packages use one install mode at a time.** A combined bundle's app
+  packages cannot coexist with channel or local-build app packages; uninstall
+  the bundle (`uninstall --bundle`) or the channel/local app first. Plugin
+  packages are independent of that split and may coexist with either app mode;
+  an indexed `install --bundle` still refuses a plugin id already installed
+  from channel or `local-plugin`.
+- **Running processes are closed only with approval.** Before `install`,
+  `update`, `uninstall`, `packages on` or `packages off` replaces or removes
+  files, it lists processes running from those files — suite apps, their CLI
+  companions (`warp-agent-cli`, `warp-flow-cli`, `warp-scribe-cli`, …) and
+  plugin executables — and asks before closing them. `--yes` (`-y`) approves
+  closing without the question; without an interactive terminal the command
+  refuses to continue while they run. `--dry-run` never closes anything.
 - **Do not replace `sync` with `git pull`.** `sync` is the only checkout
   update that refuses to lose local work, and `setup` is the only command that
   clones a missing app.
@@ -251,6 +439,10 @@ version that crept back into the root `Cargo.toml`.
 | `no channel configured` | `warp-installer channel set <name> <repo> --default` once |
 | `left running: …` or `stdin is not interactive` | close the listed apps/CLIs and retry, or pass `--yes` so the engine closes them |
 | `channel publish` fails with `unable to access 'https://github.com/...'` | it synced app checkouts first; use `--local` to publish existing dist payloads, or `--no-sync` to build the current clean checkouts without fetching |
+| `package … is available from multiple sources` | pass `--source channel\|suite\|local-build\|local-plugin` |
+| `cannot remove … required by …` | turn the named dependent(s) off first; `off` never cascades |
+| `the installed combined suite bundle has no package index (legacy bundle)` | per-package toggles need an indexed bundle: `uninstall --bundle`, then `install --bundle` a new release |
+| `package registry …` parse/schema error, or a source marked `unavailable` | restore or repair the corrupt registry first; never guess around it, and restore a missing bundle or local plugin folder before retrying |
 
 ## Where the rest lives
 
@@ -262,3 +454,5 @@ version that crept back into the root `Cargo.toml`.
   the combined suite release.
 - [`../../tools/warp-installer/README.md`](../../tools/warp-installer/README.md)
   — the command reference.
+- [`settings-schema.md`](settings-schema.md#package-registry) — the shared
+  package registry, Installer state files and delivery document schemas.

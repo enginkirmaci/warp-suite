@@ -49,6 +49,10 @@ current-schema rules that must not drift.
 | `~/.warp/scribe/api-key` | warp-scribe | private API key (not JSON; mode `0600` on Linux, current-user DPAPI blob on Windows) |
 | `~/.warp/ui.json` | warpui-kit-core | shared additive map |
 | `~/.warp/apps.json` | warpui-kit-platform / warp-installer engine | app registry (v1) |
+| `~/.warp/packages.json` | warpui-kit-platform package API (warp-installer and warp-station write through it) | installed package registry (strict v1) |
+| `~/.warp/channels.json` | warp-installer | configured channel repositories (v1) |
+| `~/.warp/channel-state.json` | warp-installer | channel/local app and channel plugin install state (v1) |
+| `~/.warp/bundle-install.json` | warp-installer | combined-bundle install state and package membership (v1) |
 | `~/.warp/snapit/settings.json` | warp-snapit | versioned settings |
 | `~/.warp/snapit/excluded_applications.json` | warp-snapit | versioned exclusions |
 | `~/.warp/snapit/layouts/*.json` | warp-snapit / warp-station | versioned layouts |
@@ -95,6 +99,200 @@ no `PATH` or sibling-folder fallback.
   replaces the entries it finds, and `--replace` makes the found set the exact
   active set. `warp-installer doctor` reports stale entries without changing the
   file.
+
+## Package registry
+
+`~/.warp/packages.json` is the one canonical install state for packages the
+Installer manages, apps and plugins alike (`schema_version` 1). The shared
+contract lives in `warpui_kit_platform::packages`; both `warp-installer` and
+Warp Station read and write it through that API, and no other code writes the
+file. It is not a `Store<T>`: its version is fixed to 1, it is read strictly,
+and its writes are complete validated documents replaced atomically under the
+sidecar lock `packages.json.lock`. A missing file is the empty registry; a
+corrupt, unversioned, older or newer document is an error for the Installer and
+is never rewritten or guessed around.
+
+```json
+{
+  "schema_version": 1,
+  "packages": {
+    "plugin:pomodoro": {
+      "id": "plugin:pomodoro",
+      "kind": "plugin",
+      "name": "Pomodoro",
+      "version": "1.0.0",
+      "platform": "linux-x64",
+      "source": { "kind": "suite", "bundle": "/home/me/warp-suite-0.2.231-linux" },
+      "installed": true,
+      "files": ["/home/me/.warp/station/plugins/pomodoro/plugin.json"],
+      "executable": null,
+      "install_dir": "/home/me/.warp/station/plugins/pomodoro",
+      "requires": ["app:warp-pomodoro"]
+    }
+  },
+  "local_sources": {
+    "plugin:focus-timer": { "kind": "local-plugin", "folder": "/home/me/src/focus-timer" }
+  }
+}
+```
+
+- `packages` is keyed by canonical `kind:id` (`app:<slug>` or `plugin:<slug>`)
+  and each record carries `id`, `kind`, `name`, `version`, `platform`, the
+  `source`, `installed`, the absolute `files` it owns, the `executable` when it
+  has one, `install_dir` for an installed plugin
+  (`~/.warp/station/plugins/<id>/`) and the canonical `requires` list. The
+  record has no activation/enabled field. Plugin user data under
+  `~/.warp/station/plugin-data/<id>/` is not owned by a record and is never
+  removed by the Installer.
+- `source` is internally tagged with `kind`: `channel` (`channel` name), `suite`
+  (`bundle` extracted directory), `local-build` (`payload_root`) or
+  `local-plugin` (`folder`). `channel` and `suite` install either kind;
+  `local-build` only apps; `local-plugin` only plugins. `plugin:pomodoro` is the
+  first-party id and never has a `local-plugin` source; a local plugin manifest
+  also cannot claim the reserved `pomodoro` id.
+- `local_sources` is keyed by canonical id and retains the reinstallable local
+  source after an installed record is removed; it holds `local-build` and
+  `local-plugin` entries only. A local record must have a matching
+  `local_sources` entry, and a known source may exist while the package is off.
+- Ownership: the Installer writes every app record and every plugin record it
+  installs (`channel`, `suite`, or a reinstall from a recorded local source).
+  Station writes only the `local-plugin` record created by its Add plugin flow,
+  through the same API. Activation (`plugins.enabled` and Suite apps switches)
+  lives in Station's settings and is never stored here; the Installer does not
+  touch it.
+- `warp-installer packages list` reads the registry without writing it or taking
+  its lock. Mutating Installer commands use locked transactions; a failed
+  operation writes nothing and restores the previous files and state. Unknown
+  fields at `schema_version` 1 are carried through saves.
+- Legacy channel-state installs are mirrored into the registry by the first
+  mutating Installer command that touches package state, and that migration is
+  idempotent. Existing records win; `packages list` reports legacy installs
+  without writing. Channel and local app entries from
+  `~/.warp/channel-state.json` become `channel` or `local-build` records, and
+  existing Installer commands that install, update or uninstall keep the
+  registry in step.
+
+## Installer state files
+
+These are the Installer's own state files; they are not the shared package
+registry and do not hold activation.
+
+### `~/.warp/channels.json`
+
+`schema_version` 1, an optional `default` channel name and `channels` keyed by
+name: `repo`, `branch` (default `main`) and `platforms` (the hosts allowed to
+publish or update; an empty list in an older file means unrestricted). It is
+local configuration and is never committed. `channel set` writes it, defaulting
+a new channel's platforms to the current host; `channel list` reads it.
+
+### `~/.warp/channel-state.json`
+
+`schema_version` 1. `apps` is keyed by app key and holds `channel`, `platform`,
+`version`, `commit`, `digest`, `format`, `mode` (`installed` for a channel
+install, `local` for a local build), `executable` and `files`. The optional
+`plugins` map, keyed by bare plugin id, holds the channel-plugin digest/file
+metadata (`channel`, `platform`, `version`, `commit`, `digest`, `format`,
+optional `executable`, `files`); it is omitted when empty and absent from files
+written before plugin packages. The Installer is the only writer.
+
+It is not the canonical package state: it is the channel cache that lets
+`update` skip unchanged digests and the compatibility state existing Installer
+commands still maintain, while `~/.warp/packages.json` is the package truth.
+Every Installer install, update, `packages on`, `packages off` and `uninstall`
+path keeps both in step; removing a channel plugin removes its `plugins` entry.
+Listings and reads write neither file.
+
+### `~/.warp/bundle-install.json`
+
+`schema_version` 1, `platform`, `files` (every file the bundle wrote), `apps`
+(bundle app key to installed executable), `packages` (canonical ids the bundle
+registered, sorted) and `bundle` (the canonical extracted bundle directory that
+supplied the package index; omitted for a legacy bundle). A state with no
+`bundle` and no `packages` is a legacy index-less bundle; it keeps whole-bundle
+behavior: one `install --bundle` / `uninstall --bundle`, no per-package record
+or toggle.
+
+An indexed bundle records `bundle` and `packages`. Install registers every
+package in `~/.warp/packages.json`; `packages off` removes one package's owned
+files, app registration and membership while the bundle source and the other
+packages stay; `uninstall --bundle` removes the whole bundle. The bundle
+directory is the `suite` source for `packages on`; if it is gone, `off` still
+works and `on` fails with a source-unavailable message.
+
+## Channel manifest and suite package index
+
+These two documents travel with the channel repository and the combined suite
+bundle. Both stay backward compatible: only new fields are added, and older
+readers ignore the new `plugins` section.
+
+Channel `manifest.json` on the configured branch: `schema_version` 1, `apps`
+keyed by app name and optional `plugins` keyed by bare plugin id, each mapping a
+platform (`linux-x64` or `windows-x64`) to an entry.
+
+```json
+{
+  "schema_version": 1,
+  "apps": {},
+  "plugins": {
+    "pomodoro": {
+      "linux-x64": {
+        "name": "Pomodoro",
+        "version": "1.0.0",
+        "requires": ["app:warp-pomodoro"],
+        "format": "tar.gz",
+        "archive": "pomodoro-1.0.0-linux.tar.gz",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 1234,
+        "tag": "artifacts/plugins/pomodoro/linux-x64/0000000000000000000000000000000000000000000000000000000000000000",
+        "retained_tags": ["artifacts/plugins/pomodoro/linux-x64/0000000000000000000000000000000000000000000000000000000000000000"]
+      }
+    }
+  }
+}
+```
+
+Entries also carry `fingerprint`, `commit`, optional `kit`, `source_available`,
+`display_name`, `gui_bin`/`bins` for apps and optional `executable` for a
+standalone plugin (package-relative; omitted for an app-backed plugin). App
+artifacts are tagged `artifacts/<app>/<platform>/<sha256hex>`; plugin artifacts
+use a separate namespace, `artifacts/plugins/<plugin>/<platform>/<sha256hex>`,
+so an app and a plugin never collide. Each package retains its newest three
+artifact tags independently; tags are pushed before the manifest and older tags
+are pruned after it. `plugins` is omitted when the channel has no plugin
+packages and is absent from manifests published before plugins.
+
+A combined suite bundle carries `package-index.json` at its root:
+`schema_version` 1 and `packages[]` entries with canonical `id`, `kind`, `name`,
+`version`, `platform`, bundle-relative `files` (forward slashes), `requires` and
+optional bundle-relative `executable` (which must also be listed in `files`).
+Every bundle path is owned by at most one package; files no package uniquely
+owns (the installer helpers, deploy scripts, colliding payload files) are
+intentionally left out of every entry so no package can remove them. A bundle
+without this file is a legacy bundle.
+
+## Plugin manifest
+
+`plugin.json` at a plugin package root is the shared plugin manifest contract
+(`schema_version` 1): Station's plugin layer consumes it and the Installer
+validates the same rules without linking Station's core crate.
+Fields: `id` (lowercase slug, at most 40 characters), `name`, `version`,
+optional `description`, optional `window` (boolean, default false), `requires`
+and optional `executable` keyed `linux`/`windows`.
+
+- `requires` is an array of canonical `app:`/`plugin:` ids; no self-reference and
+  no duplicates. The Installer rejects dependency cycles at publish and install
+  time.
+- `executable` follows the V1 rules: relative paths inside the package, the
+  current platform's entry required when the map is declared, and the declared
+  file present in the package (and executable on Unix). Linux and Windows entries
+  can coexist in one manifest.
+- `executable` absent requires a non-empty `requires`: the package is
+  **app-backed** and its runtime comes from Station's built-in adapter. The
+  first-party `plugin:pomodoro` package (`plugins/pomodoro/plugin.json`) is
+  app-backed and declares `requires: ["app:warp-pomodoro"]`. A manifest may
+  declare both an executable and `requires`.
+- Unknown fields are ignored for forward compatibility; the schema version stays
+  1.
 
 ## Naming
 
@@ -420,3 +618,8 @@ readers in Warp Station stay tolerant.
   `~/.warp/scribe` (on Windows `%USERPROFILE%\.warp\scribe`); the API key is a
   separate private file, not JSON: `0600` on Linux, a current-user DPAPI blob
   with an owner-only DACL on Windows.
+- The package registry and the Installer state files are separate strict
+  current-version readers, not `Store<T>` stores: a missing file is the empty
+  document, while a corrupt or foreign-version file is an error and is never
+  rewritten or guessed around. `packages.json` writes are locked transactions;
+  `channel-state.json` and `bundle-install.json` are Installer-only state.

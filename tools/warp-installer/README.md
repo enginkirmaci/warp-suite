@@ -1,8 +1,8 @@
 # warp-installer
 
 The delivery engine for warp-suite: clone and sync app and pinned plugin
-checkouts, build and install payloads, publish and update team channels, and
-assemble releases.
+checkouts, build, package, install and remove app and plugin packages, publish
+and update team channels, and assemble releases.
 
 Run `warp-installer --help` for the command list grouped by workflow (develop,
 release, publish, install), and `warp-installer --version` for the engine line.
@@ -55,6 +55,45 @@ metadata, the platform and the plugin packaging version instead of a
 repository commit; configured plugin sources live in `[plugins.<name>]` in
 `suite.toml` (see `docs/agents/delivery.md`).
 
+## Plugin packages
+
+Plugin packages are configured beside the apps in `suite.toml`:
+
+```toml
+[plugins.pomodoro]
+path = "plugins/pomodoro"
+requires = ["app:warp-pomodoro"]
+```
+
+Each `[plugins.<name>]` entry names one source: `path` is a package directory
+containing `plugin.json` (relative to the suite checkout or absolute), or
+`repo` with `tag` pins a plugin repository whose checkout lives under
+`plugins/<name>`. `warp-installer setup` clones and links missing pinned
+checkouts and `sync` fast-forwards them; a `path` package is part of the suite
+checkout and has no checkout to sync. The entry's `requires` must match the
+package manifest.
+
+`plugin.json` (schema version 1) declares `id`, `name`, `version`, optional
+`description`/`window`, `requires` and optional `executable` (keyed `linux`
+and `windows`). `requires` lists canonical `app:`/`plugin:` package ids with no
+self-reference or duplicates; the Installer rejects dependency cycles at
+publish and install time. When `executable` is omitted the package is
+**app-backed** and `requires` must be non-empty; the first-party
+`plugin:pomodoro` package (`plugins/pomodoro`) is app-backed and requires
+`app:warp-pomodoro`. A git checkout packages only its tracked files, including
+`plugin.json` and any declared executable; symlinks and untracked files are
+excluded.
+
+Plugin packages build and publish like apps: `build --plugin <name>` packages
+one plugin under `dist/<platform>/plugins/<id>/`, `build --changed` records
+content-based fingerprints, `channel publish` adds them to the manifest's
+`plugins` section with their own `artifacts/plugins/...` tag namespace and
+retention window, and `suite assemble` places them under `plugins/<id>/` in
+the combined bundles and package index. `install --bundle` installs them to
+`~/.warp/station/plugins/<id>/` (preserving `~/.warp/station/plugin-data/<id>/`
+on removal), and `update` updates channel plugins unless `--app` selects apps
+only. See `docs/agents/delivery.md#plugin-packages` for the full contract.
+
 ## Local build and install
 
 ```sh
@@ -72,12 +111,104 @@ skipped instead of reported as `updated`. Plain `warp-installer build` still
 writes archives for channel and release use and requires clean checkouts unless
 `--allow-dirty` is passed.
 
+## Packages
+
+```sh
+warp-installer packages list  # Installed and available app and plugin packages.
+warp-installer packages list --installed  # Only what is installed on this machine.
+warp-installer packages list --available --kind plugin --channel team  # Available plugins from team.
+warp-installer packages on app:warp-notes  # Install a package (and its missing dependencies).
+warp-installer packages on plugin:pomodoro --dry-run  # Show the plan; change nothing.
+warp-installer packages on app:warp-notes --source local-build  # Pick a source when several offer it.
+warp-installer packages off plugin:pomodoro  # Remove a package's owned files and registration.
+warp-installer packages off app:warp-notes --yes  # Approve closing a running process.
+```
+
+`packages` uses canonical ids `app:<slug>` and `plugin:<slug>` and one set of
+sources: `channel` (the selected channel manifest), `suite` (the installed
+combined suite bundle's package index and recorded bundle directory),
+`local-build` (a suite-local `dist/<platform>/<app>/` payload, apps only) and
+`local-plugin` (a plugin folder recorded as a local source, plugins only). None
+of the `packages` commands takes `--root`; suite-local builds are discovered
+from the current directory's warp-suite checkout.
+
+`packages list` is read-only (it may fetch the configured channel manifest) and
+merges every known source into one line per canonical id: state (`installed` /
+`not installed`), kind, name, version, platform, `requires` and the source
+labels. A source offering another version shows `@version`; an unavailable
+source shows its reason. `--installed` and `--available` are exclusive
+(`--available` is every not-installed entry, even when its source currently
+reports unavailable), `--kind app|plugin` filters, and `--channel NAME` selects
+a configured channel instead of the default or sole one. Broken sources print
+`unavailable <source>: <reason>` lines without failing the listing; a corrupt
+`~/.warp/packages.json` is an error and is never rewritten.
+
+`packages on <id>` installs the package and its missing dependencies, with
+dependencies first. With one available source it picks it automatically; when
+several offer the package it stops with an ambiguity error that lists them and
+asks for `--source channel|suite|local-build|local-plugin`. An explicit
+`--source` must suit the package kind (`local-build` only for apps,
+`local-plugin` only for plugins) and be available. `--channel NAME` selects the
+manifest a `channel` source resolves against and cannot be combined with an
+explicit non-channel `--source`. Missing dependencies are resolved from the
+requiring package's source when that source uniquely offers them, otherwise from
+their single available source; ambiguity in either step, a missing dependency or
+a dependency cycle aborts before anything changes.
+
+- **Idempotence.** `on` of an installed package prints `already installed` with
+  its version and source and changes no package state (a pending legacy
+  channel-state migration may still be recorded once; change source with `off`,
+  then `on`). `off` of an absent package prints `already off` and succeeds.
+- **Removal and dependents.** `off` refuses while another installed package
+  requires the target, names the dependents and suggests turning them off
+  first; there is no cascade. Removing a dependent never removes its
+  dependency. `off` removes only the package's owned files, its app registry
+  entry (apps), channel-state entry, bundle membership and package record.
+  Empty plugin folders are pruned; unowned files, plugin data
+  (`~/.warp/station/plugin-data/<id>/`), local source records and Station
+  activation preferences stay.
+- **Dry run.** When there is work, `--dry-run` prints `would install`,
+  `would update` or `would remove` lines and ends with
+  `dry run: no files or settings were changed`; an idempotent no-op prints its
+  `already installed` or `already off` line instead. It installs, writes,
+  removes and closes nothing (resolving a channel source still reads the
+  channel manifest).
+- **Close prompts.** `on` and `off` check for processes running from the files
+  they will replace or remove (suite apps, CLI companions and plugin
+  executables) and ask before closing them. `--yes` (`-y`) approves closing
+  without asking and is required in a non-interactive session while such
+  processes run; declining aborts before any change.
+- **Modes.** App packages from a combined suite bundle cannot be mixed with
+  `channel`/`local-build` app packages: an indexed bundle install refuses while
+  channel/local app packages are installed, `on` of a channel/local app refuses
+  while a bundle is installed, and a `suite` source needs the installed bundle.
+  Plugin packages are independent of that app split; an indexed bundle install
+  still refuses a plugin id already installed from channel or `local-plugin`.
+- **Installation is not activation.** `packages on/off` never writes Warp
+  Station's activation settings; enabling or disabling an installed package is
+  Station's own action.
+- **Persistence and migration.** `~/.warp/packages.json` is the shared package
+  registry (`schema_version` 1) written by the Installer and by Station's Add
+  plugin flow for its `local-plugin` record only; `~/.warp/channel-state.json`
+  keeps its channel digest/file cache with an optional `plugins` map, and
+  `~/.warp/bundle-install.json` records bundle files, app registrations,
+  package membership and the bundle source. Legacy channel-state installs are
+  mirrored into the registry when a mutating command touches package state
+  (existing records win, idempotently), and `packages list` shows them without
+  writing. A combined bundle with a `package-index.json` records its packages
+  and can be toggled per package; an older bundle without one is reported as
+  having no package index and only supports whole-bundle install/uninstall.
+
+Schemas, ownership and field-by-field rules are in
+`docs/agents/settings-schema.md#package-registry`.
+
 ## Running apps and CLIs
 
-`install`, `update` and `uninstall` replace or remove the binaries of the
-selected apps. Before they write or delete anything, they look for suite apps
-and their CLI companions (`warp-agent-cli`, `warp-flow-cli`, `warp-scribe-cli`,
-…) that are running from those files, or from a dev build of the same binary.
+`install`, `update`, `uninstall`, `packages on` and `packages off` replace or
+remove the binaries of the selected packages. Before they write or delete
+anything, they look for suite apps and their CLI companions (`warp-agent-cli`,
+`warp-flow-cli`, `warp-scribe-cli`, …) and plugin executables that are running
+from those files, or from a dev build of the same binary.
 Each process is printed and the engine asks
 `Close these running suite apps/CLIs and continue? [y/N]`. Answering no (or
 Enter) aborts before any file or state is changed. Answering yes closes the
@@ -108,6 +239,7 @@ warp-installer channel list  # Show configured channels, branches and allowed pl
 warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
 warp-installer channel default team  # Set team as the default channel.
 warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
+warp-installer channel publish team --plugin pomodoro  # Publish changed plugin packages to team.
 warp-installer channel publish team --local  # Publish local dist payloads without syncing or building.
 warp-installer channel publish team --dry-run  # Show what would be published to team without pushing.
 warp-installer update --channel team  # Install team artifacts that differ from the installed state.
@@ -116,17 +248,30 @@ warp-installer update --channel team --dry-run  # Show what would be fetched and
 
 `channel set` saves a named channel repository. New channels default to the
 current host platform, and `--platform` lists the platforms allowed to publish
-to that channel. `channel publish` syncs and publishes only changed apps,
-reusing an artifact whose fingerprint still matches the manifest, and refuses to
-run on a platform the channel does not allow. `update` fetches and installs
-artifacts whose digest differs from the installed state on a team machine.
+to that channel. `channel publish` syncs and publishes only changed apps and
+plugin packages, reusing an artifact whose fingerprint still matches the
+manifest, and refuses to run on a platform the channel does not allow. With no
+selector it publishes both kinds; `--app` narrows to apps and `--plugin`
+narrows to plugins (both may be given). Plugin entries go in the manifest's
+optional `plugins` map, keyed by bare plugin id then platform, and use their
+own `artifacts/plugins/<plugin>/<platform>/<sha256hex>` tag namespace; each
+package keeps its own newest-three retention window. Older manifest readers
+ignore `plugins`, and `manifest.json` stays at `schema_version` 1.
+
+`update` fetches and installs artifacts whose digest differs from the installed
+state on a team machine. It updates channel-sourced plugin packages together
+with their missing dependencies; `--app` narrows the update to apps only.
+Installed app and plugin state is kept in `~/.warp/packages.json` (canonical)
+and `~/.warp/channel-state.json` (channel digest/file cache; its optional
+`plugins` map carries channel plugin metadata).
 
 `channel publish --local` packages the payloads that local builds already
-produced under `dist/<platform>/<app>/` and publishes them without syncing or
-building. It accepts dirty and non-`main` checkouts, reads the checkout only
-for the facts a manifest entry needs, and reuses a payload whose bytes are
-unchanged. Only the channel repository is contacted, so it works when the app
-origins are unreachable.
+produced under `dist/<platform>/<app>/` and `dist/<platform>/plugins/<id>/` and
+publishes them without syncing or building. It accepts dirty and non-`main`
+checkouts, reads the checkout only for the facts a manifest entry needs, and
+reuses a payload whose bytes are unchanged; a staged plugin payload is verified
+against its configured package. Only the channel repository is contacted, so it
+works when the app origins are unreachable.
 
 ## Inspect
 
@@ -135,4 +280,5 @@ warp-installer --version  # The engine line, not the suite version.
 warp-installer status  # Host platform, configured channels, managed installs.
 warp-installer list  # The ~/.warp/apps.json registry this engine owns.
 warp-installer doctor  # Fail when a registered path is missing.
+warp-installer packages list  # Installed and available packages from every source.
 ```
