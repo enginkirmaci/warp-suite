@@ -84,6 +84,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+windows = "0.62"
 winresource = "0.1"
 
 # App repositories pin the kits by git tag. When an app is built through

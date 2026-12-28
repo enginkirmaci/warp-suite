@@ -1167,36 +1167,85 @@ fn create_shortcut(
     {
         return None;
     }
-    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:WARP_SUITE_LINK); \
-                  $s.TargetPath=$env:WARP_SUITE_TARGET; \
-                  $s.WorkingDirectory=$env:WARP_SUITE_WORKDIR; \
-                  $s.Description='warp-suite'; $s.Save()";
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("WARP_SUITE_LINK", &link)
-        .env("WARP_SUITE_TARGET", executable)
-        .env(
-            "WARP_SUITE_WORKDIR",
-            executable.parent().unwrap_or(Path::new(".")),
-        )
-        .status();
-    match status {
-        Ok(status) if status.success() => Some(link),
-        Ok(status) => {
-            eprintln!(
-                "warning: could not create Start Menu shortcut {} ({status})",
-                link.display()
-            );
-            None
-        }
+    match write_shortcut_link(&link, executable, display_name) {
+        Ok(()) => Some(link),
         Err(error) => {
             eprintln!(
-                "warning: could not create Start Menu shortcut {} ({error})",
+                "warning: could not create Start Menu shortcut {} ({error:#})",
                 link.display()
             );
             None
         }
     }
+}
+
+/// Write a Windows `.lnk` through the shell's COM `IShellLinkW`/`IPersistFile`
+/// interfaces. This replaces spawning `powershell` (WScript.Shell), which
+/// locked-down machines often refuse to launch.
+#[cfg(windows)]
+fn write_shortcut_link(link: &Path, executable: &Path, description: &str) -> anyhow::Result<()> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface as _, PCWSTR};
+
+    let wide = |value: &std::ffi::OsStr| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt as _;
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let link_wide = wide(link.as_os_str());
+    let executable_wide = wide(executable.as_os_str());
+    let workdir = executable.parent().unwrap_or(Path::new("."));
+    let workdir_wide = wide(workdir.as_os_str());
+    let description_wide: Vec<u16> = description
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Shell links live in the shell COM apartment. Balance a successful
+    // initialization; if the thread already initialized COM in another mode,
+    // `CoCreateInstance` can still resolve the in-process shell link.
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let uninitialize = initialized.is_ok();
+    let result = (|| -> anyhow::Result<()> {
+        // SAFETY: `CoCreateInstance` writes a valid `IShellLinkW` on success and
+        // takes a null outer unknown; the shell link class is in-process.
+        let link_object: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+                .context("create the Windows shell link object")?;
+        // SAFETY: every wide buffer is NUL-terminated and outlives its call;
+        // `link_object` was created above, and `IPersistFile::Save` writes the
+        // link to `link_wide`, whose parent directory already exists.
+        unsafe {
+            link_object
+                .SetPath(PCWSTR(executable_wide.as_ptr()))
+                .context("set the shortcut target")?;
+            link_object
+                .SetWorkingDirectory(PCWSTR(workdir_wide.as_ptr()))
+                .context("set the shortcut working directory")?;
+            link_object
+                .SetDescription(PCWSTR(description_wide.as_ptr()))
+                .context("set the shortcut description")?;
+            let file: IPersistFile = link_object
+                .cast()
+                .context("query the shell link file interface")?;
+            file.Save(PCWSTR(link_wide.as_ptr()), true)
+                .context("save the shortcut file")?;
+        }
+        Ok(())
+    })();
+    if uninitialize {
+        // SAFETY: balances the successful `CoInitializeEx` above on this thread.
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn write_shortcut_link(_link: &Path, _executable: &Path, _description: &str) -> anyhow::Result<()> {
+    bail!("Windows shortcuts are only available on Windows")
 }
 
 pub(super) fn refresh_desktop_caches(data_root: &Path) {
@@ -3074,6 +3123,19 @@ mod tests {
         if let Some(link) = shortcut_link("Warp Demo", &roots.appdata) {
             assert!(!link.exists(), "{}", link.display());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_shell_link_writes_a_windows_shortcut() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let executable = tmp.path().join("demo.exe");
+        fs::write(&executable, "demo").expect("write executable");
+        let link = tmp.path().join("Warp Demo.lnk");
+        write_shortcut_link(&link, &executable, "Warp Demo").expect("write shortcut");
+        let bytes = fs::read(&link).expect("read shortcut");
+        assert!(bytes.len() > 4, "{bytes:?}");
+        assert_eq!(&bytes[..4], &[0x4c, 0, 0, 0], "shell link header");
     }
 
     #[test]

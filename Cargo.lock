@@ -8507,6 +8507,7 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "warpui-kit-platform",
+ "windows 0.62.2",
  "zip",
 ]
 
