@@ -421,6 +421,9 @@ fn stage_bundle_plugin(
     } else {
         "linux"
     };
+    if !plugin.manifest.supports(platform) {
+        return Ok(None);
+    }
     if plugin.manifest.is_native() {
         return stage_native_bundle_plugin(suite, plugin, platform, platform_key, bundle);
     }

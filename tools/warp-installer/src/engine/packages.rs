@@ -1171,6 +1171,12 @@ fn validate_channel_plugin_manifest(
             entry.version
         );
     }
+    if !manifest.supports(platform) {
+        bail!(
+            "channel artifact for `{id}` does not support {platform} (platforms: {})",
+            manifest.platforms.join(", ")
+        );
+    }
     if manifest.requires != entry.requires {
         bail!("channel artifact for `{id}` manifest requirements do not match the channel entry");
     }

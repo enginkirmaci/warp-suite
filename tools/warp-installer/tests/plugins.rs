@@ -4452,3 +4452,84 @@ fn plugin_dependency_cycles_are_rejected_before_publishing() {
         "{message}"
     );
 }
+
+#[test]
+fn plugin_manifest_platforms_validate_and_default_to_both() {
+    let manifest = PluginManifest::parse(&native_manifest("native-demo", "0.1.0").to_string())
+        .expect("default platforms");
+    assert_eq!(manifest.platforms, ["linux", "windows"]);
+    assert!(manifest.supports("linux-x64"));
+    assert!(manifest.supports("windows-x64"));
+
+    let other = if cfg!(windows) { "linux" } else { "windows" };
+    let library = if other == "windows" {
+        "lib/native_demo.dll"
+    } else {
+        "lib/libnative_demo.so"
+    };
+    let raw = json!({
+        "schema_version": 1,
+        "id": "native-demo",
+        "name": "Native Demo",
+        "version": "0.1.0",
+        "platforms": [other],
+        "library": { other: library },
+        "abi_version": 1,
+    });
+    let manifest = PluginManifest::parse(&raw.to_string()).expect("other-platform manifest");
+    assert_eq!(manifest.platforms, [other]);
+    assert!(!manifest.supports(host_platform()));
+    assert!(manifest.supports(&format!("{other}-x64")));
+
+    for platforms in [json!([]), json!(["linux", "linux"]), json!(["macos"])] {
+        let mut bad = native_manifest("native-demo", "0.1.0");
+        bad["platforms"] = platforms;
+        let err = PluginManifest::parse(&bad.to_string()).expect_err("invalid platforms");
+        assert!(format!("{err:#}").contains("platform"), "{err:#}");
+    }
+}
+
+#[test]
+fn a_plugin_for_another_platform_is_not_built_on_this_host() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("suite");
+    write_app_native_suite(&root);
+    let other = if cfg!(windows) { "linux" } else { "windows" };
+    let library = if other == "windows" {
+        "lib/fixture_native_plugin.dll"
+    } else {
+        "lib/libfixture_native_plugin.so"
+    };
+    let manifest = json!({
+        "schema_version": 1,
+        "id": "native-demo",
+        "name": "Native Demo",
+        "version": "0.1.0",
+        "platforms": [other],
+        "library": { other: library },
+        "abi_version": 1,
+    });
+    write(
+        &root.join("apps/base/plugins/native-demo/plugin.json"),
+        &manifest.to_string(),
+    );
+
+    let suite = Suite::load(&root).expect("load suite");
+    let plugin = plugins::suite_plugins(&suite)
+        .expect("platform-limited plugin still loads")
+        .remove(0);
+    assert!(!plugin.manifest.supports(host_platform()));
+
+    let error = build::build_suite_plugin(
+        &suite,
+        &plugin,
+        &BuildOptions {
+            require_clean: false,
+        },
+    )
+    .expect_err("unsupported platform build");
+    let message = format!("{error:#}");
+    assert!(message.contains("not available on"), "{message}");
+    assert!(message.contains(host_platform()), "{message}");
+    assert!(!root.join("dist").exists(), "nothing was built");
+}

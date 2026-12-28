@@ -318,13 +318,24 @@ without this file is a legacy bundle.
 (`schema_version` 1): Station's plugin layer consumes it and the Installer
 validates the same rules without linking Station's core crate.
 Fields: `id` (lowercase slug, at most 40 characters), `name`, `version`,
-optional `description`, optional `window` (boolean, default false), `requires`
-and one runtime source:
+optional `description`, optional `window` (boolean, default false), optional
+`surface` (`"rail"` default or `"tools"`), optional `platforms` (non-empty
+unique array of `linux`/`windows`; absent means both), `requires` and one
+runtime source:
 
 - `executable` keyed `linux`/`windows` for a process plugin;
 - `library` keyed `linux`/`windows` plus `abi_version` for a native plugin;
 - neither runtime file for an app-backed package.
 
+- `id` values `pomodoro`, `formatters`, `clipboard-password`, `nuget-local`,
+  `snapit` and `keep-awake` are reserved for the first-party packages.
+- `surface` places an active plugin's page in the rail (default) or in the
+  Tools section; any other string is rejected. `platforms` limits the package
+  to the listed platforms: on another platform the manifest still parses, the
+  package is visible as installed and activation is blocked with
+  `plugin '<id>' is not available on <platform>`; the Installer skips
+  building/publishing it there (an explicit `build --plugin`/publish selection
+  fails with the same reason).
 - `requires` is an array of canonical `app:`/`plugin:` ids; no self-reference and
   no duplicates. The Installer rejects dependency cycles at publish and install
   time.
@@ -363,14 +374,21 @@ and one runtime source:
 
 ## warp-station settings
 
-Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
-`snapit`, `keep_awake`, `opencode`, `deepseek`, `warp_agent`, `warp_notes`,
-`pomodoro`, `plugins`, `general`, `changes`, `files`, `workflow`,
-`notifications`, `palette`, `layout`.
+Top level: `schema_version`, `repos`, `opencode`, `deepseek`, `warp_agent`,
+`warp_notes`, `plugins`, `general`, `changes`, `files`, `workflow`,
+`notifications`, `palette`, `layout`, plus optional legacy sections
+`pomodoro`, `nuget_local`, `clipboard_password`, `snapit` and `keep_awake`.
+The legacy sections are read only when an existing file already carries them,
+are preserved (unknown fields included) on save, and are never added to a clean
+file.
 
-- `nuget_local`: `enable_nuget` (true), `watch_folder` (null),
-  `nuget_package_filter` (`*.nupkg`), `file_copy_delay_ms` (2000),
-  `count_reset_interval_seconds` (60).
+- `nuget_local` (legacy, optional): `enable_nuget` (true),
+  `watch_folder` (null), `nuget_package_filter` (`*.nupkg`),
+  `file_copy_delay_ms` (2000), `count_reset_interval_seconds` (60). On the
+  native `nuget-local` plugin's first activation Station seeds the plugin's own
+  `~/.warp/station/plugin-data/nuget-local/settings.json` from these fields and
+  then resets the consumed data fields to their defaults; `enable_nuget` stays
+  as the activation fallback.
 - `repos`: `repo_scan_folders` (null), `repo_tags` ({}), `git_folder_pattern`
   (`*.git`), `solution_file_pattern` (`*.sln,*.slnx`), `platform_folder_name`
   (`platform`), `vscode_executable` (`code`), `vscode_profile` (""),
@@ -408,27 +426,46 @@ Top level: `schema_version`, `nuget_local`, `repos`, `clipboard_password`,
   non-marker tag with the proposed set and keeps `favorites`/`archived`. The
   cache never writes tags.
 - `tab_views` / `home_view` entries: `folder`, `tab`.
-- `clipboard_password`: `encrypted_password` (null),
-  `enable_clipboard_password` (false).
-- `snapit`: `auto_start` (false). The SnapIt executable path comes from
-  `~/.warp/apps.json`, not from settings.
+- `clipboard_password` (legacy, optional): `encrypted_password` (null),
+  `enable_clipboard_password` (false). On the native `clipboard-password`
+  plugin's first activation Station seeds
+  `~/.warp/station/plugin-data/clipboard-password/settings.json`
+  (`{"schema_version":1,"encoded_password":...}`) from `encrypted_password`
+  and clears it here; `enable_clipboard_password` stays as the activation
+  fallback.
+- `snapit` (legacy, optional): `auto_start` (false). The native `snapit` plugin
+  seeds its own `auto_start` from this on first activation and clears it here;
+  SnapIt's auto-start is now the switch on the plugin page. The SnapIt
+  executable path comes from `~/.warp/apps.json`, not from settings.
 - `palette`: `recent` ([]; the ids of the commands the palette ran, newest
   first, capped at 10). Ids are the rows' own stable strings, never their
   labels, so renaming a command keeps its place.
-- `keep_awake`: `enabled` (false).
+- `keep_awake` (legacy, optional): `enabled` (false). The native
+  `keep-awake` plugin seeds its own `enabled` from this on first activation and
+  clears it here.
 - `opencode`: `enable_opencode` (false), `default_model` ("").
 - `deepseek`: `enable_deepseek` (false).
 - `warp_agent`: `enable_warp_agent` (true), `harness` (`opencode`),
   `variant` (null). The warp-agent path comes from `~/.warp/apps.json`.
 - `warp_notes`: `enable_warp_notes` (true). The warp-notes path comes from
   `~/.warp/apps.json`.
-- `plugins`: `enabled` (map of bare plugin id to bool; absent means inactive,
-  except for the first-party Pomodoro legacy default below). Activation is
-  Station-owned and separate from Installer package installation in
-  `~/.warp/packages.json`; Installer install/remove never writes this map.
-  Explicit Settings toggles write this map and preserve legacy keys and
-  unknown fields. Suite apps activation switches keep their existing settings
-  and are shown only for installed app packages.
+- `plugins`: `enabled` (map of bare plugin id to bool; explicit `true`/`false`
+  always wins). When an id has no entry, the first-party tool plugins
+  (`formatters`, `clipboard-password`, `nuget-local`, `snapit`, `keep-awake`)
+  default to **enabled**; `pomodoro` follows its legacy rule below. For
+  `clipboard-password` an existing legacy `clipboard_password` section supplies
+  the fallback `enable_clipboard_password`; for `nuget-local` an existing
+  `nuget_local` section supplies `enable_nuget`; without those sections they
+  default to enabled. Activation is Station-owned and separate from Installer
+  package installation in `~/.warp/packages.json`; Installer install/remove
+  never writes this map. Explicit Settings toggles write this map and preserve
+  legacy keys and unknown fields. Suite apps activation switches keep their
+  existing settings and are shown only for installed app packages (currently
+  only warp-notes; the old Clipboard Password row is gone and SnapIt's
+  auto-start moved to its plugin page). The retired tool sections' data fields
+  are cleared only after a first-activation seed of the plugin's own
+  `settings.json` succeeds; if that file already exists, nothing is seeded or
+  cleared.
 - `pomodoro`: `enable_pomodoro` (true; legacy compatibility fallback). Pomodoro
   is activated through the installed first-party `plugin:pomodoro` package in
   Settings → Plugins when `plugins.enabled.pomodoro` is present; otherwise this

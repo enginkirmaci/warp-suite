@@ -900,6 +900,11 @@ pub fn fingerprint_plugin(plugin: &SuitePlugin) -> anyhow::Result<SourceFingerpr
         .collect::<Vec<_>>()
         .join("\n");
     hash_text(&mut hasher, "plugin-requires", &requires);
+    hash_text(
+        &mut hasher,
+        "plugin-platforms",
+        &plugin.manifest.platforms.join(","),
+    );
     for (platform, path) in &plugin.manifest.executable {
         hash_text(&mut hasher, &format!("plugin-executable-{platform}"), path);
     }
@@ -978,6 +983,13 @@ pub fn build_suite_plugin(
     // produced by this build and is not expected in the source tree yet.
     let manifest = PluginManifest::from_source_package(plugin.dir())
         .with_context(|| format!("plugin `{}` package {}", plugin.id, plugin.dir().display()))?;
+    if !manifest.supports(platform) {
+        bail!(
+            "plugin `{}` is not available on {platform} (platforms: {})",
+            plugin.id,
+            manifest.platforms.join(", ")
+        );
+    }
     if manifest != plugin.manifest {
         bail!(
             "plugin `{plugin_id}` changed after it was loaded; load the suite again before building",

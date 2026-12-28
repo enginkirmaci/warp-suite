@@ -170,6 +170,14 @@ or native library that fails the Station plugin-manifest rules.
 A plugin package root carries `plugin.json` (schema version 1). Its `requires`
 lists canonical `app:`/`plugin:` package ids (no self-reference, no duplicates;
 the engine rejects dependency cycles before publishing or installing).
+Optional `surface` (`"rail"` default or `"tools"`) tells Station where the
+plugin's page lives; optional `platforms` (non-empty unique list of
+`linux`/`windows`; absent means both) limits the hosts the package supports.
+Builds without an explicit `--plugin`, channel `publish` and suite-bundle
+staging skip a package whose `platforms` excludes the host; an explicit
+selection fails with `<id> is not available on <platform>`. Station reads the
+same field: on an unsupported host the package stays visible but activation is
+blocked with `plugin '<id>' is not available on <platform>`.
 The runtime source is exactly one of:
 
 - `executable`, a process plugin: the current platform's entry is required,
@@ -183,8 +191,12 @@ The runtime source is exactly one of:
   not runnable; native library plugins are the supported in-process runtime.
 
 The first-party `plugin:pomodoro` package is a native plugin with
-`library`, `abi_version: 1` and no `requires` dependency. The full manifest
-contract is in [`settings-schema.md#plugin-manifest`](settings-schema.md#plugin-manifest).
+`library`, `abi_version: 1` and no `requires` dependency. The five first-party
+tool plugins (`formatters`, `clipboard-password`, `nuget-local`, `snapit`,
+`keep-awake`, all `surface: "tools"`) follow the same contract; `snapit`
+requires `app:warp-snapit` and both it and `keep-awake` declare
+`platforms: ["windows"]`. The full manifest contract is in
+[`settings-schema.md#plugin-manifest`](settings-schema.md#plugin-manifest).
 
 For a process plugin in a git checkout, a plugin package is its **tracked
 files only**: ignored and untracked files, a root `.git` file and nested `.git`

@@ -102,6 +102,8 @@ pub struct PluginManifest {
     /// for a self-contained plugin; non-empty when neither `executable` nor
     /// `library` is declared.
     pub requires: Vec<PackageId>,
+    /// Platforms this plugin supports (`linux` / `windows`); absent means both.
+    pub platforms: Vec<String>,
     /// Whether the plugin presents a window.
     pub window: bool,
 }
@@ -130,6 +132,8 @@ struct RawManifest {
     abi_version: Option<u32>,
     #[serde(default)]
     requires: Option<Vec<String>>,
+    #[serde(default)]
+    platforms: Option<Vec<String>>,
     #[serde(default)]
     window: bool,
 }
@@ -162,6 +166,10 @@ impl PluginManifest {
         let description = raw.description.unwrap_or_default().trim().to_string();
 
         let requires = validate_requirements(raw.requires, &id)?;
+        let platforms = parse_platforms(raw.platforms)?;
+        let available_here = platform_key()
+            .map(|platform| platforms.iter().any(|entry| entry == platform))
+            .unwrap_or(false);
         let mut executable = BTreeMap::new();
         let mut library = BTreeMap::new();
         let mut abi_version = None;
@@ -173,9 +181,11 @@ impl PluginManifest {
                 if raw.abi_version.is_some() {
                     bail!("plugin.json declares abi_version without library");
                 }
-                let platform = platform_key()?;
-                if !entries.contains_key(platform) {
-                    bail!("plugin.json has no executable for {platform}");
+                if available_here {
+                    let platform = platform_key()?;
+                    if !entries.contains_key(platform) {
+                        bail!("plugin.json has no executable for {platform}");
+                    }
                 }
                 for (platform, path) in &entries {
                     validate_executable_path(platform, path)?;
@@ -194,9 +204,11 @@ impl PluginManifest {
                 if raw.window {
                     bail!("plugin.json window: true is not allowed for a native library plugin");
                 }
-                let platform = platform_key()?;
-                if !entries.contains_key(platform) {
-                    bail!("plugin.json has no library for {platform}");
+                if available_here {
+                    let platform = platform_key()?;
+                    if !entries.contains_key(platform) {
+                        bail!("plugin.json has no library for {platform}");
+                    }
                 }
                 for (platform, path) in &entries {
                     validate_library_path(platform, path)?;
@@ -226,6 +238,7 @@ impl PluginManifest {
             library,
             abi_version,
             requires,
+            platforms,
             window: raw.window,
         })
     }
@@ -239,6 +252,10 @@ impl PluginManifest {
     /// library is produced by the build and is not expected in the source tree.
     pub fn from_package(package_dir: &Path) -> anyhow::Result<Self> {
         let manifest = Self::from_source_package(package_dir)?;
+        let platform = platform_key()?;
+        if !manifest.supports(platform) {
+            bail!("plugin `{}` is not available on {platform}", manifest.id);
+        }
         if !manifest.library.is_empty() {
             manifest.library_path(package_dir)?;
         }
@@ -253,7 +270,9 @@ impl PluginManifest {
         let json = std::fs::read_to_string(&manifest_path)
             .with_context(|| format!("cannot read {}", manifest_path.display()))?;
         let manifest = Self::parse(&json)?;
-        if !manifest.executable.is_empty() {
+        if !manifest.executable.is_empty()
+            && platform_key().is_ok_and(|platform| manifest.supports(platform))
+        {
             manifest.executable_path(package_dir)?;
         }
         Ok(manifest)
@@ -265,6 +284,9 @@ impl PluginManifest {
     /// manifest has no executable and returns an error.
     pub fn executable_path(&self, package_dir: &Path) -> anyhow::Result<PathBuf> {
         let platform = platform_key()?;
+        if !self.supports(platform) {
+            bail!("plugin `{}` is not available on {platform}", self.id);
+        }
         let relative = self
             .executable
             .get(platform)
@@ -305,6 +327,9 @@ impl PluginManifest {
     /// must be a regular file; Unix execute bits are not required.
     pub fn library_path(&self, package_dir: &Path) -> anyhow::Result<PathBuf> {
         let platform = platform_key()?;
+        if !self.supports(platform) {
+            bail!("plugin `{}` is not available on {platform}", self.id);
+        }
         self.library_path_for(platform, package_dir)
     }
 
@@ -356,6 +381,23 @@ impl PluginManifest {
     /// Whether this manifest describes a native library plugin.
     pub fn is_native(&self) -> bool {
         !self.library.is_empty()
+    }
+
+    /// Whether this manifest lists `platform` (`linux`/`windows`) in its
+    /// `platforms`.
+    pub fn supports_platform(&self, platform: &str) -> bool {
+        self.platforms.iter().any(|entry| entry == platform)
+    }
+
+    /// Whether this manifest builds for a build platform such as
+    /// `linux-x64` or `windows-x64`.
+    pub fn supports(&self, platform: &str) -> bool {
+        let key = if platform.starts_with("windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        self.supports_platform(key)
     }
 }
 
@@ -990,6 +1032,26 @@ fn format_requirements(requires: &[PackageId]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn parse_platforms(raw: Option<Vec<String>>) -> anyhow::Result<Vec<String>> {
+    let Some(entries) = raw else {
+        return Ok(vec!["linux".to_string(), "windows".to_string()]);
+    };
+    if entries.is_empty() {
+        bail!("plugin.json platforms must list at least one of linux, windows");
+    }
+    let mut platforms = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry != "linux" && entry != "windows" {
+            bail!("plugin.json platform {entry:?} is not supported (expected linux or windows)");
+        }
+        if platforms.contains(&entry) {
+            bail!("plugin.json platforms lists {entry:?} more than once");
+        }
+        platforms.push(entry);
+    }
+    Ok(platforms)
 }
 
 fn platform_key() -> anyhow::Result<&'static str> {

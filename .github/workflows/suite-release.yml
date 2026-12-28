@@ -2,11 +2,12 @@ name: suite-release
 
 # Assembles one combined suite release from the app releases pinned in
 # suite.toml. It never builds an app: each app was built and published in its
-# own repository at its pinned tag. It builds the warp-installer engine and the
-# configured native plugin packages for Linux and Windows, downloads the pinned
-# app assets, verifies their checksums, merges the Linux bundles and portable
-# Windows zips plus the engine and native plugin payloads into one Linux tarball
-# and one Windows ZIP, and publishes the suite release.
+# own repository at its pinned tag. It builds the warp-installer engine and every
+# configured native plugin package that supports each platform (Linux and
+# Windows), downloads the pinned app assets, verifies their checksums, merges
+# the Linux bundles and portable Windows zips plus the engine and native plugin
+# payloads into one Linux tarball and one Windows ZIP, and publishes the suite
+# release.
 #
 # All app repositories are public; GITHUB_TOKEN is enough.
 
@@ -14,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Suite version (suite.toml [suite].version); release tag v<version>'
+        description: 'Suite version (version.toml suite line, mirrored in suite.toml [suite].version); release tag v<version>'
         required: true
 
 permissions:
@@ -109,8 +110,32 @@ jobs:
           git clone --depth 1 --branch "$tag" "https://github.com/$repo.git" "$source/warp-station"
           ./.build/target/release/warp-installer setup --no-clone --source "$source"
 
-      - name: Build the native plugin package
-        run: ./.build/target/release/warp-installer build --plugin pomodoro
+      - name: Build the configured plugin packages for this platform
+        run: |
+          plugins=$(python3 - <<'PY'
+          import json, pathlib, tomllib
+          suite = tomllib.load(open("suite.toml", "rb"))
+          for name, entry in suite.get("plugins", {}).items():
+              if "app" in entry:
+                  manifest = pathlib.Path("apps") / entry["app"] / entry["path"] / "plugin.json"
+              elif "path" in entry:
+                  manifest = pathlib.Path(entry["path"]) / "plugin.json"
+              else:
+                  manifest = pathlib.Path("plugins") / name / "plugin.json"
+              if not manifest.is_file():
+                  raise SystemExit(f"plugin {name}: {manifest} is missing")
+              platforms = json.loads(manifest.read_text(encoding="utf-8")).get("platforms") or ["linux", "windows"]
+              if "linux" in platforms:
+                  print(name)
+          PY
+          )
+          test -n "$plugins" || { echo "::error::no configured plugin supports linux"; exit 1; }
+          while IFS= read -r plugin; do
+            [ -n "$plugin" ] || continue
+            echo "::group::plugin $plugin (linux)"
+            ./.build/target/release/warp-installer build --plugin "$plugin"
+            echo "::endgroup::"
+          done <<< "$plugins"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -150,9 +175,33 @@ jobs:
           git clone --depth 1 --branch $tag "https://github.com/$repo.git" (Join-Path $source "warp-station")
           & .\.build\target\release\warp-installer.exe setup --no-clone --source $source
 
-      - name: Build the native plugin package
-        shell: pwsh
-        run: .\.build\target\release\warp-installer.exe build --plugin pomodoro
+      - name: Build the configured plugin packages for this platform
+        shell: bash
+        run: |
+          plugins=$(python3 - <<'PY'
+          import json, pathlib, tomllib
+          suite = tomllib.load(open("suite.toml", "rb"))
+          for name, entry in suite.get("plugins", {}).items():
+              if "app" in entry:
+                  manifest = pathlib.Path("apps") / entry["app"] / entry["path"] / "plugin.json"
+              elif "path" in entry:
+                  manifest = pathlib.Path(entry["path"]) / "plugin.json"
+              else:
+                  manifest = pathlib.Path("plugins") / name / "plugin.json"
+              if not manifest.is_file():
+                  raise SystemExit(f"plugin {name}: {manifest} is missing")
+              platforms = json.loads(manifest.read_text(encoding="utf-8")).get("platforms") or ["linux", "windows"]
+              if "windows" in platforms:
+                  print(name)
+          PY
+          )
+          test -n "$plugins" || { echo "::error::no configured plugin supports windows"; exit 1; }
+          while IFS= read -r plugin; do
+            [ -n "$plugin" ] || continue
+            echo "::group::plugin $plugin (windows)"
+            ./.build/target/release/warp-installer.exe build --plugin "$plugin"
+            echo "::endgroup::"
+          done <<< "$plugins"
 
       - uses: actions/upload-artifact@v7
         with:

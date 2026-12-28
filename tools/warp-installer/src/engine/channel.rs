@@ -1344,6 +1344,18 @@ pub fn publish(
     for plugin in &selected_plugins {
         let key = plugin.id.name().to_string();
         let label = plugin.id.to_string();
+        if !plugin.manifest.supports(platform) {
+            if !options.plugins.is_empty() {
+                println!(
+                    "error        {label}: not available on {platform} (platforms: {})",
+                    plugin.manifest.platforms.join(", ")
+                );
+                summary.failed.push(label);
+            } else {
+                println!("skip         {label}: not built on {platform}");
+            }
+            continue;
+        }
         let previous = manifest.prior_entry(&plugin.id, platform).cloned();
         if options
             .blocked_plugins
@@ -1614,6 +1626,18 @@ fn publish_local(
     for plugin in &selected_plugins {
         let key = plugin.id.name().to_string();
         let label = plugin.id.to_string();
+        if !plugin.manifest.supports(platform) {
+            if explicit_plugins {
+                println!(
+                    "error        {label}: not available on {platform} (platforms: {})",
+                    plugin.manifest.platforms.join(", ")
+                );
+                summary.failed.push(label);
+            } else {
+                println!("skip         {label}: not built on {platform}");
+            }
+            continue;
+        }
         let previous = manifest.prior_entry(&plugin.id, platform).cloned();
         let fingerprint = match build::fingerprint_plugin(plugin) {
             Ok(fingerprint) => fingerprint,

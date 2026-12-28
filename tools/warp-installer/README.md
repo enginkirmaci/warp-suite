@@ -87,7 +87,9 @@ and have no separate checkout to sync. The entry's `requires` must match the
 package manifest.
 
 `plugin.json` (schema version 1) declares `id`, `name`, `version`, optional
-`description`/`window`, `requires`, and exactly one runtime source:
+`description`/`window`, optional `surface` (`"rail"` default or `"tools"`),
+optional `platforms` (non-empty array of `linux`/`windows`; absent means both),
+`requires`, and exactly one runtime source:
 
 - `executable` keyed `linux`/`windows` for a process plugin;
 - `library` keyed `linux`/`windows` plus `abi_version: 1` for a native plugin.
@@ -95,6 +97,16 @@ package manifest.
   `window: true` is rejected. `requires` may be empty;
 - neither runtime file for an **app-backed** package, whose `requires` must be
   non-empty.
+
+`platforms` limits which host platforms a package supports. On a platform the
+manifest does not list, `build` (without an explicit `--plugin`), channel
+`publish` and staging skip the package (reporting `not built on <platform>`);
+an explicit `warp-installer build --plugin <name>` or `channel publish
+--plugin <name>` selection fails with `not available on <platform>`. The
+first-party suite declares five `surface: "tools"` plugins from the Station
+checkout — `formatters`, `clipboard-password`, `nuget-local` and the
+Windows-only `snapit` (requiring `app:warp-snapit`) and `keep-awake` — in
+`suite.toml` beside `pomodoro`.
 
 `requires` lists canonical `app:`/`plugin:` package ids with no self-reference
 or duplicates; the Installer rejects dependency cycles at publish and install
@@ -121,7 +133,11 @@ the combined bundles and package index. `install --bundle` installs them to
 `~/.warp/station/plugins/<id>/` (preserving `~/.warp/station/plugin-data/<id>/`
 on removal), and `update` updates channel plugins unless `--app` selects apps
 only. `suite assemble` stages a native plugin from `dist/<platform>/plugins/<id>/`
-for each platform bundle, building the host platform on demand. See
+for each platform bundle, building the host platform on demand. The combined
+suite release builds, in its Linux and Windows jobs, every configured plugin
+package supported on that platform (Linux job: Linux-supported packages;
+Windows job: Windows-supported packages) and hands those payloads to
+`suite assemble`. See
 `docs/agents/delivery.md#plugin-packages` for the full contract.
 
 ## Local build and install

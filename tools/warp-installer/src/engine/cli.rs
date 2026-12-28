@@ -449,6 +449,19 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     }
     let mut failed_plugins = Vec::new();
     for plugin in &selected_plugins {
+        if !plugin.manifest.supports(platform) {
+            if plugin_names.is_empty() {
+                println!("skip         {}: not built on {platform}", plugin.id);
+            } else {
+                println!(
+                    "error        {}: not available on {platform} (platforms: {})",
+                    plugin.id,
+                    plugin.manifest.platforms.join(", ")
+                );
+                failed_plugins.push(plugin.entry.clone());
+            }
+            continue;
+        }
         if changed {
             let fingerprint = match build::fingerprint_plugin(plugin) {
                 Ok(fingerprint) => fingerprint,
