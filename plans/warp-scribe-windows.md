@@ -1,15 +1,14 @@
 # Implementation Plan: warp-scribe Windows (T41–T45)
 
-Status: **owner accepted — 2026-12-17.** The owner explicitly confirmed that
-the validations and decisions are complete and authorized committing the
-implementation. D1–D9 are owner-accepted decisions. Physical Right Alt
-quick-tap/hold was diagnosed and fixed with the owner; the rebuilt release
-running in the owner's real profile produced committed takes without error.
-Linux v0.1.42 remains the released public baseline: this acceptance and its
-commits do not create a tag, push, public release, signing identity, suite pin
-or combined suite dispatch. Evidence still distinguishes executed automated/
-real-API checks from owner-confirmed checks and caveats not independently run
-(such as a separate clean VM and remote Linux CI).
+Status: **completed — historical record.** Owner-accepted 2026-12-17
+(D1–D9 owner-accepted) and implemented/committed that day. The Windows slice
+shipped after that acceptance: app tags `v0.1.55` (2026-12-17) and `v0.1.72`
+(2026-12-22) publish the portable Windows ZIP, `suite.toml` pins `v0.1.72`,
+and suite `v0.2.231` (2026-12-22) pins it. `v0.1.42` was the released public
+baseline at acceptance time; it is not the current version. Evidence below
+still distinguishes executed automated/real-API checks from owner-confirmed
+checks and caveats not independently run (such as a separate clean VM and
+remote Linux CI).
 Automated evidence recorded on the Windows 11 x64 build host: core **437 passed,
 0 failed, 7 ignored** across 23 suites after the live Notepad/WASAPI/SMTC/cue/toast probes; app
 **130 passed, 0 failed** (62 library + 68 integration; includes 2 new pure packaging invariant tests);
@@ -38,30 +37,40 @@ failure handling, sanitized remote error controls, notices in local suite
 staging). Details: `warp-scribe/docs/adr/0007-windows-platform.md` and
 `warp-scribe/docs/windows-parity.md`.
 
-Still owner-assisted/gated: physical microphone/API dictation and hot-plug,
-real Notepad/Edge/terminal AltGr/SendInput/focus/UIPI checks, real clipboard,
-SMTC players/toasts/audible cues, tray clicks/menu/Explorer restart, overlay
-visual click-through/non-activation/multi-monitor, installed autostart sign-in,
-second-user DPAPI/ACL checks, real Inno compile/clean-machine install, GitHub
-Actions execution/Linux-runner regression, D1–D9 owner acceptance, version/
-tag/release/pin. Checked todo breakdown cards mean their automated implementation
-is complete, not that these owner gates were waived.
-## Decisions to settle (owner / T41 spike)
+**Final implementation notes (2026-12-28).** Two design points changed after
+the acceptance: the Windows trigger is now a `RegisterHotKey` toggle (default
+`ctrl+shift+space`; no low-level Right Alt hook, no hold-to-talk, no AltGr
+consumption by the app — see `warp-scribe/docs/windows-parity.md`), and the
+per-app Inno Setup installer was retired; Windows installation, shortcuts and
+uninstall go through `warp-installer`. The v0.1.55/v0.1.72 release evidence
+and the app's privacy/security audit fixes live in the app repository.
 
-| ID | Decision | Proposed default until decided | When / owner |
+Owner-assisted checks that were not independently re-run remain recorded
+caveats: physical microphone/API dictation and hot-plug, real
+Notepad/Edge/terminal AltGr/SendInput/focus/UIPI checks, real clipboard, SMTC
+players/toasts/audible cues, tray clicks/menu/Explorer restart, overlay visual
+click-through/non-activation/multi-monitor, installed autostart sign-in,
+second-user DPAPI/ACL checks, and a separate clean VM/reboot. Checked todo
+breakdown cards mean their automated implementation is complete, not that these
+owner gates were waived. D1–D9 are accepted and the tag/release/pin work
+completed (`v0.1.55`, `v0.1.72`; suite pin `v0.1.72`).
+## Decisions — owner-accepted (D1–D9, 2026-12-17)
+
+| ID | Decision | Accepted outcome | When / owner |
 |---|---|---|---|
-| D1 | Supported Windows baseline | Windows 11 x64 primary; Windows 10 22H2 if the test machine runs it; no ARM64 in this slice | T41.1 / owner |
+| D1 | Supported Windows baseline | Windows 11 x64 primary; no ARM64 in this slice | T41.1 / owner |
 | D2 | Test environment | A real Windows desktop session with a microphone and audio output, a tray, at least one Chromium-based browser, Notepad and a terminal; a VM is useful for packaging only, not for focus/hook/audio claims | T41.1 / owner |
-| D3 | Partial text and `live_preedit` | Do not promise in-target preedit on Windows. The overlay shows volatile partials; final committed segments are typed with `SendInput` Unicode; `live_preedit` is labelled unsupported/inert if T41 cannot prove a safe TSF path. Any change is an owner decision at T41.5 | T41.2 / T41.5, owner |
+| D3 | Partial text and `live_preedit` | Partial text is overlay-only; final segments are typed with `SendInput` Unicode; `live_preedit` is unsupported/inert. No in-target TSF/preedit | T41.2 / T41.5, owner |
 | D4 | Elevated (UIPI) windows and secure desktop | Warp Scribe runs unelevated; elevated targets, UAC prompts and lock screen are not injection targets. A lost target copies the remainder once to the clipboard; never inject blindly | T41.2 / owner |
-| D5 | Media pause scope | Pause/resume Windows media sessions exposed through SMTC where reliable; leave players that do not expose a session alone and record the coverage limit. Device volume is never touched | T41.3 / owner |
-| D6 | Retry action in notifications | Prefer a WinRT toast with Retry if activation is reliable; otherwise use a plain toast plus tray/CLI Retry and record the limitation | T41.3 / T42.5, owner |
-| D7 | Code signing / SmartScreen | Unsigned portable ZIP and optional installer for the first Windows slice, with a README note, unless the owner supplies a signing certificate | T44/T45, owner |
-| D8 | Installer scope | Portable ZIP always; optional Inno Setup `.iss` if the owner wants the same installer convenience as the other suite apps | T44.2 / owner |
-| D9 | Linux-only CLI surfaces | Shared commands keep their names, exit codes and JSON; `addon ...`/Hyprland-snippet commands are omitted or return a clear unsupported result on Windows; decide the exact spelling at T41.5 | T41.5 / T45.1, owner |
+| D5 | Media pause scope | Pause/resume Windows media sessions exposed through SMTC where reliable; leave players without a session alone and record the coverage limit. Device volume is never touched | T41.3 / owner |
+| D6 | Retry action in notifications | Plain WinRT toast (no action advertised) plus tray/CLI Retry; the actions-unsupported fallback is recorded | T41.3 / T42.5, owner |
+| D7 | Code signing / SmartScreen | Unsigned portable ZIP and suite installation, with a README note; no signing certificate supplied | T44/T45, owner |
+| D8 | Installer scope | Portable ZIP always; per-app Inno Setup was retired after acceptance — Windows installation goes through `warp-installer` (suite bundle) | T44.2 / owner |
+| D9 | Linux-only CLI surfaces | Shared commands keep their names, exit codes and JSON; `addon ...` and Hyprland-snippet commands are omitted or return a clear unsupported result on Windows | T41.5 / T45.1, owner |
 
-Release numbering is decided at T45; the combined suite release dispatch is
-always a separate owner decision.
+Release numbering was settled at T45: `v0.1.55` and `v0.1.72` were published
+with the Windows ZIP; the suite pins `v0.1.72`. The combined suite release
+dispatch remains a separate owner decision.
 
 ## Scope
 
@@ -227,7 +236,8 @@ blocked on T42; T43.2–T43.5 can proceed in parallel after T43.1; T43.6 closes
 the GUI gate. T44.2/T44.3 can be prepared once T42/T43 decisions are known;
 T44.1/T44.5 validate packaging. T45 follows T44; its audits may run in
 parallel. No Windows app tag, suite pin or combined suite release is created
-before W4 owner acceptance; the app release itself is T45.4.
+before W4 owner acceptance; the app release itself is T45.4. (W4 acceptance
+was given 2026-12-17; the tags/pins followed — see Status.)
 
 ## Verification
 
@@ -283,15 +293,20 @@ contents, API keys, window titles or media output):
 | SMTC/notification coverage | Record per-app limits and approved fallbacks (D5/D6); never pause/restore blindly or put content in toasts |
 | WASAPI device changes/latency | Device-change/error handling and tests; record Bluetooth/device-switch behavior; no retained success audio |
 | Unsigned binaries / SmartScreen | D7 owner decision; README documents unsigned status; no unverified signing claims |
-| No real Windows test environment | Blocks T41 and all Windows work; do not fake live evidence; Linux v0.1.42 remains current |
+| No real Windows test environment | Was a planning risk; resolved when the owner provided the Windows 11 x64 test host. Do not fake live evidence; Linux v0.1.42 was current at planning time (today the suite pins `v0.1.72`) |
 | Linux regressions | Shared cfg gates, Linux gates at every Windows gate, and untouched Linux-only modules |
 
-## Next step
+## Outcome and remaining work
 
-Start **T41.1** when the owner confirms D1–D9 and the real Windows test
-environment. The first executable spike is T41.1/T41.2 (hook/AltGr and focus),
-because those outcomes can invalidate the rest of the plan. The saved task list
-is in [todo.md](../tasks/todo.md); this plan is the design and decision record.
+T41–T45 were implemented and committed on 2026-12-17 after the owner accepted
+D1–D9 and the validations (W0–W4 gated as planned; see [todo.md](../tasks/todo.md)).
+The Windows slice shipped in app tags `v0.1.55` (2026-12-17) and `v0.1.72`
+(2026-12-22), both with the portable Windows ZIP; `suite.toml` pins `v0.1.72`
+and suite `v0.2.231` pins it. The combined suite release dispatch remains a
+separate owner decision.
 
-Linux v0.1.42 stays the released version until W4 (T45) owner acceptance; the
-combined suite release remains a separate owner decision.
+Remaining recorded caveats are the owner-assisted/clean-environment checks
+listed above (notably a separate clean VM/reboot and the live hardware matrix);
+the todo cards T44.5 and T45.4 carry the final disposition. This plan is the
+design and decision record; the app repository (`warp-scribe/docs/`) owns the
+current Windows parity matrix.

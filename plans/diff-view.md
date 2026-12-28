@@ -1,14 +1,15 @@
 # Plan: a diff view instead of a diff renderer
 
-Status: revision 5 landed (the scrolled pane owns both axes, the wrapped body
-is a virtualised list, and a horizontal wheel moves only the horizontal
-viewport). Revision 4 added the pinned footer bars and the window-refresh
-selection repaint; revisions 0–3 added the document, the unified view, hunk
-rows removed, the split view, states, full drag selection, the single-icon
-layout toggle, the persisted word-wrap toggle and per-column viewports.
-Phase 3's counts and copy landed 2026-11-30 (the head states "3 hunks",
-`+12 −3` and a Copy path button) and `n`/`p` was decided *out*, not deferred:
-with the `@@` rows gone there is no visible target to land on.
+Status: **completed — historical record.** Revision 5 landed (the scrolled pane
+owns both axes, the wrapped body is a virtualised list, and a horizontal wheel
+moves only the horizontal viewport). Revision 4 added the pinned footer bars
+and the window-refresh selection repaint; revisions 0–3 added the document,
+the unified view, hunk rows removed, the split view, states, full drag
+selection, the single-icon layout toggle, the persisted word-wrap toggle and
+per-column viewports. Phase 3's counts and copy landed 2026-11-30 (the head
+states "3 hunks", `+12 −3` and a Copy path button) and hunk navigation with
+`n`/`p` was decided *out*, not deferred: with the `@@` rows gone there is no
+visible target to land on.
 
 **Phase 2 measured, and its premise did not hold (2026-12-02).** The phase
 asked for "unwrapped virtualization with the pinned number column". The pin
@@ -168,9 +169,12 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
 
 - The header toggle switches unified/split immediately and saves the pick;
   the next launch opens in that mode.
-- `n` / `p` and header buttons move to the next/previous hunk (phase 3).
-  There is no hunk strip to click; the planned fold affordance goes with the
-  strip; a replacement fold control is out of scope.
+- Hunk navigation is not implemented: `n`/`p` jumps to the next/previous hunk
+  were decided out (phase 3, D5) because with the `@@` rows gone there is no
+  visible target to land on. There is no hunk strip to click; the planned fold
+  affordance goes with the strip; a replacement fold control is out of scope.
+  In the landed app, `n`/`p` on the focused diff body move the file gate to
+  the next/previous file (`changes.rs::gate_key`), not between hunks.
 - Unified: one selectable text over the whole patch; a drag crosses lines and
   copy gives the code. Split: one selectable text per column; a drag stays in
   its column and copy gives that side's code. The app mounts
@@ -265,7 +269,7 @@ path/to/file.rs                             [ wrap ] [ unified icon ]
       right (`diff-view-toggle`, tooltip/a11y "Switch to split view" or
       "Switch to unified view", two small SVGs); a click updates the field,
       writes `changes.diff_view` through `Store`, and repaints.
-      `render_diff_with` passes the mode with `theme::font_control()`.
+      `render_diff_with` passes the mode with `theme::font_mono_meta()` (13/21).
    d. **Probes, demo and captures.** Kit: left/right alignment, per-side
       numbers and markers, filler rows, copy per side, long-line no-wrap,
       per-column viewport scrolling, wrap fits the pane, and a multi-file
@@ -301,7 +305,7 @@ D1. **Split default — settled: unified first, split opt-in, last pick
 saved.** New installs open unified; the toggle writes the choice and the next
 launch restores it. At the default 1500px window the pane is ~1180px, so a
 split leaves ~360px per side with the repo list open (~510px once it is
-hidden) — roughly 35–40 characters at 14px, usable for short lines, and the
+hidden) — roughly 38–43 characters at 13px, usable for short lines, and the
 default is still unified.
 
 D2. **Long lines — settled: horizontal scroll by default, word wrap by
@@ -311,19 +315,23 @@ pinned beside the horizontal viewport, so the numbers stay put while the code
 pans (landed; the old "it waits for the virtualised list" was wrong — it only
 needed the gutter as a sibling of the viewport).
 
-D3. **Diff size — settled: `font_control` (14).** Reading code beats matching
-the path/hash step; the shared text size still scales it.
+D3. **Diff size — settled: `font_mono_meta` (13), 21px line
+(`DIFF_LINE_HEIGHT = 21/13`).** The design system's diff is mono 13/21 and the
+same step as paths/hashes; the shared text size still scales it. Station calls
+`theme::font_mono_meta()` (`changes.rs`), and
+`ui-audit-vs-opendesign.md` T2 records the same 13/21 fix.
 
 D4. **Numbers — settled: unified new-file only; split per side.** Unified
 context and additions carry the new number; deletions carry none, because
 their old-file number points at a line the file no longer has. Split shows
 the old number on the left and the new one on the right (D10).
 
-D5. **Keys — settled: `n`/`p` only; the clickable hunk strip is gone.** The
-strip was going to be the fold control; removing the `@@` rows removes that
-plan, so a replacement (header chevrons or a gutter control) is a later
-decision, not part of revision 2. `n`/`p` still land on hunk starts when
-phase 3 lands.
+D5. **Keys — settled: no hunk navigation; the clickable hunk strip is gone.**
+The strip was going to be the fold control; removing the `@@` rows removes
+that plan, so a replacement (header chevrons or a gutter control) is a later
+decision, not part of revision 2. `n`/`p` hunk jumps were decided *out* when
+the `@@` rows were removed; the landed diff body binds `n`/`p` to the file
+gate (next/previous file) instead.
 
 D6. **Text selection — settled: full drag selection and copy.** The body is
 one selection participant over one `StyledText` covering every line, with the
@@ -444,10 +452,11 @@ content-sized `attach`, because a list needs a definite height. Probes:
   rows need no horizontal scroller; the unwrapped body keeps separate
   horizontal viewports and one shared vertical frame. Both directions are
   covered by `diff_scroll_probe`.
-- **Selection under scroll.** The selection registration carries no ancestor
-  scroll offset yet, so a selection held while the pane scrolls can drift.
-  Fix it when the diff owns its scroller in phase 2 (pass the offset through
-  `TextSelectionRegistration::with_scroll_offset`).
+- **Selection under scroll — closed.** The body scrolls in its own vertical
+  frame and the diff hit-tests against content bounds, so a drag after a
+  scroll copies the row under the pointer:
+  `kits/warpui-kit-diff/tests/diff_selection_scroll_probe.rs` scrolls 400 rows,
+  drags, and asserts the copied row is the visible one.
 - **Patch shapes — guarded.** libgit2 emits CRLF, `\ No newline`, binary
   markers, renames and the 64KB truncation suffix; `document::tests` holds
   them. A deleted line starting with `---` followed by an added line starting
@@ -504,8 +513,8 @@ Whole plan:
 - Every row kind draws its code on the same x within its column; in the
   unwrapped body no row grows past one line; the gutter and content washes
   are visibly different.
-- Loading, binary, empty and truncated are drawn states; `n`/`p` land on
-  hunk starts when phase 3 lands.
+- Loading, binary, empty and truncated are drawn states; hunk navigation
+  (`n`/`p` to hunk starts) is decided out.
 - The 2k-line fixture renders and scrolls without rebuilding every row, and
   `changes_probe` still passes.
 - When phases 2, 3 and 6 also land, delete this plan or fold what is still

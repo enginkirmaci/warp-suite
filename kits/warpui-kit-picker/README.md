@@ -34,13 +34,15 @@ let picker = cx.new(|cx| {
 });
 ```
 
-Three mount shapes via `PickerSpec::overlay` + `OverlayAnchor`:
+Mount shapes: in-flow by default, or an overlay panel selected by
+`PickerSpec { overlay: true, anchor }` with `OverlayAnchor`:
 
 | Shape | Behavior |
 | --- | --- |
 | in-flow (default) | The popup is a child below the trigger (`mouse_down_out` dismissal, and Escape) |
-| `Rail` | The trigger renders; the host appends `overlay_popup()` as its **last child** so it paints over the rail without `deferred` (whose hitboxes misplace nested interactive elements). Escape and a click outside close it |
-| `Composer` | No trigger — the host mounts the entity only while its pill is open; a full-bleed catcher dismisses, picks and dismissal land through closures holding the owner weakly |
+| `OverlayAnchor::Rail` | The trigger renders; the host appends `overlay_popup()` as its **last child** so it paints over the rail without `deferred` (whose hitboxes misplace nested interactive elements). Escape and a click outside close it |
+| `OverlayAnchor::Composer` | No trigger — the host mounts the entity only while its pill is open; a full-bleed catcher dismisses, picks and dismissal land through closures holding the owner weakly |
+| `OverlayAnchor::Field` | A settings slot: the trigger stays in the form and the panel floats in the window layer below it, measuring the trigger so a long list covers the rows underneath instead of pushing them down; Escape and a click outside close it |
 
 Every close is a dismissal: a pick, Escape, a click outside, the trigger pressed again, a host's `set_open(false)`/`close()`, and `set_disabled(true)` all reach `set_on_dismiss`, so a host clears the ephemeral state it opened with the popup in one place. A composer picker that is not open renders nothing, so a host may leave the entity mounted.
 

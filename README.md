@@ -10,6 +10,8 @@ combined suite assembly. App repositories keep their source, manifests and
 packaging assets, and call reusable CI and release workflows from this
 repository.
 
+## The suite
+
 Currently in the suite:
 
 | App | Repository | What it is |
@@ -270,17 +272,21 @@ and the configured plugin package sources (`path` packages from the suite
 checkout, `repo` + `tag` pins from their checkouts). Each app release is built
 and published in its own repository; this repository's `suite-release.yml`
 downloads those pinned releases, verifies their `SHA256SUMS`, builds
-`warp-installer` for Linux and Windows, and runs the engine's `suite assemble`.
-It never rebuilds an app; the assembler stages every configured plugin package
-into the platform bundles it supports (under `plugins/<id>/`) and writes each
-bundle's `package-index.json` ownership map.
+`warp-installer` for Linux and Windows and every configured plugin package
+supported on each platform, and runs the engine's `suite assemble`. It never
+rebuilds an app; the assembler stages every configured plugin package into the
+platform bundles it supports (under `plugins/<id>/`) and writes each bundle's
+`package-index.json` ownership map.
 
-Tag this repository with the suite version and dispatch:
+Tag this repository with the suite version and dispatch. The suite line lives
+in `version.toml`, and `scripts/meta/version.py` mirrors it into
+`suite.toml [suite].version` (kept equal), so no manual `suite.toml` edit is
+needed:
 
 ```sh
-git tag -a "v0.1.0" -m "warp-suite 0.1.0"
-git push origin "v0.1.0"
-gh workflow run suite-release.yml --ref v0.1.0 -f version=0.1.0
+git tag -a "v<version>" -m "warp-suite <version>"
+git push origin "v<version>"
+gh workflow run suite-release.yml --ref "v<version>" -f version=<version>
 ```
 
 The engine merges the Linux bundles, portable Windows zips, configured plugin
@@ -562,9 +568,8 @@ with package-index entries (see
 | `docs/agents/` | the agent playbook: design system, app recipe, testing, settings, delivery, versioning, setup |
 | `docs/adr/` | the family's contract decisions (the door protocol, the worktree rule); app decisions live in the app's `docs/adr/` |
 | `GLOSSARY.md` | the suite's domain vocabulary |
-| `.flow/workflow.toml` | this repository's workflow template for warp-flow |
-| `suite.toml` | the pin table: the kit tag, one tag per app, and plugin package sources (`[plugins.<name>]`) |
-| `version.toml` | the suite line, the kit line with one version per crate, and the engine line; `scripts/meta/version.py` writes the literal manifest versions and keeps `Cargo.lock` in step |
+| `suite.toml` | the pin table: the kit tag, one tag per app, and plugin package sources (`[plugins.<name>]`); `[suite].version` mirrors the suite line from `version.toml` |
+| `version.toml` | the one source for the suite line (mirrored into `suite.toml [suite].version` by `scripts/meta/version.py`), the kit line with one version per crate, and the engine line; `version.py` writes the literal manifest versions, keeps the mirror equal and keeps `Cargo.lock` in step |
 | `scripts/meta/` | manifest, version, pin, documentation, naming and icon checks used by suite CI |
 | `.cargo/config.toml` | one cargo target dir for the whole suite: `.build/target` |
 | `kits/` | the seven `warpui-kit-*` crates |
@@ -670,7 +675,7 @@ together. When one changes, update the other side in the **same** commit.
   `run-prompt` take a folder or `general` for the built-in General workspace
   (the AI wands' workspace; a wand prompt carries its own diff/file tree and
   must not add the repo to the sidebar); a worktree chat's `new-chat` uses the
-  checkout folder (`<repo>/.worktrees/<branch>`). `models` answers the enabled
+  checkout folder (`<parent repo>/.worktrees/<slug>`). `models` answers the enabled
   harnesses and each model's variants; `refresh: true` requires `harness` and
   re-reads that backend, while the omitted-harness form is a cache read that
   may refresh on a miss. Error prefixes stay `unknown:`, `disabled:`,
@@ -741,11 +746,13 @@ together. When one changes, update the other side in the **same** commit.
   state on the sheet rather than as an error.
 - **SnapIt settings**: [warp-snapit](https://github.com/enginkirmaci/warp-snapit)
   and Warp Station read the same versioned snake_case `~/.warp/snapit`
-  `settings.json`/layouts. Older .NET-shaped files are not read or imported;
-  `"x,y"` points and `"#AARRGGBB"` colours stay. Warp Station launches the
-  Rust `warp-snapit.exe` named by the app registry; there is no SnapIt path
-  setting. SnapIt is a portable-zip deliverable (no installer) and skipped in
-  the Linux bundle (`linux_skip = true` in `warp-snapit/app.toml`).
+  `layouts/*.json`; the two settings files (`settings.json`,
+  `excluded_applications.json`) belong to warp-snapit alone. Older .NET-shaped
+  files are not read or imported; `"x,y"` points and `"#AARRGGBB"` colours stay.
+  Warp Station launches the Rust `warp-snapit.exe` named by the app registry;
+  there is no SnapIt path setting. SnapIt is a portable-zip deliverable (no
+  installer) and skipped in the Linux bundle (`linux_skip = true` in
+  `warp-snapit/app.toml`).
 - **Shared notes store** (default `~/notes`, `notes_store_path` overrides; one
   repo per folder under `projects/`):
   [warp-notes](https://github.com/enginkirmaci/warp-notes) always gets
@@ -805,7 +812,9 @@ together. When one changes, update the other side in the **same** commit.
   other.
 
 - **Version facts**: each repository owns its `version.toml`. In warp-suite the
-  suite line moves PATCH on every commit; the kit line and its per-crate
+  suite line moves PATCH on every commit in `version.toml`, and
+  `scripts/meta/version.py` mirrors it into `suite.toml [suite].version`
+  (`version.py check` fails when the two drift); the kit line and its per-crate
   versions move only in a kit release (`version.py bump-kit`), and the engine
   line moves by hand. Each app line moves PATCH on every commit in its own
   repository. `kits/warpui-kit-build` stamps the app's version, commit, channel
@@ -856,19 +865,23 @@ ZIP for Windows; there is no per-app setup exe.
   digest reached by the producer build.
 - The channel repository and its internal URL are local configuration
   (`~/.warp/channels.json`), never committed here.
-- **Kit crates:** the apps depend on `warpui-kit-core`/`-diff`/`-markdown`/`-picker`/`-platform`
-  through path entries in the root `[workspace.dependencies]`. They live in
-  this repo as members of the one suite workspace (root `Cargo.toml`), so a
-  release builds from this repo alone. The suite commit is the kits'
+- **Kit crates:** the apps pin `warpui-kit-*` by git tag in their own
+  `Cargo.toml`; the root `[patch."https://github.com/enginkirmaci/warp-suite"]`
+  table swaps that source for the local `kits/` paths in a linked workspace.
+  `[workspace.dependencies]` carries only the kit crates shared within this
+  workspace (`-core`, `-build`, `-diff`, `-platform`), not every kit. The kits
+  live in this repo as members of the one suite workspace (root `Cargo.toml`),
+  so a release builds from this repo alone. The suite commit is the kits'
   provenance — no sync step, no second copy. Cargo resolves from the committed
   root `Cargo.lock`; a linked local app build may extend it, and that
   extension is not committed.
 
 ## CI
 
-- `suite-ci.yml` runs the suite gate: formatting, clippy and tests for the
-  kits and `warp-installer`, plus the manifest, pin, documentation, residue and icon
-  checks.
+- `suite-ci.yml` runs the suite gate: the pinned-kit-tag check, `check-pins.py`,
+  `version.py check`, `cargo fmt --all --check`, the manifest, documentation,
+  residue, icon and UI checks, and clippy (`-D warnings`) and tests for the
+  kits and `warp-installer`.
 - Each app repository's `ci.yml` calls the reusable `app-ci.yml` gate and
   passes only its differences (extra core crate, extra apt packages or
   environment, locked bin build, Windows job). Warp Agent passes

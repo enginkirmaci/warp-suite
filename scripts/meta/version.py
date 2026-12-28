@@ -8,6 +8,10 @@
   [kit.crates]         one version per warpui-kit-* crate
   [engine] version     the warp-installer engine's own line
 
+`suite.toml` mirrors the suite line in `[suite].version`; this script keeps it
+in step on every suite bump (and `sync`), and `check` fails when it drifts.
+The other lines never touch it.
+
 Every commit bumps the suite PATCH through the pre-commit hook. The kit crates,
 the kit line and the engine move only when the thing they describe moves:
 `bump-kit` bumps the crates changed since the last kits-v tag plus the kit line,
@@ -179,7 +183,9 @@ def write_version_text(text: str, version: str) -> str:
     fail("version.toml has no top-level `version = ` line")
 
 
-def write_table_values(raw: str, table: str, values: dict[str, str]) -> str:
+def write_table_values(
+    raw: str, table: str, values: dict[str, str], label: str = "version.toml"
+) -> str:
     """Replace named string values inside one exact `[table]` section."""
 
     lines = raw.splitlines(keepends=True)
@@ -204,8 +210,27 @@ def write_table_values(raw: str, table: str, values: dict[str, str]) -> str:
         found.add(key)
     missing = sorted(set(values) - found)
     if missing:
-        fail(f"version.toml [{table}] has no {', '.join(missing)}")
+        fail(f"{label} [{table}] has no {', '.join(missing)}")
     return "".join(lines)
+
+
+def sync_suite_line(version: str) -> bool:
+    """Mirror the suite line into `suite.toml [suite].version`.
+
+    Returns True when the file changed. `suite.toml` is the pin table the
+    release workflow and `warp-installer suite assemble` read, so the mirror
+    keeps the tag, the workflow check and the engine in agreement with
+    `version.toml`.
+    """
+
+    if not SUITE_FILE.is_file():
+        return False
+    raw = SUITE_FILE.read_text(encoding="utf-8")
+    updated = write_table_values(raw, "suite", {"version": version}, label="suite.toml")
+    if updated == raw:
+        return False
+    SUITE_FILE.write_text(updated, encoding="utf-8")
+    return True
 
 
 def mutate_version(change):
@@ -456,8 +481,9 @@ def cmd_bump(argv: list[str]) -> int:
     old = read_facts()["version"]
     new = bump_semver(old, kind)
     mutate_version(lambda raw: write_version_text(raw, new))
+    suite_changed = sync_suite_line(new)
     if not no_stage:
-        stage([VERSION_FILE])
+        stage([VERSION_FILE, *([SUITE_FILE] if suite_changed else [])])
     print(f"version: {old} -> {new}")
     return 0
 
@@ -570,7 +596,8 @@ def cmd_sync(argv: list[str]) -> int:
         fail("usage: version.py sync")
     data = read_facts()
     touched = write_derived_manifests(data)
-    stage([VERSION_FILE, *touched, LOCK_FILE])
+    suite_changed = sync_suite_line(data["version"])
+    stage([VERSION_FILE, *([SUITE_FILE] if suite_changed else []), *touched, LOCK_FILE])
     print(
         f"version: suite {data['version']}, kit {data['kit']['version']}, "
         f"engine {data['engine']['version']} synced"
@@ -586,10 +613,11 @@ def cmd_pre_commit(argv: list[str]) -> int:
     current = read_facts()["version"]
     new = bump_semver(current, "patch")
     if dry_run:
-        print(f"version: {current} -> {new}; would stage version.toml")
+        print(f"version: {current} -> {new}; would stage version.toml and suite.toml")
         return 0
     mutate_version(lambda raw: write_version_text(raw, new))
-    stage([VERSION_FILE])
+    suite_changed = sync_suite_line(new)
+    stage([VERSION_FILE, *([SUITE_FILE] if suite_changed else [])])
     print(f"version: {current} -> {new}")
     return 0
 
@@ -701,6 +729,23 @@ def kit_pin_error(data: dict) -> str | None:
     return None
 
 
+def suite_pin_error(data: dict) -> str | None:
+    """`suite.toml [suite].version` must mirror the suite line in version.toml."""
+
+    if not SUITE_FILE.is_file():
+        return "suite.toml is missing"
+    suite = tomllib.loads(SUITE_FILE.read_text(encoding="utf-8"))
+    pinned = str(suite.get("suite", {}).get("version", "")).strip()
+    if not pinned:
+        return "suite.toml [suite].version is missing"
+    if pinned != data["version"]:
+        return (
+            f"suite.toml [suite].version is {pinned}, version.toml is "
+            f"{data['version']}; the suite line mirror drifted"
+        )
+    return None
+
+
 def layout_errors() -> list[str]:
     """Every second place that used to carry a hand-written version."""
 
@@ -771,6 +816,10 @@ def cmd_check(argv: list[str]) -> int:
     pin_error = kit_pin_error(data)
     if pin_error:
         errors.append(pin_error)
+
+    suite_error = suite_pin_error(data)
+    if suite_error:
+        errors.append(suite_error)
 
     errors.extend(workspace_version_errors(data))
     errors.extend(layout_errors())

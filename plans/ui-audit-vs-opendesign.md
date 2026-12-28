@@ -1,10 +1,11 @@
 # UI audit against the OpenDesign warp-suite-v3 design
 
-Status: first fix pass landed 2026-11-11 (see Resolution); the menu items
-landed 2026-12-02 (M1, M7 — see the Resolution table's last rows). M8 is
-withdrawn with its card neighbour: the prototype draws both surfaces. Anything
-left in the findings tables is either recorded as closed in the Resolution or
-was withdrawn; the tables are the audit's record, not a to-do list.
+Status: **completed — historical record.** First fix pass landed 2026-11-11
+(see Resolution); the menu items landed 2026-12-02 (M1, M7 — see the Resolution
+table's last rows). M8 is withdrawn with its card neighbour: the prototype
+draws both surfaces. Anything left in the findings tables is either recorded as
+closed in the Resolution or was withdrawn; the tables are the audit's record,
+not a to-do list.
 Scope: warp-station, warp-agent, warp-notes (desktop GPUI apps), checked against
 `warp-suite-v3/DESIGN.md`, `source/warp.css`, `source/icons.js` and `app.html`
 in OpenDesign.

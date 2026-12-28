@@ -10,9 +10,11 @@ This bundle contains the warp-suite desktop apps:
   apps\warp-snapit\warp-snapit.exe
   apps\warp-scribe\warp-scribe.exe       GUI app: tray, overlay, main window
 
-Warp Scribe also ships its console client next to the GUI:
+The console companions ship next to their GUI apps (no Start Menu shortcut):
 
-  apps\warp-scribe\warp-scribe-cli.exe   console client (no Start Menu shortcut)
+  apps\warp-agent\warp-agent-cli.exe     console client
+  apps\warp-flow\warp-flow-cli.exe       console client
+  apps\warp-scribe\warp-scribe-cli.exe   console client
 
 The bundle root carries the warp-installer engine:
 
@@ -59,8 +61,8 @@ Portable use
 
 You can also run the .exe files directly from the extracted folder without
 installing anything. Keep each app in its own folder; Warp SnapIt expects its
-settings\snapit folder next to warp-snapit.exe. Warp Scribe's GUI and console
-client sit together in apps\warp-scribe, so for example:
+settings\snapit folder next to warp-snapit.exe. Each app's console client sits
+beside its GUI app, so for example (Warp Scribe):
 
   apps\warp-scribe\warp-scribe.exe
   apps\warp-scribe\warp-scribe-cli.exe --version

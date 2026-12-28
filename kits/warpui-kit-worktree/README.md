@@ -20,7 +20,7 @@ moving the checkout its owner is looking at.
   name rather than inventing a hash suffix. A readable name is worth more than
   an unbounded one for a state nobody reaches — one repository, one slug, 99
   simultaneous chats.
-- `worktrees/` goes into the repository's local `.git/info/exclude` once, so the
+- `.worktrees/` goes into the repository's local `.git/info/exclude` once, so the
   parent's own changes stay clean without touching a tracked file.
 - Creation starts at the current HEAD. A repository with no commit yet is
   refused; a detached HEAD is fine.
@@ -28,8 +28,9 @@ moving the checkout its owner is looking at.
   deletes the branch.
 
 The crate drives the `git` command line (`GIT_TERMINAL_PROMPT=0`, a timeout, no
-console window on Windows) and links no `git2`. Both apps call it so they cannot
-drift apart on naming, location or cleanup; the decision is recorded in
+console window on Windows) and links no `git2`. warp-agent, `warp-station-core`
+and `warp-flow-core` call it so they cannot drift apart on naming, location or
+cleanup; the decision is recorded in
 [`docs/adr/0001-worktrees-live-in-their-repo.md`](../../docs/adr/0001-worktrees-live-in-their-repo.md).
 
 ## Usage

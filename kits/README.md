@@ -11,7 +11,7 @@ suite workspace (root `Cargo.toml`), not a workspace of their own; there is no
 | `warpui-kit-diff` | `render_diff`, `render_diff_with`, `render_diff_with_scroll`, `render_code`, `sniff_lang`, `patch_from_hunks`, the aligned two-column view (`render_aligned` with opt-in `lead`/`base`/`syntax` toggles, plus `aligned_pane_head`, `aligned_pick_box`, `visible_window`), tree-sitter highlighting |
 | `warpui-kit-markdown` | the live markdown editor, span parser, highlighter, formatting ops, and the read-only document viewer (`read_only_document`) |
 | `warpui-kit-picker` | `FilteredPicker`: trigger, filter input, virtualized rows, overlay popups |
-| `warpui-kit-platform` | the gpui-free plumbing every app had re-grown: atomic file replace, daily file logging kept for 30 days, the suite app registry (`~/.warp/apps.json`) and its sibling-app launcher/version probe; the rust-embed-over-gpui-kit asset source rides behind the `assets` feature |
+| `warpui-kit-platform` | the gpui-free plumbing every app had re-grown: atomic file replace, daily file logging kept for 30 days, the suite app registry (`~/.warp/apps.json`) and its sibling-app launcher/version probe; the rust-embed-over-gpui-kit asset source rides behind the default-on `assets` feature (turn it off with `default-features = false` for headless use) |
 | `warpui-kit-worktree` | the gpui-free worktree rules: `create`, `list`, `remove`, `prune`, `branch_name`, and the local exclude entry that keeps the parent repository clean; it drives the `git` command line, never `git2` |
 | `warpui-kit-build` | build-script only (`[build-dependencies]`, never linked): reads the `WARP_SUITE_*` env, stamps the About facts and the Windows resource block (file version, strings, icon); see `docs/agents/versioning.md` |
 
@@ -52,8 +52,9 @@ workspace.
 
 `warpui-kit-core` is the base: every other crate depends on it. The component
 crates are independent of each other except that `-markdown` uses `-diff` for
-code blocks. `-platform` is the odd one out — no gpui by default, and
-`warp-station-core` takes it with `default-features = false`.
+code blocks. `-platform` is the odd one out — its gpui pieces sit behind the
+default-on `assets` feature, and the headless crates (`warp-station-core`,
+`warp-flow-core`) take it with `default-features = false`.
 
 ## Versioning
 
@@ -82,6 +83,11 @@ source for the local `kits/` paths, so a kit change is visible without cutting
 a tag.
 
 Adding a crate: give it a directory with a `Cargo.toml` and `src/`, add it to
-the workspace `members` in the root `Cargo.toml`, and add it to
-`[workspace.dependencies]` as soon as a second member needs it. Both release
-jobs pick it up automatically.
+the workspace `members` in the root `Cargo.toml`, add its entry to
+`version.toml [kit.crates]` (`version.py check` fails when a `warpui-kit-*`
+member is missing there), and add it to the root `[patch]` table (and to
+`[workspace.dependencies]` as soon as a second member needs it). Add it to the
+explicit `-p` lists in `.github/workflows/suite-ci.yml`'s clippy and test
+steps — those lists do not derive from the workspace members. After that,
+`version.py bump-kit` versions it and `warp-installer kit build` includes it in
+the next kit snapshot.

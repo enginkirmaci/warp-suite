@@ -1,7 +1,11 @@
 # Kit defect sweep
 
-Status: landed 2026-12-06. Every finding below has a regression test; the
-fixes are in the six kit crates and no app repository changed.
+Status: **completed — historical record** (landed 2026-12-06). Every finding
+below has a regression test; the fixes are in the six kit crates that had
+findings (`warpui-kit-build`, the seventh, appears in the clippy command only)
+and no app repository changed. **Open deferred items remain**: the three items
+under "Deliberately not done" are still open (verified against the code on
+2026-12-28); they are not closed by this sweep.
 
 The brief was "find the features in the markdown kit and the others that do
 not work, and fix them". The kits' own suites were green before this pass, so
@@ -82,7 +86,8 @@ README documents; the probe file had no rail mount before.
 ## Deliberately not done
 
 Three reports were real but are feature work, not broken behaviour, so they
-are recorded here instead of being rush-built:
+are recorded here instead of being rush-built. **All three are still open as of
+2026-12-28** (code evidence in each item):
 
 1. **The picker has no keyboard cursor.** `docs/agents/design-system.md` gives
    a list cursor contract and `warpui-kit-core::list_nav` exists for it, but
@@ -90,14 +95,21 @@ are recorded here instead of being rush-built:
    `uniform_list` is capped at `visible_rows`, so a 12-row list cannot be
    reached past row 5 by keyboard. This needs a cursor field, a
    `PickerData`/`PickerItem` selected flag, and scroll-into-view — a small
-   feature, not a one-line fix.
+   feature, not a one-line fix. **Code evidence:** `kits/warpui-kit-picker/src/lib.rs`
+   still has only Escape handlers (`:470-472`, `:1059`, `:1103-1106`, `:1185`);
+   no `Up`/`Down`/`Enter` cursor and no `list_nav` use.
 2. **`Store::update` is not a locked read-modify-write.** `update` loads
    outside the lock and saves inside it, so two writers on one
    `settings.json` lose one field. `SharedDoc::update` already locks
-   correctly and is the pattern to follow.
+   correctly and is the pattern to follow. **Code evidence:**
+   `kits/warpui-kit-platform/src/config.rs:175-180` calls `load()`, mutates and
+   `save()` without one surrounding lock.
 3. **`detect_installed` spawns `--version` per sibling on every call.** The
    docs tell apps to call it once on the background executor, but the
    function itself has no memoisation; a one-shot cache is the cheap fix.
+   **Code evidence:** `kits/warpui-kit-core/src/about.rs:220-233` calls
+   `sibling::version(binary)` per sibling on every `detect_installed` call; no
+   cache field exists.
 
 ## Reproduce
 

@@ -1,6 +1,12 @@
 # Implementation Plan: warp-scribe
 
-Status: **v0.1 Linux is released as 0.1.42** (tag
+Status: **completed — historical record** (v0.1 Linux released 2026-12-16; the
+Windows follow-on T41–T45 was owner-accepted and committed 2026-12-17). The
+app's current release line is **0.1.72** (`version.toml`/`Cargo.toml`);
+`suite.toml` pins `v0.1.72`. This file records the v0.1 design and ordering;
+the original v0.1 release status follows.
+
+**v0.1 Linux was released as 0.1.42** (tag
 [`v0.1.42`](https://github.com/enginkirmaci/warp-scribe/releases/tag/v0.1.42),
 commit `b34792fd7c6f69e810a8271f2bc174767522c811`). T01–T40 are complete for
 the app release and suite pin; the combined suite release dispatch remains a
@@ -37,8 +43,11 @@ while it was present.
 
 The Windows follow-on (T41–T45) is planned separately in
 [`warp-scribe-windows.md`](warp-scribe-windows.md) and in the T41.1–T45.5
-subtask checklists in [tasks/todo.md](../tasks/todo.md); implementation has not
-started.
+subtask checklists in [tasks/todo.md](../tasks/todo.md). It was owner-accepted
+and committed on 2026-12-17 and is implemented: the
+Windows-capable app releases `v0.1.55` and `v0.1.72` published the portable
+Windows ZIP, and `suite.toml` pins `v0.1.72`. Evidence and remaining caveats
+are in `warp-scribe-windows.md` and the T41–T45 cards.
 
 The implementation tasks, acceptance evidence and candidate packet are
 authoritative in [tasks/todo.md](../tasks/todo.md),
@@ -58,13 +67,15 @@ text app, speak, and see words land at the cursor while speaking — the overlay
 shows the same live text, the tray shows the phase, and closing the main window
 leaves the app in the tray. History, search and re-paste, all recognizer and
 injection settings, recovery of failed takes, media pause, tones, diagnostics,
-the API-key/settings import, autostart and the console CLI all ship in the first
+API-key handling, autostart and the console CLI all ship in the first
 release. The first release is **full parity with `omarchy-scribe` v0.2 on
 Linux**; it is not called a prototype or a preview. Windows follows on the same
 core.
 
-`omarchy-scribe` remains installed and untouched. Warp Scribe owns its own
-surfaces and files, and depends on Hyprland only for the key binding.
+The old `omarchy-scribe` checkout stays read-only and untouched (the owner
+removed the old install/data on 2026-12-16, see the status note). Warp Scribe
+owns its own surfaces and files, and depends on Hyprland only for the key
+binding.
 
 ## 2. Locked decisions
 
@@ -91,8 +102,8 @@ surfaces and files, and depends on Hyprland only for the key binding.
 - **History and recovery:** history stores text + metadata, never audio paths;
   successful audio is not kept; failed takes are kept in the private spool for
   `retry-last`; old history is not imported.
-- **Migration:** on first run, import the API key and compatible settings from
-  `omarchy-scribe` and show a report. Do not import history or audio.
+- **Migration:** none (T11 retired 2026-12-16). The owner removed the old
+  install/data; Warp Scribe imports neither settings, key, history nor audio.
 - **Lifecycle:** start at login (default true) and closing the main window
   leaves the app in the tray (default true). Both are settings.
 - **Scope exclusions:** no Quickshell, Omarchy OSD, `omarchy-dictation` backend,
@@ -155,7 +166,8 @@ They replace assumptions in the earlier one-pager.
   are creation-time, there is no hide API, and a layer surface must never take
   keyboard focus. These need a real Hyprland gate, not just a headless probe.
 - **The tray has no suite precedent.** Autostart exists in Warp Station, a
-  single-instance lock and loopback door exist in Warp Pomodoro, and KwmSwitcher
+  single-instance lock and loopback door existed in the since-retired separate
+  Warp Pomodoro app (today a Station plugin), and KwmSwitcher
   (MIT only in pattern; its checkout has no licence file) shows the ksni
   pointer; the new app owns these modules, using the MIT kit for the shared
   pieces.
@@ -405,8 +417,8 @@ output does not follow the focused monitor, the owner's display choice is a
 setting; the app does not use Hyprland IPC to find the active monitor.
 
 The first run is a guided setup in the main window: cost/privacy disclosure,
-key entry/verification (or imported key), import report, addon status/install,
-generated Hyprland snippet and a manual-check instruction, and autostart default.
+key entry/verification (no import), addon status/install, generated Hyprland
+snippet and a manual-check instruction, and autostart default.
 It can be reopened from Settings. `doctor` is available from the main window
 and from `warp-scribe-cli doctor [--json] [--online]`; checks cover key/config,
 fcitx5/addon/focus probe, capture, clipboard, wlroots protocols, spool/history,
@@ -452,7 +464,7 @@ Warp Scribe GPL-3.0.
 - all old recognition controls, including keyterms, secondary languages,
   background filter, multilingual mode, keepalive, reconnect context, commit and
   VAD thresholds;
-- API-key handling (env, new file, verify, import), config diagnostics and
+- API-key handling (env, new file, verify), config diagnostics and
   health/doctor checks;
 - failed-take spool, `retry-last`, pruning, no double paste, no lost recording;
 - history with text + metadata, search, retention, re-paste, copy/paste
@@ -461,7 +473,8 @@ Warp Scribe GPL-3.0.
 - the full CLI command set except `daemon`; app-required semantics documented;
 - the main window, tray, overlay, first-run/onboarding, autostart, close-to-tray,
   single instance, new icon and suite visual language;
-- the migration report and all settings mappings;
+- the settings mapping for existing keys (`osd` → `show_popup`; `keep_audio`
+  and `key_file` removed), with no import surface or report;
 - both binaries, addon payload and license in the Linux app release and the
   suite bundle, with the app's docs in its repository.
 
@@ -473,8 +486,9 @@ accident):
   paste becomes clipboard-only and requires owner sign-off;
 - the Right Alt binding is generated for the owner to load; the app never
   edits Hyprland config. The user has to add it once;
-- `keep_audio` and successful-audio retention are gone; `key_file` is an import
-  source only; old history and old failed audio are not imported;
+- `keep_audio` and successful-audio retention are gone; `key_file` is removed
+  as a setting and is not a key source (only `ELEVENLABS_API_KEY` and
+  `~/.warp/scribe/api-key`); old history and old failed audio are not imported;
 - retried transcripts enter history/usage (old only wrote a sidecar);
 - Scribe batch remains for retry/file transcribe while live is Realtime;
   `verify-key` is a free realtime handshake;
@@ -483,7 +497,7 @@ accident):
 - `retry-last`, `history clear`, `settings` and `paste-last` go through the
   running app (the old CLI could do some of these without a daemon); the
   read-only files/commands still work without it. This is a deliberate
-  lifecycle simplification, documented in the CLI migration note;
+  lifecycle simplification, documented in the CLI docs;
 - there is no Omarchy clipboard-history integration: `keep` leaves the
   transcript on the standard Wayland clipboard, and whatever clipboard manager
   the desktop uses may still record it. `restore` remains text-only/best-effort;
@@ -498,9 +512,11 @@ providers, meeting transcription/diarization, LLM editing, cloud sync, mobile
 and macOS, automatic rewriting of user config, and packaging-policy changes
 outside this app's Linux addon exception.
 
-**Windows follow-on (tasks T41–T45, after v0.1):** planning is saved in
-[`warp-scribe-windows.md`](warp-scribe-windows.md) (2026-12-16); implementation
-has not started. The T41–T45 cards in [tasks/todo.md](../tasks/todo.md) own
+**Windows follow-on (tasks T41–T45, after v0.1):** the plan in
+[`warp-scribe-windows.md`](warp-scribe-windows.md) (2026-12-16) was
+owner-accepted and committed on 2026-12-17 and is implemented: `v0.1.55` and
+`v0.1.72` publish the portable Windows ZIP, and `suite.toml` pins `v0.1.72`.
+The T41–T45 cards in [tasks/todo.md](../tasks/todo.md) own
 acceptance and carry the T41.1–T45.5 work breakdown. Same headless core and
 provider seam; Win32 global hold hook, live text insertion, focus guard, WASAPI
 capture, notification-area tray, non-activating topmost overlay, autostart,
@@ -526,14 +542,14 @@ dependencies, acceptance criteria, verification, files and size. The order is:
    compiled behind the seam and is never called. Reviewer A verdict: pass with
    fixes (recorded in the ADRs and test evidence).
 2. **Phase 1 — Core and walking skeleton (T08–T21).** Icon and family-About
-   membership, settings/migration, capture, Scribe provider, production addon,
+   membership, settings (the T11 importer was later retired), capture, Scribe provider, production addon,
    input router, session, history/usage, controller/door and CLI lifecycle, then
    the tray/overlay host that makes a real take land at the cursor. **Checkpoint
    B** closes the engine core (after T18); **Checkpoint C** is an internal working
    build (after T21), not a release.
    *Outcome (2026-12-15):* T08/T09 brand and kit (kits-v0.2.193) landed; Checkpoint
    B reviewed pass-with-fixes and fixes landed (history error redaction, failed
-   WAV preservation on cancel, importer retry and safe parser positions; core
+   WAV preservation on cancel, and importer fixes that were later retired; core
    suite 292 passed). Checkpoint C reviewed pass-with-fixes; live settings apply
    and lock-first startup fixes landed, plus redacted token Debug, forward
    timeout, accept-loop recovery and T21 host deferred/input-region hardening.
@@ -581,7 +597,7 @@ dependencies, acceptance criteria, verification, files and size. The order is:
    history remain recorded. The combined suite release dispatch was not
    approved separately and remains for the owner.
 
-Parallelism: T08/T09 (icon/kit), T10/T11 (settings/importer), T12/T13
+Parallelism: T08/T09 (icon/kit), T10 (settings; T11 importer retired), T12/T13
 (capture/provider) and some CLI/UI work can proceed while the gates run; the
 task cards name the exact edges. No task that touches the shared About or suite
 packaging should land without its tests and a new kit/app tag. Checkpoints are
@@ -592,7 +608,7 @@ listed in the task list; do not check multiple phases at once.
 | Phase | Cards |
 |---|---|
 | 0 — seams and scaffold | T01 scaffold · T02 CI · T03 addon load · T04 focus token · T05 Hyprland binding · T06 focus/paste · T07 GPUI tray/overlay |
-| 1 — core and walking skeleton | T08 icon · T09 kit About · T10 settings/key · T11 import · T12 capture/spool · T13 provider · T14 addon production · T15 addon client/install · T16 input router · T17 session · T18 history/usage · T19 controller/door · T20 CLI lifecycle · T21 app host |
+| 1 — core and walking skeleton | T08 icon · T09 kit About · T10 settings/key · T11 retired (importer removed) · T12 capture/spool · T13 provider · T14 addon production · T15 addon client/install · T16 input router · T17 session · T18 history/usage · T19 controller/door · T20 CLI lifecycle · T21 app host |
 | 2 — parity | T22 main window · T23 tray/autostart · T24 overlay · T25 history UI/re-paste · T26 recovery · T27 media · T28 tones/notifications · T29 doctor · T30 settings A · T31 settings B · T32 onboarding · T33 CLI A · T34 CLI B |
 | 3 — release | T35 app release · T36 suite build · T37 suite assembly/install · T38 docs · T39 parity audit · T40 v0.1 release |
 | later | T41–T45 Windows slice |
@@ -608,7 +624,7 @@ listed in the task list; do not check multiple phases at once.
 | Suite build/release cannot carry two binaries/payload yet | Medium — app may work standalone but not in the suite | T35/T36/T37 explicit suite changes and scratch-HOME install test; no overloading `bin/` with addon payloads |
 | MIT licensing vs GPL suite docs/apps and fixed About | Medium — release may mislabel or copy code | Only MIT kits/old app ported; fresh scaffolding; T09 per-app About + kit tag; T38/T39 licence/notice audit; ship `LICENSE` |
 | GPUI layer-shell/tray/zero-window behaviour differs from headless tests | Medium — overlay may steal focus or app exits | T07 real-desktop gate; overlay never takes keyboard focus; `QuitMode::Explicit`; no hide API assumed; fallback documented |
-| Migration changes behaviour silently (auto language, keep_audio, history) | Medium — user surprise | Import report enumerates transform/skip; no importer run on existing new settings; tests with fixtures; docs |
+| ~~Migration changes behaviour silently~~ **Retired 2026-12-16** | — | No importer or migration surface ships; old paths are not read, so there is no transform to explain. Kept as history only. |
 | Keyless/hold behavior when app is not running | Medium — Right Alt appears broken | Autostart default; hold CLI verbs never auto-launch; explicit error/notification; docs explain keeping the app in the tray |
 | Windows input (AltGr/hooks) | Later — unknown | T41 spike before Windows implementation; same core; detailed cards provisional |
 

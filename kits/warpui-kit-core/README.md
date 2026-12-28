@@ -23,13 +23,13 @@ Five palettes ship from the warp-suite-v3 design — Copper (the default), Plum,
 ## Usage
 
 ```rust
-use warpui_kit_core::{apply_kit_theme, font_tokens, palette, BACKGROUND, WINDOW_CHROME};
+use warpui_kit_core::{apply_kit_theme, font_tokens, palette};
 
 fn apply_theme(cx: &mut gpui_kit::App) {
     apply_kit_theme(
         palette::current_ramp().accent_colors(),
         &font_tokens(None, 1.0),
-        WINDOW_CHROME, // or BACKGROUND — the sidebar step is the caller's call
+        palette::WINDOW_CHROME, // or palette::SURFACE — the sidebar step is the caller's call
         cx,
     );
 }

@@ -1,13 +1,16 @@
 # Warp Scribe — final T39/T40 candidate evidence and owner acceptance packet
 
-Status: **T39 accepted and T40 app release/suite pin complete (2026-12-16)**.
-The final release is **Warp Scribe 0.1.42**, tag
+Status: **T39 accepted and T40 app release/suite pin complete (2026-12-16)** —
+historical record. The T39/T40 release was **Warp Scribe 0.1.42**, tag
 [`v0.1.42`](https://github.com/enginkirmaci/warp-scribe/releases/tag/v0.1.42),
 commit `b34792fd7c6f69e810a8271f2bc174767522c811`. The owner's 2026-12-16
 direction removed the old `omarchy-scribe` import/migration completely, added
 the five-second overlay watchdog, and instructed completion of T39/T40. The
 combined suite release dispatch remains a separate owner decision and was not
-dispatched.
+dispatched. **Current state (2026-12-28):** the app's current release is
+`0.1.72` and `suite.toml` pins `v0.1.72`; `v0.1.55` and `v0.1.72` publish the
+Windows portable ZIP (the T41–T45 follow-on, owner-accepted 2026-12-17). This
+packet's evidence remains the 2026-12-16 record.
 
 This file is the final evidence and acceptance record. The detailed inventory
 is in [warp-scribe-parity.md](warp-scribe-parity.md); task state is in
@@ -76,7 +79,7 @@ keys, window titles or `media status --json` output are included in this packet.
 | Local staged candidate | `warp-scribe-0.1.42-linux.tar.gz`, 23,703,174 bytes, SHA256 `4fc83b25a2d311d70f78863f66a53af53e7d85874dafdfba72bf2e91737ea503`; support line `... · dev` |
 | Suite fixture (local candidate) | App-only 0.1.42 fixture bundle `warp-suite-0.2.132-linux.tar.gz` SHA256 `3ab81cd7f857a5e1dae572ac6c0cff8b4fe4ccff7031f395cf2e06fdafa819c4` |
 | Suite fixture (published asset, owner install) | App-only bundle SHA256 `2e51c433f928b78ef62ed5ab158673000420fac83e85eb8c379379eefe4fba39`; its addon subtree was removed before the owner install so the already-loaded addon payload stayed untouched |
-| Suite pin | `warp-suite` commit `1ce3fc8bf5cf11df3face8f5ef5d95adc3f463a8`, `[apps.warp-scribe] repo = "enginkirmaci/warp-scribe" tag = "v0.1.42"`; suite release line `0.2.132`, kit pin `kits-v0.2.193`, workspace version after the hook `0.2.196` |
+| Suite pin | `warp-suite` commit `1ce3fc8bf5cf11df3face8f5ef5d95adc3f463a8`, `[apps.warp-scribe] repo = "enginkirmaci/warp-scribe" tag = "v0.1.42"`; suite release line `0.2.132`, kit pin `kits-v0.2.193`, workspace version after the hook `0.2.196`; current suite pin (2026-12-22) is `v0.1.72` |
 | Owner account | 0.1.42 app files installed (`~/.local/bin/warp-scribe`, `warp-scribe-cli`, desktop entry, icons, `share/warp-scribe` licences); 69-path suite record; loaded fcitx5 payload unchanged; old 0.1.40 process stopped, new 0.1.42 running tray-only (pid 549183); phase idle, addon loaded |
 | Older live evidence | 0.1.38 commit `f81e4b9`, 0.1.39 `ffcca95`, 0.1.40 `80bdd9d`; earlier candidates are historical |
 
@@ -112,7 +115,9 @@ keys, window titles or `media status --json` output are included in this packet.
    `v0.1.42` assets. The tarball contains both ELF binaries, desktop entry,
    hicolor icons (16–512 px + scalable), `share/warp-scribe/fcitx5` payload,
    root `LICENSE`/`NOTICE` and `share/warp-scribe` licences; both binaries print
-   `Warp Scribe 0.1.42 (b34792f) · stable`. There is no Windows asset.
+   `Warp Scribe 0.1.42 (b34792f) · stable`. There is no Windows asset in
+   `v0.1.42` (the Windows slice first ships in `v0.1.55`; see
+   [../plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md)).
 6. **Suite fixture (T39 gate).** The app-only fixture assembled from the local
    0.1.42 candidate; in a scratch HOME it installed 16 files, a second install
    produced an identical record and hashes, its addon dry-run located

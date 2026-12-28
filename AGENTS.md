@@ -14,8 +14,11 @@ are linked. The app table, the repositories and the tags are in
 [`README.md`](README.md) and [`suite.toml`](suite.toml).
 
 The Rust `warp-installer` binary (`tools/warp-installer`) is the one delivery
-engine: setup, sync, changed-only app builds, packaging, channel publish/update,
-install/uninstall, status, kit output and combined-suite assembly. App
+engine: setup, sync, changed-only app and plugin-package builds, packaging,
+channel publish/update, install/uninstall, status, kit output, combined-suite
+assembly, and the shared package registry (`~/.warp/packages.json`) with
+`packages list/on/off` over channels, suite bundles, local builds and recorded
+local plugins; installing never activates anything in Warp Station. App
 repositories keep source, manifests and packaging assets, and call the reusable
 workflows in this repository.
 
@@ -53,12 +56,17 @@ never edited by hand. [`rust-toolchain.toml`](rust-toolchain.toml) pins the
 channel CI reads: patch releases flow, so bump the channel deliberately, in one
 edit.
 
-[`suite.toml`](suite.toml) is the pin table: the newest published kit tag and
-one tag per app. Each app's `Cargo.toml` pins the kit tag it was built against
-and moves that pin when it needs new kit API, so the pin table may name a newer
-kit than some apps carry (the local `[patch]` build always uses `kits/`). App
-build knobs live in each app's `app.toml`;
-[`scripts/meta/manifest.py`](scripts/meta/manifest.py) reads both.
+[`suite.toml`](suite.toml) is the pin table: the newest published kit tag, one
+tag per app, and each configured plugin package source (`[plugins.<name>]`: a
+`path` package in the suite checkout, `app` + `path` inside an app checkout, or
+`repo` + `tag`). The suite line lives in [`version.toml`](version.toml) and
+`scripts/meta/version.py` mirrors it into `suite.toml [suite].version` (kept
+equal; the suite release tag `v<version>` and `suite assemble` use it). Each
+app's `Cargo.toml` pins the kit tag it was built against and moves that pin when
+it needs new kit API, so the pin table may name a newer kit than some apps carry
+(the local `[patch]` build always uses `kits/`). App build knobs live in each
+app's `app.toml`; [`scripts/meta/manifest.py`](scripts/meta/manifest.py) reads
+both.
 
 ## Commands and gates
 
@@ -74,17 +82,19 @@ cargo test -p warpui-kit-core        # one kit, and the same for all seven
 cargo fmt --all
 ```
 
-One package selector links every test target that package owns (Warp Station
-has 28 probes, plus 3 in `warp-station-core`): iterate with `--test <probe>`,
-and read [`build-times.md`](docs/agents/build-times.md) before treating a slow
-build as normal.
+One package selector links every test target that package owns: Warp Station's
+`tests/*_probe.rs` are its probes, and `warp-station-core` runs its own tests;
+iterate with `--test <probe>`, and read
+[`build-times.md`](docs/agents/build-times.md) before treating a slow build as
+normal.
 
-`cargo fmt --all --check`, clippy with `-D warnings` on the seven kit crates and
-the `warp-installer` engine, and `cargo test` on them are what
-`.github/workflows/suite-ci.yml` runs, along with the manifest, version,
-documentation, residue, icon and UI checks; each app's own `ci.yml` runs its fmt,
-clippy and tests. Run the same gate locally for the crates you touched. Fix
-clippy instead of silencing it; where a lint genuinely does not apply, use
+`.github/workflows/suite-ci.yml` runs the suite gate: the pinned-kit-tag check,
+`check-pins.py`, `version.py check`, `cargo fmt --all --check`,
+`check-manifests.py`, `check-docs.py`, `check-residue.py`, `check-icons.py`,
+`check-ui.py`, clippy with `-D warnings` and `cargo test` on the seven kit crates
+and the `warp-installer` engine; each app's own `ci.yml` runs its fmt, clippy and
+tests. Run the same gate locally for the crates you touched. Fix clippy instead
+of silencing it; where a lint genuinely does not apply, use
 `#[expect(clippy::..., reason = "...")]` on that one item. Run `cargo fmt --all`
 to fix formatting. If `cargo` is missing, prepend `PATH="$HOME/.cargo/bin:$PATH"`.
 
@@ -136,8 +146,9 @@ Windows portable ZIP. Windows installation, shortcuts and uninstall go through
 `warp-installer`; single-app Windows releases ship no setup exe. The
 reusable app release checks out this repository at `main` and runs
 `warp-installer build --standalone`. The combined release
-(`suite-release.yml`) runs `warp-installer suite assemble` over the pinned app
-releases without rebuilding them. Kit output is
+(`suite-release.yml`) builds the engine and every configured plugin package
+supported on each platform, then runs `warp-installer suite assemble` over the
+pinned app releases without rebuilding them. Kit output is
 `warp-installer kit build`; team publication/update is `warp-installer channel publish`
 and `warp-installer update`. Channels record allowed platforms (new channels
 default to the current host; publish/update refuse a mismatched host), and

@@ -2,8 +2,13 @@
 
 Status: **in progress** (approved 2026-12-21; Slice 1 implemented in the kit
 and Notes, Slice 2 implemented in Flow; real-Agent synthetic prompt spot-check
-passed; `kits-v0.2.222` published and both app pins moved; Notes v0.1.67 and
-Flow v0.1.171 released; the two-week usage tally is pending).
+passed; at the 2026-12-21 release `kits-v0.2.222` was published and both app
+pins moved, Notes v0.1.67 and Flow v0.1.171 released). **Snapshot 2026-12-28:**
+`suite.toml` now pins `kits-v0.2.229`, Notes `v0.1.71` and Flow `v0.1.176`, while
+the linked app checkouts are further ahead (Notes 0.1.82, Flow 0.1.245, both on
+`kits-v0.2.227`). The two-week usage tally (S3.3) is still pending: the
+instrumentation landed with the 2026-12-21/22 releases, so the owner's reading
+is due after about 2027-01-04/05.
 Source:
 [`docs/ideas/one-key-ai.md`](../docs/ideas/one-key-ai.md). This plan turns the
 approved MVP into an implementation sequence. Decisions are in
@@ -38,6 +43,9 @@ no-tools instruction is prompt-level). The owner approved both limits in
 Decisions 3, 4 and 9; the idea's acceptance wording was amended accordingly.
 
 ## What exists today
+
+This section is the 2026-12-21 starting snapshot; later pin changes are in the
+status block.
 
 ### Agent and the kit
 
@@ -83,7 +91,9 @@ Decisions 3, 4 and 9; the idea's acceptance wording was amended accordingly.
   edit and schedules another save. **The undo stack is in-memory only:** it
   works while the same editor/note stays open and is lost on tab switch,
   reload or close (`set_value` clears it).
-- Notes' `AGENTS.md` says AI actions are deferred by decision. The command
+- Notes' `AGENTS.md` said AI actions were deferred by decision at the starting
+  snapshot; it now records that the one-key AI rewrite is the only AI action,
+  by decision (S1.6, `apps/warp-notes/AGENTS.md`). The command
   palette has no disabled-row state; the titlebar/body can host an inline strip
   above the editor (`src/ui/notes/titlebar/body.rs`). Notes has a running-jobs
   activity surface and read-only markdown helpers used by recovery/conflict
@@ -518,8 +528,9 @@ run on the owner's machine.
   lands in the docs.
 - [x] **S3.2 Pins and release.** Kit changes move the kit crates; Notes and Flow
   update their kit pins when they take `ai_action`; `suite.toml` moves the pins
-  together. `kits-v0.2.222` is published; Notes and Flow pin it; Notes v0.1.67
-  and Flow v0.1.171 are tagged and released. The Windows standalone-release
+  together. At that 2026-12-21 snapshot `kits-v0.2.222` was published; Notes
+  and Flow pinned it; Notes v0.1.67 and Flow v0.1.171 were tagged and released
+  (the suite pins have since moved; see Status). The Windows standalone-release
   workflow fix is on suite main. No door protocol bump, no new per-user file,
   no schema or settings change. The suite's docs/manifest/icon/pin checks pass.
 - [ ] **S3.3 Usage gate (two weeks; instrumentation landed).** Each app writes
@@ -531,6 +542,9 @@ run on the owner's machine.
   tally at two weeks. If neither action is
   used, do not build the next layer; if only one is, deepen that one. This is
   the gate for links, AI-emitted links and the Agent orchestrator.
+  **Status at the 2026-12-28 snapshot:** the gate is still running (about one
+  week in from the 2026-12-21/22 releases); the tally is due after about
+  2027-01-04/05.
 
 **Gate:** all touched crates' gates, suite checks, clean working tree for the
 touched paths; delete this plan when the work lands (after Slice 3) and keep the

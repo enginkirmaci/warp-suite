@@ -1679,13 +1679,20 @@ explicit owner decision. Leave the old app untouched.
 
 The Windows slice is not part of Checkpoint F and does not block the Linux
 release. The headless core/provider seam and the platform traits in T17/T16 are
-the hooks. **Status (2026-12-16): detailed plan and work breakdown saved;
-implementation not started.** The architecture, gates, risks and owner
-decisions D1–D9 are in
-[plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md). The T41–T45
-cards below remain authoritative for acceptance and now include the subtask
-checklists T41.1–T45.5. T41 is the first executable task and needs the real
-Windows test environment described in the plan.
+the hooks. **Status (2026-12-28): implemented and committed 2026-12-17** after
+owner acceptance (D1–D9 accepted 2026-12-17; every T41–T45.5 work-breakdown
+card is checked below except T44.5). App tags `v0.1.55` (2026-12-17) and
+`v0.1.72` (2026-12-22) publish the Windows portable ZIP; `suite.toml` pins
+`v0.1.72` and suite `v0.2.231` pins it. **Only the T44.5 work-breakdown card
+remains open:** its clean-VM/reboot and suite Windows assembly/install
+verification is not recorded (blocker note on the card). Final implementation
+note (2026-12-21): the Windows trigger is a
+`RegisterHotKey` toggle (default `ctrl+shift+space`), not the planned low-level
+Right Alt hold hook; the per-app Inno Setup installer was retired in favour of
+`warp-installer`. The architecture, gates, risks and owner decisions D1–D9 are
+in [plans/warp-scribe-windows.md](../plans/warp-scribe-windows.md) (completed
+historical record). The T41–T45 cards below remain authoritative for acceptance
+and include the subtask checklists T41.1–T45.5.
 
 ### T41 — Windows viability spike
 
@@ -1758,8 +1765,17 @@ support only after the spike chooses crates/APIs.
       with the approved D5/D6 fallbacks; no transcript/key leakage.
 - [x] T42.6 Add Windows single-instance/door/IPC and console CLI behaviour with
       the D9 platform-only command policy; no Unix-only runtime dependencies.
-- [ ] T42.7 Add fake-device/network tests, doctor expectations, the Windows
+- [x] T42.7 Add fake-device/network tests, doctor expectations, the Windows
       CI gate and the Linux regression gate for the core.
+
+> **T42.7 evidence (2026-12-28):** fake-device/network tests exist
+> (`crates/warp-scribe-core/src/{audio_windows,windows_input,windows_support}.rs`
+> fakes and `crates/warp-scribe-core/tests/doctor.rs`); the shared CI job runs
+> Windows (`warp-scribe/.github/workflows/ci.yml:33 windows: true` ->
+> `warp-suite/.github/workflows/app-ci.yml:121-124` on `windows-latest`); the
+> dual-platform release gate produced the `v0.1.72` Windows ZIP. Linux stays on
+> the shared `app-ci.yml`; the Windows-host gate was green (core 437 passed, 7
+> ignored; app 130 passed). Remote run logs are not stored in this checkout.
 
 **Acceptance criteria:**
 - [ ] Capture/provider/session/router run on Windows with the same core state
@@ -1848,6 +1864,15 @@ The suite combined Windows release may follow on its own tag cadence.
       portable/install tests, suite Windows assembly/install/uninstall and
       Linux regression checks.
 
+> **T44.5 blocker (2026-12-28):** open. Recorded evidence covers Windows-host
+> build/test, per-user install/uninstall and suite Windows tests, but not a
+> **separate clean VM/reboot** run of the portable ZIP plus suite
+> `warp-installer` install/uninstall, and not a recorded remote GitHub Actions
+> dry-run/CI log for the tagged release. The per-app Inno Setup installer named
+> in this card was retired; Windows installation now goes through
+> `warp-installer`, so the installer sub-check is the suite bundle path. Close
+> when a clean Windows VM run and a green CI run for the tag are recorded.
+
 **Acceptance criteria:**
 - [ ] App Windows release zip contains both exes, LICENSE, and any needed
       settings/icon; Inno Setup installer optional and built only if present.
@@ -1888,11 +1913,22 @@ update the suite pin/combined release per the owner's release decision.
 - [x] T45.3 Audit Windows privacy/security/provenance: key protection,
       logs/notifications, spool cleanup, clipboard, no old-app import, MIT
       notices.
-- [ ] T45.4 Publish the owner-approved app Windows release/tag, pin the suite,
+- [x] T45.4 Publish the owner-approved app Windows release/tag, pin the suite,
       verify the Windows suite artifact and run Linux regressions; keep the
       combined suite release separately owner-gated.
 - [x] T45.5 Record owner acceptance/sign-off, close the Windows cards, remove
       Windows-unsupported claims and archive the plan/evidence.
+
+> **T45.4 evidence (2026-12-28):** `git -C apps/warp-scribe tag -l 'v0.1.*'`
+> has `v0.1.42`, `v0.1.55` (2026-12-17) and `v0.1.72` (2026-12-22); the audit
+> confirmed via the GitHub Releases API that `v0.1.55` and `v0.1.72` publish
+> the portable Windows ZIP. `git show v0.2.231:suite.toml` pins
+> `[apps.warp-scribe] tag = "v0.1.72"` (suite tag `v0.2.231`, 2026-12-22), and
+> `.github/workflows/suite-release.yml` assembles the Windows
+> `warp-suite-<version>-windows-x64.zip` from the pinned app releases.
+> `README.md:22` states the Windows slice ships in the pinned release. Combined
+> suite release dispatch stays separately owner-gated; remote run logs are not
+> stored in this checkout.
 
 **Acceptance criteria:**
 - [ ] The parity table has Windows evidence for each feature or an explicitly

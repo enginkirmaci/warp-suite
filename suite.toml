@@ -5,10 +5,12 @@
 # was built against (it may be older until that app needs new kit API), and
 # warp-suite `[patch]`es that source to kits/ when the app is built through apps/.
 #
-# `version` names the combined suite release. It is deliberately independent of
-# the kit and app versions.
+# `version` is the combined suite release line, mirrored from `version.toml` by
+# `scripts/meta/version.py` (bump/pre-commit/sync); `version.py check` fails
+# when it drifts, and the release tag is `v<version>`. It is deliberately
+# independent of the kit and app versions.
 [suite]
-version = "0.2.231"
+version = "0.2.272"
 
 [kits]
 # The newest **published** kit tag, not the workspace version: an app pins a
@@ -57,4 +59,34 @@ tag = "v0.1.72"
 [plugins.pomodoro]
 app = "warp-station"
 path = "plugins/pomodoro"
+requires = []
+
+# The Tools section's five first-party tools, also native plugins built from the
+# Station app checkout. `formatters`, `clipboard-password` and `nuget-local`
+# build on both platforms; `snapit` and `keep-awake` declare `platforms:
+# ["windows"]` and are only built/published on Windows. `snapit` drives the
+# separately installed `app:warp-snapit` engine and requires it.
+[plugins.formatters]
+app = "warp-station"
+path = "plugins/formatters"
+requires = []
+
+[plugins.clipboard-password]
+app = "warp-station"
+path = "plugins/clipboard-password"
+requires = []
+
+[plugins.nuget-local]
+app = "warp-station"
+path = "plugins/nuget-local"
+requires = []
+
+[plugins.snapit]
+app = "warp-station"
+path = "plugins/snapit"
+requires = ["app:warp-snapit"]
+
+[plugins.keep-awake]
+app = "warp-station"
+path = "plugins/keep-awake"
 requires = []

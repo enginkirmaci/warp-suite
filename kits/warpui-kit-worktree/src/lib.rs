@@ -10,7 +10,7 @@
 //! - the branch is the caller's choice (a chat derives it from its first
 //!   prompt with [`branch_name`]), and a name that is already taken gets the
 //!   next free numeric suffix instead of checking out someone else's branch;
-//! - `worktrees/` is written into the repository's local exclude, so the
+//! - `.worktrees/` is written into the repository's local exclude, so the
 //!   parent's own changes stay clean without a tracked file changing.
 //!
 //! The crate drives the `git` command line rather than `git2`: warp-agent has

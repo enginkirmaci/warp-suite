@@ -1,13 +1,17 @@
 # Suite links and AI across the apps
 
 Status: **proposal, not started** (2026-12-18) — **partially superseded
-(2026-12-21)**. The Notes AI half is settled and being implemented in
+(2026-12-21, 2026-12-27)**. The Notes AI half is settled and implemented in
 [`one-key-ai.md`](one-key-ai.md) as the explicit, selection-only "Rewrite
-selection with Agent" action; the link slices and the AI hand-off slices
-remain proposals. This plan records what the suite has today, recommends one
-link contract and one AI hand-off path, and slices the work. Decisions that
-still need an owner answer are in [Open decisions](#open-decisions); the
-recommended default is named for each.
+selection with Agent" action; the link slices and the remaining AI hand-off
+slices are still proposals. Since 2026-12-27 Pomodoro is no longer a separate
+app — it is the native `plugin:pomodoro` hosted by Warp Station, with no
+titlebar, launch contract or door to link. Warp Agent's door is **protocol 4**
+(`kits/warpui-kit-platform/src/door.rs`), so the `focus`/`open-chat` additions
+below are written against protocol 4. This plan records what the suite has
+today, recommends one link contract and one AI hand-off path, and slices the
+work. Decisions that still need an owner answer are in
+[Open decisions](#open-decisions); the recommended default is named for each.
 
 ## The ask
 
@@ -15,16 +19,15 @@ The apps already reference each other, but mostly as bare app launches:
 Station opens a repo in Warp Agent or opens a note in Warp Notes, while Flow's
 "Open in Station", Notes' titlebar Station tile and Agent's titlebar Station
 tile throw away the repository, note or chat the user was looking at. Flow's
-second launch never reaches the running window, Pomodoro's titlebar link has
-no click handler, and no app can raise another app's running window as part of
-a context-carrying link.
+second launch never reaches the running window, and no app can raise another
+app's running window as part of a context-carrying link.
 
 At the same time AI lives almost only in Station's AI surfaces (commit/README/
 pull-request wands, the daily summary, repo auto-tags). Warp Agent is the hub
 and harness host, and Flow already drives harness sessions through Agent's
 door. Notes now has one explicit one-key rewrite (see
-[`one-key-ai.md`](one-key-ai.md)); Scribe, Pomodoro and the link back from
-Agent to the other apps still have no AI path.
+[`one-key-ai.md`](one-key-ai.md)); Scribe, the Station-hosted Pomodoro plugin
+and the link back from Agent to the other apps still have no AI path.
 
 This plan does two things:
 
@@ -35,8 +38,8 @@ This plan does two things:
    sends it — instead of duplicating the engine, model picker or chat UI.
 
 Not in this plan: a new AI engine or model configuration in any app; an OS URI
-scheme (`warp://`); automatic/background AI in Notes, Scribe or Pomodoro; AI
-for SnapIt; any model call inside the Flow engine.
+scheme (`warp://`); automatic/background AI in Notes, Scribe or the Pomodoro
+plugin; AI for SnapIt; any model call inside the Flow engine.
 
 ### End state, in user terms
 
@@ -52,8 +55,7 @@ for SnapIt; any model call inside the Flow engine.
 - From Agent, jump to the current workspace's repository in Station, or to the
   selected run in Flow; Flow's repo/run menus and Agent's Flow sheet stop
   dropping the repository/run context.
-- Pomodoro's Station tile reaches Station's Pomodoro page, and every warm
-  destination window actually comes to the front.
+- Every warm destination window actually comes to the front.
 
 ## What exists today
 
@@ -63,15 +65,15 @@ for SnapIt; any model call inside the Flow engine.
 | --- | --- | --- |
 | Station → Agent | Repo launcher ("Open in warp-agent", Overview card, `Shift+A`); worktree "Chat here"; titlebar `agent-toggle`; About row | Repo launcher and worktree send the checkout folder (`open-workspace` / `new-chat`). The titlebar tile opens the built-in **Tasks** (`"general"`) workspace; About opens the app bare. |
 | Station → Notes | Titlebar `notes-toggle`; repo launcher "Notes for this repo"; summary "Open in Notes"; global-search note hits; palette; About row | Titlebar/palette pass the resolved store + `--root`; a repo launcher pins `--repo`; a summary/search hit adds `--note`. **About → Notes uses bare `sibling::open`**, bypassing the store/scope contract. |
-| Station → Pomodoro | Rail page; "Open Pomodoro"; Start | Live door when running; otherwise the state file and `--start`. Station is the only client and owns no durations. |
+| Station → Pomodoro | Rail page (`plugin:pomodoro` native plugin screen, loaded in-process) | No separate app, binary, door or `--start`: Station loads the plugin library and renders its generic native screen; no link target remains. |
 | Station → SnapIt | Tools page; Windows start/stop/autostart | `--parent <station pid>` only; managed child lifetime. |
 | Agent → Station | Titlebar `launch-station`; About row | **Bare.** The selected workspace/repo is not passed. |
 | Agent → Flow | Flow sheet (rail) via Flow's door; no launch action | Reads Flow's door; when Flow is not running it says "not running" and retries. There is no "open Flow" affordance. |
 | Flow → Station | Titlebar; repo row hover "Open in Station"; repo detail header; run menu; About row | **Bare.** The repo row even computes `repo` then does `let _ = repo`; the detail header has the selected repo and the run menu has `run.dir`, both dropped. |
 | Flow → Agent | Titlebar "Open Warp Agent"; About row | **Bare.** The selected repo/run is not passed. |
 | Notes → Station | Titlebar `notes-launch-station`; About row | **Bare.** The active note's repository (if any) is not passed. |
-| Pomodoro → Station | Titlebar `pomodoro-launch-station` | **Dead:** the tile is drawn with no `.on_click`. The mini card omits it by design. |
-| Scribe → any app | About row only; no titlebar family row | Bare sibling launches; SnapIt maps to Station's home. |
+| Pomodoro (plugin) → Station | None — it renders inside Station's own Pomodoro rail page | No separate window, titlebar, door or launch. |
+| Scribe → any app | Titlebar family row (`family_links`; Station/Agent/Notes/Flow; SnapIt is hosted) and About row | Bare sibling launches; no typed target; SnapIt maps to Station's home. |
 | SnapIt → any app | None (no UI) | Hosted by Station; Windows-only. |
 
 All About rows are generated from the kit's `AppId` table and call
@@ -87,7 +89,7 @@ All About rows are generated from the kit's `AppId` table and call
 | Agent | `--version`; any existing directory argument opens as a workspace; other args dropped | Door sends one `open-workspace` per folder. No window raise; no chat/session address. |
 | Flow | `--version`; repeatable `--repo <path>` | Instance lock refuses the launch before parsing args. **No forwarding.** |
 | Notes | `--version`; `--store`, `--repo`, `--root`, `--note` | No single instance by design; every launch opens a new window. |
-| Pomodoro | `--version`; `--start` | `focus` is forwarded and the process exits **before** `--start` is parsed, so `--start` is lost against a live instance. |
+| Pomodoro (plugin) | none — loaded in-process by Station | Not a process; no door or forwarding. |
 | Scribe | `--version`; `--background` | Custom door: `ping` for `--background`, `open` for a normal launch; no payload. |
 | SnapIt | strict `--parent`, `--dump-zones`, help/version | Named mutex; a second normal launch exits quietly. |
 
@@ -109,7 +111,7 @@ string and drops any context.
   under `~/.warp/station/assistant/`, its own harness/model/variant selection,
   an approval card for streaming permission/question events, a 150 s run cap,
   and one live wand slot plus an 8-item queue.
-- **Agent** (door protocol 3, `~/.warp/agent/ipc.{port,token}`) owns the
+- **Agent** (door protocol 4, `~/.warp/agent/ipc.{port,token}`) owns the
   harnesses and the chat UI. `new-chat` already accepts `workspace`, `prefill`,
   `auto_send` (default **false**), `harness`, `model`, `variant` and returns
   `{"tile": key}`. This is the existing hand-off primitive: a prefilled draft
@@ -140,9 +142,9 @@ string and drops any context.
   Agent harness consumer. It has a History detail with Copy/Paste/Delete, a
   CLI and its own door (protocol 1, custom envelope), and no Agent path. Its
   privacy contract forbids transcript text and keys in logs or notifications.
-- **Pomodoro** has no AI; History holds only session kind, start/end and
-  seconds. It has its own door (protocol 1: `ping`, `status`, `start`, `pause`,
-  `reset`, `skip`, `focus`).
+- **Pomodoro** is the native `plugin:pomodoro` package loaded by Station: no
+  own UI toolkit, binary, door, launch surface or history screen; its small
+  state holds the timer settings and work counts. It has no AI.
 - **SnapIt** has no window, no kit crates, no door and no screenshot capture;
   it paints layout zones and moves windows. It is out of scope for links and AI.
 - **Shared Agent client:** there is no shared client. Station has an async
@@ -192,7 +194,6 @@ pub enum Link {
     Agent(AgentLink),       // workspace(folder) | chat(directory, session, harness?)
     Flow(FlowLink),         // repo?, issue?
     Notes(NotesLink),       // store, scope (root|repo), note?
-    Pomodoro(PomodoroLink), // start | open
 }
 ```
 
@@ -208,8 +209,7 @@ callers and parsers cannot spell a flag differently.
 | Agent | existing positional folder; new `--open-chat <session> --directory <path> [--harness <id>]` | Positional folder opens/selects the workspace. `--open-chat` opens an existing harness session as a visible chat; `--harness` disambiguates when known. |
 | Flow | existing `--repo <path>`; new `--issue <path>` | Remember/select a repo; `--issue` selects that run and its Run screen. Unknown/gone run: Flow's normal named state, not a crash. |
 | Notes | existing `--store <path> --repo <name> \| --root [--note <path>]` | Unchanged. |
-| Pomodoro | existing `--start` (and bare open) | Start/resume a work session when `--start`; bare open brings the window up. |
-| Scribe, SnapIt | none in this plan | Scribe's AI entry points are in-app; SnapIt is Windows-only and has no UI. |
+| Scribe, SnapIt | none in this plan | Scribe already has the titlebar family links and its AI entry points are in-app; SnapIt is Windows-only and has no UI. |
 
 **Warm launches.** The current per-app single-instance behavior becomes part of
 the contract: a second launch parses its link, forwards it to the live
@@ -221,14 +221,13 @@ front. Cold starts apply the same link after the first scan/load.
 | Station | Parse link args before `ipc::try_forward`; add a private door `link` command. The store applies repo/tab/section after its repo list is loaded and raises the window (the existing `focus_requested` path). |
 | Agent | Extend the second-launch forwarder to parse link args: folders still use `open-workspace`; add door `focus` (raise window) and `open-chat` (open/focus an existing session). `open-workspace` also leads to focus when reached through a user link. |
 | Flow | Parse args before the instance lock; when a live door answers, send a new `open { repo?, issue? }` command (it selects the repo/run and raises the window) and exit; otherwise take the lock as today. Bump Flow's door protocol for the additive command and keep Agent's Flow client on the same revision. |
-| Pomodoro | Parse `--start` before forwarding; a live instance receives `start` (when asked) and then `focus`; bare launch `focus` as today. Existing door commands; no protocol change. |
 | Notes | Keep multi-instance: every link opens a new window with `--store` + explicit scope + optional `--note`. No forwarding. |
 | Scribe | No link target; its existing `open` forwarding is untouched. |
 
 **Where the links appear (first pass).**
 
-- **Pomodoro → Station:** wire the dead titlebar tile to Station's Pomodoro
-  section.
+- **Pomodoro:** the plugin screen is inside Station and needs no cross-app link;
+  the retired separate app's titlebar tile/`--start` target is gone.
 - **Flow → Station:** titlebar, repo row, repo detail and run menu pass the
   repo (and `--tab worktrees` where the user came from the worktrees view if
   that is the destination's natural tab; otherwise Overview).
@@ -262,8 +261,10 @@ Keep `AppId`'s public names so app call sites do not churn.
 
 ### 2. Agent hub: shared client, focus, and the hand-off primitive
 
-**Agent door additions** (currently protocol 3; all commands stay behind the
-existing token gate, ADR-0007):
+**Agent door additions** (protocol 4 today; `focus` and `open-chat` are
+**additive commands within protocol 4** — `PROTOCOL` stays 4, there is no
+protocol 5 bump; all commands stay behind the existing token gate,
+ADR-0007):
 
 - `focus` — raise/activate the Agent window. Needed because a warm hand-off or
   a link otherwise updates an off-screen window.
@@ -272,6 +273,10 @@ existing token gate, ADR-0007):
   start/attach its harness if needed, and return a typed `not-found:` when the
   session/worktree is gone. This is the first door operation that can address
   an existing chat; today `harness sessions`/`session` only see open tiles.
+- **Mixed-version behavior:** an older protocol-4 Agent without the additions
+  answers `unknown:` for `focus`/`open-chat`; the caller treats that as "no
+  raise" / "no chat jump" and continues with the protocol-4 request it already
+  sent. Do not invent a second protocol version or bump `PROTOCOL`.
 - Document, in the cross-app contracts, the existing `new-chat` fields
   (`prefill`, `auto_send:false`) as the AI hand-off primitive. Do not add a new
   "ask" verb: it already exists. Hand-offs call `new-chat` with
@@ -282,8 +287,8 @@ door client into `warpui-kit-platform::agent` (no gpui, no tokio): endpoint
 read, token handshake, request/answer routing, event queue, `new-chat`,
 `run-prompt` with `on_log`/`harness-event` callbacks and cancellation, `focus`,
 `open-chat`, and `connect_or_launch` via the registry. Flow keeps its
-step-harness logic on top of the shared client; Notes, Scribe and later Pomodoro
-use the same client. Station's async tokio client remains the one duplicate
+step-harness logic on top of the shared client; Notes and Scribe use the same
+client. Station's async tokio client remains the one duplicate
 for now because its streaming/cancel loop is richer; moving it onto the shared
 protocol helpers is a follow-up, not a prerequisite for these slices. The rule
 going forward: no new app writes its own Agent door client.
@@ -310,10 +315,10 @@ handoff(workspace = folder | "general", prompt) -> Result<tile>
   and cancels instead of drawing its own permission UI.
 - **Workspace choice:** code-context hand-offs from Station and Flow open the
   repository folder as the workspace so Agent can read the branch, `.scratch`
-  files and history. Personal-content hand-offs from Notes, Scribe and
-  Pomodoro use the built-in Tasks (`general`) workspace and carry the content
-  inside the prompt, so the notes store and Scribe data are never added to
-  Agent's sidebar or exposed as a workspace.
+  files and history. Personal-content hand-offs from Notes and Scribe use the
+  built-in Tasks (`general`) workspace and carry the content inside the
+  prompt, so the notes store and Scribe data are never added to Agent's
+  sidebar or exposed as a workspace.
 - **Prompt shape:** a short instruction naming the source app and the thing,
   then a delimited context block (workspace/repo path, subject path or URL,
   selected text or excerpt, bounded). Cap embedded text (for example 64 KiB per
@@ -337,7 +342,7 @@ handoff(workspace = folder | "general", prompt) -> Result<tile>
 | **Station** | "Ask Agent about this pull request / issue / commit / failed pipeline" from existing row/menu/palette actions; "Continue in Agent" next to a wand draft if wanted. | Repo folder as workspace, plus PR/issue/commit/pipeline identifiers, title/body, branch/diff or log excerpt; bounded. Wands, summary and auto-tags stay as they are (hidden background runs in Tasks). | Keep the wand prompts/templates in Station; no visible wand chats by default. The hand-off is for questions/continuation that need a conversation and tools. |
 | **Flow** | "Ask Agent about this run" (especially blocked/failed runs) from the run screen/menu. | Repo folder as workspace; run phase, blocked step/reason, open question, artifact paths, session ids, transcript excerpt; read-only snapshot. | "Open task worktree in Agent"; "Open recorded session in Agent" after the Agent `open-chat` + Flow session-directory pieces land. Never writes `.scratch`, answers gates, starts runs or changes the headerless engine. |
 | **Agent** | Hub: receives hand-offs, owns focus and `open-chat`; add "Open in Station" on workspaces and "Open in Flow" in the Flow sheet. | — | Save-answer-to-Notes needs a Notes create/append contract; do not smuggle it into a link. |
-| **Pomodoro** | None in the first pass. Optional later: "Review my week with Agent" from History with counts/time ranges. | Not enough task context in History today; low value relative to Notes/Scribe/Flow. | Do not make up context or move timer/history data to Station/Notes. Fix the Station link instead. |
+| **Pomodoro** (Station plugin) | None. Optional later: "Review my week with Agent" from the plugin's counts (today / last 7 days); it has no history screen or task context. | Not enough context to be useful; low value relative to Notes/Scribe/Flow. | Do not invent context or move timer data to Station/Notes; there is no separate app/link to fix. |
 | **SnapIt** | None. | — | No AI: no window, no kit, no capture. A natural-language layout builder would be a new product and is not planned. |
 
 Notes, Scribe and Flow hand-offs stay **outside** the core engines and files:
@@ -371,15 +376,16 @@ raise the right window; the known broken links are fixed.
   titlebar About → Notes through the Notes launch contract; repo "Open in
   Flow". Keep the titlebar Agent tile on Tasks and the repo launcher on the
   repo folder.
-- Agent: parse/forward new args; add door `focus` (protocol 4); titlebar and
+- Agent: parse/forward new args; add door `focus` (additive in protocol 4); titlebar and
   workspace links to Station; Flow sheet "Open in Flow" (home or selected
   repo, through Flow's new forwarding; per-run open follows Slice 4).
 - Flow: add `--issue` parse/apply, new door `open { repo?, issue? }` (protocol
   bump) and arg parsing before the instance lock; forward a second launch to
   the live door; titlebar/repo/detail/run links to Station and Agent carry the
   repo; focus.
-- Pomodoro: clickable Station tile → Station Pomodoro section; forward
-  `--start` + `focus` against a live instance.
+- Pomodoro: none — since 2026-12-27 it is a Station-hosted native plugin; the
+  former titlebar tile and `--start` forwarding belong to the retired separate
+  app.
 - Notes: titlebar Station carries the active note's repo when known; About
   links use the shared link.
 - Docs: cross-app contracts (links, argv, forwarding/focus, Notes
@@ -389,8 +395,8 @@ raise the right window; the known broken links are fixed.
 Tests: kit argv/target round-trip and app-identity-table consistency; pure
 link-target builders for each titlebar/row menu; Station link parse/apply and
 door forwarding; Agent `focus` + folder forwarding; Flow arg parsing before
-lock and `open` command; Pomodoro `--start` forwarding and titlebar tile click;
-Notes Station target; Station About→Notes using store+root.
+lock and `open` command; Notes Station target; Station About→Notes using
+store+root.
 
 ### Slice 2 — Agent hub foundations
 
@@ -402,10 +408,10 @@ when its directory is known.
 - Extract/reuse the sync Agent client in `warpui-kit-platform::agent`; Flow
   switches its step harness onto it; add `connect_or_launch`, `new_chat`,
   `run_prompt` (callbacks/cancel), `focus`, `open_chat`, typed errors.
-- Agent: door `focus` (protocol 4, landed in Slice 1) and `open-chat` (the
-  next protocol if released separately; single bump if both land in one
-  window); cross-app docs; tests for prefill/no-send, reusing an untouched
-  draft, focus, open-chat not-found.
+- Agent: door `focus` (additive in protocol 4, landed in Slice 1) and
+  `open-chat` (also additive in protocol 4; no protocol 5 bump); cross-app
+  docs; tests for prefill/no-send, reusing an untouched draft, focus, open-chat
+  not-found.
 - Hand-off helper in the kit with prompt context-block formatting and caps;
   unit tests against a mock door (no real process).
 - Flow: record the session's working directory (and the harness already in
@@ -469,10 +475,10 @@ Only after Slices 1–4 are used:
   separate decision.
 - Shared AI defaults/prompt-template management across apps (only if usage
   shows a need; today inherit Agent defaults and keep Station's templates).
-- Pomodoro weekly review hand-off (only if History gains task context worth
-  sending; otherwise skip).
-- Scribe titlebar family-row parity, extra titlebar tiles, or an OS/browser
-  link scheme: separate decisions, not assumed.
+- Pomodoro plugin weekly review hand-off (only if its counts ever give task
+  context worth sending; otherwise skip — it has no History screen today).
+- Extra titlebar tiles, or an OS/browser link scheme: separate decisions, not
+  assumed (the Scribe family row already exists).
 
 ## Contracts, docs and release
 
@@ -481,11 +487,11 @@ Only after Slices 1–4 are used:
   `README.md#cross-app-contracts` and the relevant app `AGENTS.md` files.
   Update Station's README wand claim and Notes/Scribe policy docs in the same
   change window as the behavior.
-- **Door contracts:** Agent protocol increment for `focus` in Slice 1 and
-  `open-chat` in Slice 2 (one bump if released together; documented `new-chat`
-  fields); Flow protocol increment for `open`; Station's
-  private single-instance door gains `link`; Pomodoro keeps protocol 1 (existing
-  commands only). Door token/auth stays the only gate (ADR-0007).
+- **Door contracts:** Agent door additions `focus` (Slice 1) and `open-chat`
+  (Slice 2) are additive within protocol 4 — no protocol 5 bump; documented
+  `new-chat` fields; Flow protocol increment for `open`; Station's private
+  single-instance door gains `link`; the Pomodoro plugin has no door. Door
+  token/auth stays the only gate (ADR-0007).
 - **ADRs:** if the owner approves the recommended directions, record one
   family ADR for the typed-argv link contract (next free family number is
   0026) and one for the hand-off route/defaults (0027), in `docs/adr/`.
@@ -496,9 +502,10 @@ Only after Slices 1–4 are used:
   when they take the new API; `suite.toml` moves the pins together. Door
   protocol changes require both sides in the same change window. Mixed-version
   behavior: an old destination ignores unknown link flags and opens its home;
-  an old Agent ignores `focus` and opens the chat without raising the window;
-  an old Flow refuses forwarding. Document this as best-effort until the suite
-  pin catches up.
+  an older protocol-4 Agent without the additions answers `unknown:` for
+  `focus`/`open-chat`, so the caller sends the rest of the request and treats
+  the missing command as no raise / no chat jump; an old Flow refuses
+  forwarding. Document this as best-effort until the suite pin catches up.
 - **No new per-user files** in this plan, and no store/schema migration. The
   only possible settings addition is an additive Scribe first-use consent flag
   in its existing settings file if the owner asks for persisted consent;
@@ -538,7 +545,8 @@ Only after Slices 1–4 are used:
   argue for small caps. Bound each embedded context (~64 KiB), name the full
   path for repo workspaces, and truncate visibly.
 - **Warm-launch edge cases:** focus on Wayland may be compositor-mediated. Use
-  `window.activate_window()` from the app (Station/Pomodoro prove the pattern);
+  `window.activate_window()` from the app (Station proves the pattern; the
+  Pomodoro plugin has no window);
   a failed raise still leaves the destination's state changed. Do not loop or
   spawn duplicate windows.
 - **Mixed-version suite:** standalone app releases can lag the kit. Unknown
@@ -591,8 +599,8 @@ noted.
    wants links only.)
 8. **Titlebar consistency:** Station gets a Flow tile in addition to the
    repo-menu "Open in Flow"? (**Recommended: start with the repo menu/palette**,
-   add a tile only if discoverability is weak. Scribe's missing family row is
-   not part of this plan.)
+   add a tile only if discoverability is weak. Scribe's titlebar family row
+   already exists.)
 
 Delete this plan when the last slice lands; fold the surviving link and
 hand-off rules into `README.md#cross-app-contracts` and the app `AGENTS.md`

@@ -1,12 +1,14 @@
 # UI consistency sweep
 
-Status: safe visual fixes and the owner-approved behaviour/design follow-up are
-applied. The owner selected every remaining group on 2026-12-22.
+Status: **completed — historical record.** Safe visual fixes and the
+owner-approved behaviour/design follow-up are applied. The owner selected every
+remaining group on 2026-12-22.
 
-Scope: shared `warpui-kit-*` crates and the GPUI apps (Station, Agent, Notes,
-Flow, Pomodoro, Scribe). SnapIt is Windows-only and links no kit crate; its
-overlay palette is user-configurable, so it was left out of the shared-token
-pass.
+Scope: shared `warpui-kit-*` crates and the five windowed GPUI apps (Station,
+Agent, Notes, Flow, Scribe) plus the Station-hosted `plugin:pomodoro` native
+plugin screen. SnapIt is Windows-only and links no kit crate; its overlay
+palette is user-configurable, so it was left out of the shared-token pass.
+Pomodoro is not a separate windowed app since 2026-12-27 (see `README.md`).
 
 ## Method
 
@@ -67,18 +69,24 @@ then split into safe visual corrections and owner decisions.
   icon steps; the settings head is 16/2; the select and notice controls use the
   family hover and hit target; the titlebar icons match the 34×32 sibling size;
   the empty card is 8px.
-- **Pomodoro:** the sound field is 36 high; history session rows are 8px cards;
-  both ring tracks use `well()`.
+- **Pomodoro (historical):** the retired separate app's screen had a 36-high
+  sound field, 8px history session rows and `well()` ring tracks. Since
+  2026-12-27 it is the Station-hosted native `plugin:pomodoro`: its screen
+  (`apps/warp-station/plugins/pomodoro/src/screen.rs`) has no ring, history
+  screen, custom sound control or separate window, and renders through
+  Station's generic native plugin screen. The old UI fixes are not claims
+  about the plugin.
 - **Scribe:** overlay cards are 10px, onboarding cards 8px, and the titlebar/rail
   glyphs are the family 1.9-stroke set embedded locally.
 
 ## Verification
 
 - `cargo fmt --all --check`
-- `cargo check` on the four touched kits and six apps
-- `cargo test` on the four kits and six apps
+- `cargo check` on the four touched kits and the five windowed apps (plus the
+  Station-hosted `plugins/pomodoro` crate)
+- `cargo test` on the four kits and the five apps (plus the Pomodoro plugin)
 - `cargo clippy --all-targets` with `-D warnings` on the four kits
-- `cargo clippy --no-deps --all-targets` with `-D warnings` on the six apps
+- `cargo clippy --no-deps --all-targets` with `-D warnings` on the five apps
 - `python3 scripts/meta/check-icons.py`
 - `python3 scripts/meta/check-ui.py`
 
@@ -109,20 +117,23 @@ then split into safe visual corrections and owner decisions.
    radius; bubbles and offer cards use the 8px card radius. The `panel()` stage
    over `surface()` tiles is documented as an intentional inversion because the
    tile is the base card and its inner cards use `panel()`/`raised()`.
-6. **Scribe titlebar.** Scribe now carries the family links for Station, Agent,
-   Notes, Flow and Pomodoro.
+6. **Scribe titlebar.** Scribe now carries the family row with the four other
+   windowed siblings: Station, Agent, Notes and Flow (SnapIt is hosted and
+   Pomodoro is a Station plugin, so neither is a titlebar destination).
 7. **Compact tier.** The design system documents a 26px compact icon verb
-   (`icon_small` 16) for Pomodoro's stepper/mini controls, Notes' list heads and
-   Station's diff header; dense row/tab verbs remain 22–24px with `icon_tiny`.
+   (`icon_small` 16) for the former Pomodoro app's stepper/mini controls (the
+   native plugin has no such screen), Notes' list heads and Station's diff
+   header; dense row/tab verbs remain 22–24px with `icon_tiny`.
 
 ## Second pass
 
 - **Shared family row.** `shell::family_links(current, show_tooltips)` and
   `shell::family_links_with` now draw every windowed sibling in suite order,
-  minus the current app and hosted SnapIt. All six windowed apps use the row;
-  Station keeps its Agent/Notes gates and store-backed launch paths through the
-  `_with` form. Notes drops its wordmark only while repository-scoped so the
-  scope chip, up verb and family row fit the 1180 window.
+  minus the current app and hosted SnapIt. All five windowed apps (Station,
+  Agent, Notes, Flow, Scribe) use the row; Station keeps its Agent/Notes gates
+  and store-backed launch paths through the `_with` form. Notes drops its
+  wordmark only while repository-scoped so the scope chip, up verb and family
+  row fit the 1180 window.
 - **Remaining Station findings:** Settings/Tools buttons and page heads,
   Formatters segmented control, tool card edges/captions, Clipboard password
   clear, PR preview geometry, issue loading state, Pipelines focus divider,
@@ -133,8 +144,9 @@ then split into safe visual corrections and owner decisions.
   `font_name`, settings subheads, padded gutter/attachment/state controls.
 - **Remaining Notes findings:** disabled AI row matches the kit disabled shape;
   format-bar icons and labels share one hover treatment.
-- **Remaining Flow/Pomodoro findings:** status group 30px/44px header, rail
-  verb 26px, Pomodoro cycle dots 8/6 on `line_strong`.
+- **Remaining Flow findings:** status group 30px/44px header, rail verb 26px.
+  The former Pomodoro cycle-dot finding does not apply to the native plugin
+  (no cycle dots or ring).
 - **Regression check.** `scripts/meta/check-ui.py` scans the kit sources and,
   when app checkouts are linked, every app source for off-grid radii, literal
   text sizes, raw colours, the shared menu/diff/dialog/picker invariants, the
