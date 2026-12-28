@@ -1284,38 +1284,151 @@ fn autostart_target(executable: &Path) -> Option<&Path> {
 /// their autostart setting; this only clears the dangling value left behind
 /// when the installed executable disappears (for example Warp Scribe's
 /// `WarpScribe` value).
+#[cfg(windows)]
 fn remove_autostart_values(executable: &Path) {
     let Some(target) = autostart_target(executable) else {
         return;
     };
-    if !cfg!(windows) {
-        return;
-    }
-    let script = "\
-$key = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; \
-if (Test-Path $key) { \
-  $target = $env:WARP_SUITE_TARGET.ToLowerInvariant(); \
-  $props = (Get-ItemProperty -Path $key).PSObject.Properties | \
-    Where-Object { $_.Name -notlike 'PS*' -and ([string]$_.Value).ToLowerInvariant().Contains($target) }; \
-  foreach ($prop in $props) { \
-    Remove-ItemProperty -Path $key -Name $prop.Name -ErrorAction SilentlyContinue \
-  } \
-}";
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("WARP_SUITE_TARGET", target)
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!(
-            "warning: could not clear autostart entries for {} ({status})",
+    if let Err(error) = clear_autostart_values(target) {
+        eprintln!(
+            "warning: could not clear autostart entries for {} ({error:#})",
             target.display()
-        ),
-        Err(error) => eprintln!(
-            "warning: could not clear autostart entries for {} ({error})",
-            target.display()
-        ),
+        );
     }
+}
+
+#[cfg(not(windows))]
+fn remove_autostart_values(_executable: &Path) {}
+
+#[cfg(windows)]
+fn clear_autostart_values(target: &Path) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated and `key` receives the opened handle.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND {
+        return Ok(());
+    }
+    if opened != ERROR_SUCCESS {
+        bail!("open HKCU Run key failed (error {})", opened.0);
+    }
+
+    let needle = target.to_string_lossy().to_lowercase();
+    let result = (|| -> anyhow::Result<()> {
+        let mut index = 0u32;
+        loop {
+            let mut name = vec![0u16; 16_384];
+            let mut name_len = name.len() as u32;
+            // SAFETY: `key` is open and `name` is writable for `name_len`
+            // UTF-16 code units.
+            let enumerated = unsafe {
+                RegEnumValueW(
+                    key,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if enumerated == ERROR_NO_MORE_ITEMS {
+                return Ok(());
+            }
+            if enumerated != ERROR_SUCCESS {
+                bail!("enumerate HKCU Run values failed (error {})", enumerated.0);
+            }
+            name.truncate(name_len as usize);
+            name.push(0);
+
+            let mut value_type = REG_VALUE_TYPE(0);
+            let mut data_len = 0u32;
+            // SAFETY: `name` is NUL-terminated and the output pointers are
+            // valid for this call; a null data pointer asks for the size only.
+            let sized = unsafe {
+                RegQueryValueExW(
+                    key,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut value_type),
+                    None,
+                    Some(&mut data_len),
+                )
+            };
+            if sized != ERROR_SUCCESS || data_len == 0 {
+                index += 1;
+                continue;
+            }
+            let mut data = vec![0u8; data_len as usize];
+            let mut read_len = data_len;
+            // SAFETY: `data` has `read_len` writable bytes and `name` is
+            // NUL-terminated.
+            let read = unsafe {
+                RegQueryValueExW(
+                    key,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut value_type),
+                    Some(data.as_mut_ptr()),
+                    Some(&mut read_len),
+                )
+            };
+            if read != ERROR_SUCCESS {
+                index += 1;
+                continue;
+            }
+            let matches = if value_type == REG_SZ || value_type == REG_EXPAND_SZ {
+                let (pairs, _) = data[..read_len as usize].as_chunks::<2>();
+                let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+                String::from_utf16_lossy(&units)
+                    .trim_end_matches('\0')
+                    .to_lowercase()
+                    .contains(&needle)
+            } else {
+                false
+            };
+            if matches {
+                // SAFETY: `name` is NUL-terminated and `key` has KEY_SET_VALUE.
+                let deleted = unsafe { RegDeleteValueW(key, PCWSTR(name.as_ptr())) };
+                if deleted != ERROR_SUCCESS {
+                    eprintln!(
+                        "warning: could not remove autostart value `{}` (error {})",
+                        String::from_utf16_lossy(&name[..name.len().saturating_sub(1)]),
+                        deleted.0
+                    );
+                    index += 1;
+                }
+                // On success the next value shifts into this index; retry it.
+            } else {
+                index += 1;
+            }
+        }
+    })();
+    // SAFETY: closes the key opened above.
+    let _ = unsafe { RegCloseKey(key) };
+    result
 }
 
 /// Remove one managed app and its recorded files. A registry entry is removed

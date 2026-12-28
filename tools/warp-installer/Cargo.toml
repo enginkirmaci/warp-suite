@@ -27,7 +27,7 @@ warpui-kit-platform = { path = "../../kits/warpui-kit-platform", default-feature
 # Native Windows Start Menu shortcuts through COM (IShellLinkW/IPersistFile),
 # so installing never depends on PowerShell being allowed on the machine.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -161,7 +161,8 @@ On Windows, installing an app creates its Start Menu shortcut natively through
 the Windows shell COM interfaces (no PowerShell is spawned) and records it in
 the installed files so uninstall removes it. Pass `--no-shortcut` to `install`
 (local or bundle), `update` or `packages on` to skip creating shortcuts for
-that run.
+that run. Running-process detection and HKCU Run autostart cleanup also use
+native Windows APIs, so no installer command spawns PowerShell.
 
 ## Packages
 

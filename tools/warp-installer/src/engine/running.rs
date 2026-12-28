@@ -280,51 +280,87 @@ fn signal(pid: u32, signal: i32) {
 
 #[cfg(windows)]
 fn list_processes() -> Vec<RunningProcess> {
-    let script = "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } | \
-                  ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }";
-    let mut command = std::process::Command::new("powershell");
-    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    hide_console(&mut command);
-    let output = match command.output() {
-        Ok(output) => output,
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut processes = Vec::new();
+    // SAFETY: the snapshot call returns an owned process handle or an error;
+    // the handle is closed before returning.
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(snapshot) => snapshot,
         Err(error) => {
-            eprintln!("warning: could not list running processes: {error}");
-            return Vec::new();
+            eprintln!("warning: could not snapshot running processes: {error}");
+            return processes;
         }
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        eprintln!(
-            "warning: could not list running processes: {}",
-            stderr.trim()
-        );
-        return Vec::new();
-    }
-    let mut processes = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((pid, path)) = line.trim().split_once('|') else {
-            continue;
-        };
-        let Ok(pid) = pid.trim().parse::<u32>() else {
-            continue;
-        };
-        let executable = PathBuf::from(path.trim());
-        let Some(name) = executable
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-        else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `snapshot` is a valid handle and `entry.dwSize` is initialized.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let pid = entry.th32ProcessID;
+        if pid != 0
+            && let Some(executable) = process_image_path(pid)
+            && let Some(name) = executable
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .filter(|name| !name.is_empty())
+        {
+            processes.push(RunningProcess {
+                pid,
+                name,
+                executable,
+            });
         }
-        processes.push(RunningProcess {
-            pid,
-            name,
-            executable,
-        });
+        // SAFETY: `snapshot` is a valid handle and `entry` was filled in.
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
+    // SAFETY: `snapshot` came from `CreateToolhelp32Snapshot` above.
+    let _ = unsafe { CloseHandle(snapshot) };
     processes
+}
+
+/// The full image path for `pid`, or `None` when it exited or is protected.
+#[cfg(windows)]
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    // SAFETY: `OpenProcess` returns an owned handle or an error; the handle is
+    // closed before returning.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the handle is valid for this call and `buffer` can hold
+    // `length` UTF-16 code units.
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { CloseHandle(process) };
+    queried.ok()?;
+    let length = length as usize;
+    if length == 0 || length > buffer.len() {
+        return None;
+    }
+    buffer.truncate(length);
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
 }
 
 #[cfg(windows)]
