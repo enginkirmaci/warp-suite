@@ -266,6 +266,8 @@ pub(crate) fn menu_row_inner(
 /// to an action it can resolve a keybinding for. A menu that runs its rows
 /// through `on_click` (the read-only text menu, a host's own rows) gets the
 /// same column from this instead, with the shortcut the host actually binds.
+/// Padding and height stay on the menu's own item wrapper so the label lines
+/// up with standard `PopupMenuItem` rows in the same menu.
 pub fn popup_menu_item(
     label: impl Into<SharedString>,
     keys: Option<SharedString>,
@@ -284,15 +286,22 @@ pub fn popup_menu_item(
             .items_center()
             .justify_between()
             .gap_3()
-            .h(px(shell::scaled(32.)))
-            .px_3()
             .text_size(px(fonts::font_control()))
             .font_weight(FontWeight::MEDIUM)
             // An `ElementItem` carries no accessible name of its own, so the
             // row names itself: the screen reader still reads one menuitem.
             .role(Role::MenuItem)
             .aria_label(label.clone())
-            .child(div().min_w_0().truncate().child(label.clone()));
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .debug_selector({
+                        let label = label.clone();
+                        move || format!("menu-label-{label}")
+                    })
+                    .child(label.clone()),
+            );
         if let Some(keys) = keys.clone() {
             row = row.child(menu_keycap(keys));
         }
