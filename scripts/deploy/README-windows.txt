@@ -38,7 +38,8 @@ It installs for the current user under
   %LOCALAPPDATA%\Programs\warp-suite
 
 and adds a "warp-suite" folder to the Start Menu with one shortcut per GUI
-app, including Warp Scribe (which uses warp-scribe.exe, not the CLI). It also
+app, including Warp Scribe (which uses warp-scribe.exe, not the CLI). Pass
+--no-shortcut to the install command to skip creating shortcuts. It also
 installs warp-installer.exe (and the compatibility `warp-suite.exe`) in that
 folder and registers the installed apps in
 %USERPROFILE%\.warp\apps.json. The installed file list is kept in

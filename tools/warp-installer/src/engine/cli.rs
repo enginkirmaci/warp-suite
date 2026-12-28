@@ -57,16 +57,19 @@ Publish
         --local publishes the payloads that local builds already produced under dist/
 
 Install
-  install [--bundle DIR] [--yes]
+  install [--bundle DIR] [--no-shortcut] [--yes]
         install an extracted combined suite bundle for the current user
-  install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run] [--yes]
+  install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run] [--no-shortcut] [--yes]
         install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
-  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run] [--yes]
+  update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run] [--no-shortcut] [--yes]
         fetch only artifacts whose digest differs from the installed state and install them;
         channel plugin packages update too unless --app selects apps only; packages the
         channel retired are removed when they came from that channel
   uninstall [--app NAME]... | --all | --bundle [--yes]
         remove channel- or locally-installed apps and their recorded files
+
+  On Windows, installing an app creates its Start Menu shortcut. Pass
+  --no-shortcut to install, update or packages on to skip creating shortcuts.
 
   install, update and uninstall check for running suite apps and their CLI
   companions before replacing or removing files. They list them and ask before
@@ -80,7 +83,7 @@ Inspect
   packages list [--installed|--available] [--kind app|plugin] [--channel NAME]
         list installed and available app and plugin packages from channels,
         suite bundles, local builds and recorded local plugins
-  packages on <package-id> [--source channel|suite|local-build|local-plugin] [--channel NAME] [--dry-run] [--yes]
+  packages on <package-id> [--source channel|suite|local-build|local-plugin] [--channel NAME] [--dry-run] [--no-shortcut] [--yes]
         install an app or plugin package and its missing dependencies from a known source;
         --dry-run prints the resolved plan without changing anything
   packages off <package-id> [--dry-run] [--yes]
@@ -864,6 +867,7 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
     let mut only_missing = false;
     let mut adopt = false;
     let mut dry_run = false;
+    let mut no_shortcut = false;
     let mut yes = false;
     let mut index = 0;
     while index < args.len() {
@@ -873,6 +877,7 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
             "--only-missing" => only_missing = true,
             "--adopt" => adopt = true,
             "--dry-run" => dry_run = true,
+            "--no-shortcut" => no_shortcut = true,
             "--yes" | "-y" => yes = true,
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -904,6 +909,7 @@ fn update_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> {
             only_missing,
             adopt,
             dry_run,
+            no_shortcut,
         },
         &context,
         &mut close,
@@ -1038,6 +1044,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     let mut dry_run = false;
     let mut build_local = false;
     let mut allow_dirty = false;
+    let mut no_shortcut = false;
     let mut yes = false;
     let mut index = 0;
     while index < args.len() {
@@ -1051,6 +1058,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             "--dry-run" => dry_run = true,
             "--build" => build_local = true,
             "--allow-dirty" => allow_dirty = true,
+            "--no-shortcut" => no_shortcut = true,
             "--yes" | "-y" => yes = true,
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -1066,6 +1074,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     } else {
         ClosePrompt::Ask(&mut ask)
     };
+    let install_options = install::InstallOptions { no_shortcut };
     if local {
         if bundle.is_some() {
             bail!("pick --bundle or --local, not both");
@@ -1095,6 +1104,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             registry_path,
             &install::InstallRoots::from_env(),
             &install::state_file(),
+            &install_options,
             &mut close,
         )?;
         println!(
@@ -1135,6 +1145,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         registry_path,
         &packages,
         &install::bundle_state_file(),
+        &install_options,
         &mut close,
     )?;
     let plugins = state
@@ -1249,6 +1260,7 @@ fn packages_on(rest: &[String], registry_path: &Path) -> anyhow::Result<()> {
     let mut source = None;
     let mut channel = None;
     let mut dry_run = false;
+    let mut no_shortcut = false;
     let mut yes = false;
     let mut index = 0;
     while index < rest.len() {
@@ -1264,6 +1276,7 @@ fn packages_on(rest: &[String], registry_path: &Path) -> anyhow::Result<()> {
             }
             "--channel" => channel = Some(value(rest, &mut index, "--channel")?.to_string()),
             "--dry-run" => dry_run = true,
+            "--no-shortcut" => no_shortcut = true,
             "--yes" | "-y" => yes = true,
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -1295,6 +1308,7 @@ fn packages_on(rest: &[String], registry_path: &Path) -> anyhow::Result<()> {
             source,
             channel,
             dry_run,
+            no_shortcut,
         },
         registry_path,
         &mut close,

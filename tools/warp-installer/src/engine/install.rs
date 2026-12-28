@@ -347,6 +347,13 @@ pub struct PayloadInfo<'a> {
     pub channel: &'a str,
 }
 
+/// Per-install choices shared by the archive, local and bundle install paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallOptions {
+    /// Skip creating Windows Start Menu shortcuts for installed apps.
+    pub no_shortcut: bool,
+}
+
 /// Install one verified payload. With `previous`, files the old version owned
 /// but the new one does not are removed; the replace itself is stage-then-swap
 /// on the per-app Windows directory and a recorded copy on Linux.
@@ -356,8 +363,17 @@ pub fn install_archive(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
 ) -> anyhow::Result<InstalledApp> {
-    install_archive_with(archive, info, previous, registry_path, roots, false)
+    install_archive_with(
+        archive,
+        info,
+        previous,
+        registry_path,
+        roots,
+        options,
+        false,
+    )
 }
 
 /// Install a fresh package payload for `packages on`; a failed install removes
@@ -368,8 +384,9 @@ pub(super) fn install_archive_fresh(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
 ) -> anyhow::Result<InstalledApp> {
-    install_archive_with(archive, info, previous, registry_path, roots, true)
+    install_archive_with(archive, info, previous, registry_path, roots, options, true)
 }
 
 fn install_archive_with(
@@ -378,6 +395,7 @@ fn install_archive_with(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
     cleanup_on_failure: bool,
 ) -> anyhow::Result<InstalledApp> {
     let tmp = tempfile::tempdir().context("create payload staging directory")?;
@@ -394,6 +412,7 @@ fn install_archive_with(
         previous,
         registry_path,
         roots,
+        options,
         cleanup_on_failure,
     )
 }
@@ -406,8 +425,17 @@ pub(super) fn install_payload_dir(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
 ) -> anyhow::Result<InstalledApp> {
-    install_payload_dir_with(payload, info, previous, registry_path, roots, false)
+    install_payload_dir_with(
+        payload,
+        info,
+        previous,
+        registry_path,
+        roots,
+        options,
+        false,
+    )
 }
 
 /// Install a fresh local payload for `packages on`; a failed install removes
@@ -418,8 +446,9 @@ pub(super) fn install_payload_dir_fresh(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
 ) -> anyhow::Result<InstalledApp> {
-    install_payload_dir_with(payload, info, previous, registry_path, roots, true)
+    install_payload_dir_with(payload, info, previous, registry_path, roots, options, true)
 }
 
 fn install_payload_dir_with(
@@ -428,6 +457,7 @@ fn install_payload_dir_with(
     previous: Option<&InstalledApp>,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
     cleanup_on_failure: bool,
 ) -> anyhow::Result<InstalledApp> {
     for bin in info.bins {
@@ -441,7 +471,14 @@ fn install_payload_dir_with(
         }
     }
     let (executable, files) = if info.platform == "windows-x64" {
-        install_windows(payload, info, roots, registry_path, cleanup_on_failure)?
+        install_windows(
+            payload,
+            info,
+            roots,
+            registry_path,
+            options,
+            cleanup_on_failure,
+        )?
     } else if info.platform == "linux-x64" {
         install_linux(payload, info, roots, registry_path, cleanup_on_failure)?
     } else {
@@ -581,6 +618,13 @@ struct KnownLocalPayload {
 ///
 /// Running suite apps and their CLI companions are closed (after asking,
 /// unless `close` already approves) before any file is replaced.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the local install path carries the suite root, selection, dry-run \
+              switch, registry and state paths, install roots, options and close \
+              prompt; grouping them into a struct would only move the positional \
+              list to every caller"
+)]
 pub fn install_local(
     root: &Path,
     apps: &[String],
@@ -588,6 +632,7 @@ pub fn install_local(
     registry_path: &Path,
     roots: &InstallRoots,
     state_path: &Path,
+    options: &InstallOptions,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<LocalInstallSummary> {
     let suite = Suite::load(root)?;
@@ -795,6 +840,7 @@ pub fn install_local(
             step.previous.as_ref(),
             registry_path,
             roots,
+            options,
         )
         .with_context(|| {
             format!(
@@ -861,6 +907,7 @@ fn install_windows(
     info: &PayloadInfo<'_>,
     roots: &InstallRoots,
     registry_path: &Path,
+    options: &InstallOptions,
     cleanup_on_failure: bool,
 ) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     if info.gui_bin.is_empty() {
@@ -928,7 +975,9 @@ fn install_windows(
             bail!("installed payload has no {}", executable.display());
         }
         registry_set(registry_path, info.app_id, &executable)?;
-        if let Some(shortcut) = create_start_menu_shortcut(info, &executable, &roots.appdata) {
+        if let Some(shortcut) =
+            create_start_menu_shortcut(info, &executable, &roots.appdata, options)
+        {
             files.push(shortcut);
         }
         Ok((executable, files))
@@ -1085,8 +1134,9 @@ fn create_start_menu_shortcut(
     info: &PayloadInfo<'_>,
     executable: &Path,
     appdata: &Path,
+    options: &InstallOptions,
 ) -> Option<PathBuf> {
-    create_shortcut(info.display_name, executable, appdata)
+    create_shortcut(info.display_name, executable, appdata, options)
 }
 
 fn shortcut_link(display_name: &str, appdata: &Path) -> Option<PathBuf> {
@@ -1102,7 +1152,15 @@ fn shortcut_link(display_name: &str, appdata: &Path) -> Option<PathBuf> {
     Some(menu.join(format!("{display_name}.lnk")))
 }
 
-fn create_shortcut(display_name: &str, executable: &Path, appdata: &Path) -> Option<PathBuf> {
+fn create_shortcut(
+    display_name: &str,
+    executable: &Path,
+    appdata: &Path,
+    options: &InstallOptions,
+) -> Option<PathBuf> {
+    if options.no_shortcut {
+        return None;
+    }
     let link = shortcut_link(display_name, appdata)?;
     if let Some(parent) = link.parent()
         && fs::create_dir_all(parent).is_err()
@@ -1366,6 +1424,7 @@ pub fn install_bundle(
     registry_path: &Path,
     packages: &PackageRegistry,
     state_path: &Path,
+    options: &InstallOptions,
     close: &mut ClosePrompt<'_>,
 ) -> anyhow::Result<BundleInstallState> {
     let kind = detect_bundle(bundle)?;
@@ -1461,7 +1520,7 @@ pub fn install_bundle(
             install_linux_bundle(bundle, roots, registry_path)?,
             BTreeMap::new(),
         ),
-        BundleKind::Windows => install_windows_bundle(bundle, roots, registry_path)?,
+        BundleKind::Windows => install_windows_bundle(bundle, roots, registry_path, options)?,
     };
     if index.is_some() {
         state.bundle = Some(source.clone());
@@ -1788,15 +1847,18 @@ fn validate_bundle_plugin_package(
     Ok(())
 }
 
-/// The package files a bundle install-created record owns, including Windows
-/// Start Menu shortcuts created for the same executable.
+/// The package files a bundle install-created record owns. The index files are
+/// always present; `shortcuts` adds the Windows Start Menu links an install may
+/// create for the same executable (`--no-shortcut` installs carry none).
 pub(super) fn expected_bundle_record_files(
     plan: &PlannedBundlePackage,
     state: &BundleInstallState,
     roots: &InstallRoots,
+    shortcuts: bool,
 ) -> Vec<PathBuf> {
     let mut files = plan.files.clone();
-    if plan.package.kind == PackageKind::App
+    if shortcuts
+        && plan.package.kind == PackageKind::App
         && let Some(executable) = &plan.executable
     {
         for (app, installed) in &state.apps {
@@ -1821,6 +1883,7 @@ pub(super) fn install_bundle_package(
     state: &mut BundleInstallState,
     registry_path: &Path,
     roots: &InstallRoots,
+    options: &InstallOptions,
 ) -> anyhow::Result<PackageRecord> {
     for (relative, source, destination) in &plan.placements {
         match platform {
@@ -1876,8 +1939,12 @@ pub(super) fn install_bundle_package(
                 registry_set(registry_path, &key, executable)?;
             }
             if platform == "windows-x64"
-                && let Some(link) =
-                    create_shortcut(&bundle_display_name(&key), executable, &roots.appdata)
+                && let Some(link) = create_shortcut(
+                    &bundle_display_name(&key),
+                    executable,
+                    &roots.appdata,
+                    options,
+                )
             {
                 if !state.files.contains(&link) {
                     state.files.push(link.clone());
@@ -2274,6 +2341,7 @@ fn install_windows_bundle(
     bundle: &Path,
     roots: &InstallRoots,
     registry_path: &Path,
+    options: &InstallOptions,
 ) -> anyhow::Result<(BundleInstallState, BTreeMap<String, PathBuf>)> {
     let source_helper = ["warp-installer.exe", "warp-suite.exe"]
         .into_iter()
@@ -2327,9 +2395,12 @@ fn install_windows_bundle(
     register_at(registry_path, &scanned, false)?;
     let mut shortcuts = BTreeMap::new();
     for (app, executable) in &apps {
-        if let Some(shortcut) =
-            create_shortcut(&bundle_display_name(app), executable, &roots.appdata)
-        {
+        if let Some(shortcut) = create_shortcut(
+            &bundle_display_name(app),
+            executable,
+            &roots.appdata,
+            options,
+        ) {
             shortcuts.insert(app.clone(), shortcut.clone());
             files.insert(shortcut);
         }
@@ -2647,8 +2718,15 @@ mod tests {
             station_plugins: tmp.path().join("station-plugins"),
         };
         let registry_path = tmp.path().join("apps.json");
-        let installed =
-            install_archive(&archive, &info(&bins), None, &registry_path, &roots).expect("install");
+        let installed = install_archive(
+            &archive,
+            &info(&bins),
+            None,
+            &registry_path,
+            &roots,
+            &InstallOptions::default(),
+        )
+        .expect("install");
         assert!(installed.executable.is_file());
         assert_eq!(installed.mode, "installed");
         assert!(roots.data_root.join("applications/demo.desktop").is_file());
@@ -2731,6 +2809,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("install local");
@@ -2798,6 +2877,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("install local payload");
@@ -2822,6 +2902,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("repeat local install");
@@ -2838,6 +2919,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("changed local install");
@@ -2881,8 +2963,15 @@ mod tests {
             display_name: "Warp Demo",
             channel: "test",
         };
-        let installed = install_archive(&first_zip, &first_info, None, &registry_path, &roots)
-            .expect("install");
+        let installed = install_archive(
+            &first_zip,
+            &first_info,
+            None,
+            &registry_path,
+            &roots,
+            &InstallOptions::default(),
+        )
+        .expect("install");
         let app_dir = roots.windows_prefix.join("warp-demo");
         assert_eq!(installed.executable, app_dir.join("demo.exe"));
         assert_eq!(
@@ -2912,6 +3001,7 @@ mod tests {
             Some(&installed),
             &registry_path,
             &roots,
+            &InstallOptions::default(),
         )
         .expect("update");
         assert_eq!(
@@ -2932,6 +3022,58 @@ mod tests {
                 .apps
                 .contains_key("warp-demo")
         );
+    }
+
+    #[test]
+    fn no_shortcut_install_does_not_record_a_start_menu_shortcut() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let payload = tmp.path().join("payload");
+        fs::create_dir_all(payload.join("settings")).expect("mkdir");
+        fs::write(payload.join("demo.exe"), "version one").expect("write");
+        fs::write(payload.join("settings/seed"), "seed").expect("write");
+        let archive = tmp.path().join("demo-0.1.0-windows-x64.zip");
+        package::create_zip(&payload, &archive).expect("zip");
+
+        let roots = InstallRoots {
+            windows_prefix: tmp.path().join("prefix"),
+            bin_root: tmp.path().join("bin"),
+            data_root: tmp.path().join("share-root"),
+            appdata: tmp.path().join("appdata"),
+            station_plugins: tmp.path().join("station-plugins"),
+        };
+        let registry_path = tmp.path().join("registry/apps.json");
+        let bins = vec!["demo.exe".to_string()];
+        let info = PayloadInfo {
+            app_id: "warp-demo",
+            platform: "windows-x64",
+            version: "0.1.0",
+            commit: "abc",
+            digest: "sha256:01",
+            format: "zip",
+            bins: &bins,
+            gui_bin: "demo.exe",
+            display_name: "Warp Demo",
+            channel: "test",
+        };
+        let installed = install_archive(
+            &archive,
+            &info,
+            None,
+            &registry_path,
+            &roots,
+            &InstallOptions { no_shortcut: true },
+        )
+        .expect("install");
+        assert!(
+            installed.files.iter().all(|file| {
+                file.extension().and_then(|extension| extension.to_str()) != Some("lnk")
+            }),
+            "{:?}",
+            installed.files
+        );
+        if let Some(link) = shortcut_link("Warp Demo", &roots.appdata) {
+            assert!(!link.exists(), "{}", link.display());
+        }
     }
 
     #[test]
@@ -2971,6 +3113,7 @@ mod tests {
             &registry_path,
             &packages,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("install bundle");
@@ -3053,6 +3196,7 @@ mod tests {
             &registry_path,
             &packages,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("install bundle");
@@ -3176,6 +3320,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Ask(&mut decline),
         )
         .expect_err("declined install");
@@ -3198,6 +3343,7 @@ mod tests {
             &registry_path,
             &roots,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Ask(&mut approve),
         )
         .expect("approved install");
@@ -3265,6 +3411,7 @@ mod tests {
             &registry_path,
             &packages,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         );
         fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o755))
@@ -3293,6 +3440,7 @@ mod tests {
             &registry_path,
             &packages,
             &state_path,
+            &InstallOptions::default(),
             &mut ClosePrompt::Yes,
         )
         .expect("retry after the registry becomes writable");
@@ -3351,7 +3499,14 @@ mod tests {
         }
         fs::write(&obstruction, "not a directory").expect("write obstruction");
 
-        let fresh = install_archive_fresh(&archive, &info(&bins), None, &registry_path, &roots);
+        let fresh = install_archive_fresh(
+            &archive,
+            &info(&bins),
+            None,
+            &registry_path,
+            &roots,
+            &InstallOptions::default(),
+        );
         assert!(fresh.is_err(), "fresh install must fail at the obstruction");
         assert!(
             !roots.bin_root.join("demo").exists(),
@@ -3360,7 +3515,14 @@ mod tests {
 
         fs::create_dir_all(&roots.bin_root).expect("mkdir bin root");
         fs::write(roots.bin_root.join("demo"), "previous binary").expect("write previous binary");
-        let update = install_archive(&archive, &info(&bins), None, &registry_path, &roots);
+        let update = install_archive(
+            &archive,
+            &info(&bins),
+            None,
+            &registry_path,
+            &roots,
+            &InstallOptions::default(),
+        );
         assert!(
             update.is_err(),
             "update install must fail at the obstruction"

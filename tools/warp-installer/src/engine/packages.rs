@@ -354,6 +354,8 @@ pub struct OnOptions {
     pub channel: Option<String>,
     /// Only print the resolved plan; change nothing.
     pub dry_run: bool,
+    /// Skip Windows Start Menu shortcuts for installed apps.
+    pub no_shortcut: bool,
 }
 
 pub(super) fn package_source_label(source: &PackageSource) -> String {
@@ -1692,6 +1694,9 @@ fn install_with(
         bail!("`--channel` only applies to the `channel` source");
     }
     let package_registry = &env.package_registry;
+    let install_options = install::InstallOptions {
+        no_shortcut: options.no_shortcut,
+    };
     let raw = package_registry.load()?;
     let mut channel_state = install::load_state(&env.channel_state_path)?;
     let before_channel_state = channel_state.clone();
@@ -2080,6 +2085,7 @@ fn install_with(
                         previous.as_ref(),
                         registry_path,
                         &roots,
+                        &install_options,
                     )
                     .with_context(|| format!("install `{id}` from channel `{channel_name}`"))?;
                     if let Some(last) = committed.last_mut() {
@@ -2156,6 +2162,7 @@ fn install_with(
                         previous.as_ref(),
                         registry_path,
                         &roots,
+                        &install_options,
                     )
                     .with_context(|| {
                         format!("install `{id}` from {}", spec.payload_root.display())
@@ -2224,6 +2231,7 @@ fn install_with(
                         &mut bundle_state,
                         registry_path,
                         &roots,
+                        &install_options,
                     )?;
                     if let Some(last) = committed.last_mut() {
                         extend_rollback_files(last, &record.files);
@@ -2391,7 +2399,7 @@ pub(super) enum ChannelPluginOutcome {
 pub(super) fn update_channel_plugin(
     id: &PackageId,
     snapshot: &ChannelSnapshot,
-    dry_run: bool,
+    options: &OnOptions,
     state_path: &Path,
     apps_registry_path: &Path,
     roots: &InstallRoots,
@@ -2404,18 +2412,7 @@ pub(super) fn update_channel_plugin(
         apps_registry_path: apps_registry_path.to_path_buf(),
         roots: roots.clone(),
     };
-    let outcome = install_with(
-        id,
-        &OnOptions {
-            source: Some(SourceKind::Channel),
-            channel: Some(snapshot.name.clone()),
-            dry_run,
-        },
-        &env,
-        close,
-        true,
-        Some(snapshot),
-    )?;
+    let outcome = install_with(id, options, &env, close, true, Some(snapshot))?;
     Ok(match outcome {
         InstallOutcome::Updated => ChannelPluginOutcome::Updated,
         InstallOutcome::Installed | InstallOutcome::AlreadyInstalled => {
@@ -2526,6 +2523,30 @@ fn resolved_set(files: &[PathBuf]) -> BTreeSet<PathBuf> {
     files.iter().filter_map(|file| resolve_path(file)).collect()
 }
 
+/// A bundle package record may or may not carry its Windows Start Menu
+/// shortcut: `--no-shortcut` installs omit it, while older installs recorded it.
+fn expected_bundle_files_match(
+    record_files: &[PathBuf],
+    plan: &install::PlannedBundlePackage,
+    bundle_state: &BundleInstallState,
+    roots: &InstallRoots,
+) -> bool {
+    let actual = resolved_set(record_files);
+    let without_shortcuts = resolved_set(&install::expected_bundle_record_files(
+        plan,
+        bundle_state,
+        roots,
+        false,
+    ));
+    let with_shortcuts = resolved_set(&install::expected_bundle_record_files(
+        plan,
+        bundle_state,
+        roots,
+        true,
+    ));
+    actual == without_shortcuts || actual == with_shortcuts
+}
+
 /// Whether a Suite record validates against its own source bundle and package
 /// index (files, executable and platform), independent of the bundle install
 /// state. Used to recover records whose recorded state is missing or stale.
@@ -2566,8 +2587,7 @@ pub(super) fn suite_record_validates_own_source(
     {
         return false;
     }
-    let expected = install::expected_bundle_record_files(&plan, bundle_state, roots);
-    resolved_set(&record.files) == resolved_set(&expected)
+    expected_bundle_files_match(&record.files, &plan, bundle_state, roots)
 }
 
 fn validate_removal(
@@ -2736,8 +2756,7 @@ fn validate_removal(
                         recorded_bundle.display()
                     );
                 }
-                let expected = install::expected_bundle_record_files(&plan, bundle_state, roots);
-                if resolved_set(&record.files) != resolved_set(&expected) {
+                if !expected_bundle_files_match(&record.files, &plan, bundle_state, roots) {
                     bail!(
                         "package `{id}` record files do not match the installed bundle's package index at {}; reinstall the bundle or run `warp-installer uninstall --bundle`",
                         recorded_bundle.display()

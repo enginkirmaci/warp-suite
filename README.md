@@ -314,7 +314,8 @@ All app repositories are public, so `GITHUB_TOKEN` is enough.
   run `install.cmd`. The shim calls
   `warp-installer.exe install --bundle <extracted folder>`, which installs under
   `%LOCALAPPDATA%\Programs\warp-suite`, creates the `warp-suite` Start Menu
-  folder, registers the apps, installs indexed plugin packages under
+  folder (pass `--no-shortcut` to skip creating shortcuts), registers the apps,
+  installs indexed plugin packages under
   `%USERPROFILE%\.warp\station\plugins\<id>\` and records what it wrote. Use
   `uninstall.cmd` (or
   `%LOCALAPPDATA%\Programs\warp-suite\warp-installer.exe uninstall --bundle`)
@@ -443,6 +444,10 @@ dev trees by default, and skips the `.tar.gz`/`.zip` archive step. Plain
 `warp-installer build` still writes archives for channel and release use and
 requires a clean tree unless `--allow-dirty` is passed. `--build` and `--dry-run`
 are mutually exclusive.
+
+On Windows, installing or updating an app creates its Start Menu shortcut and
+records it so uninstall removes it. Pass `--no-shortcut` to `install`, `update`
+or `packages on` to skip creating shortcuts for that run.
 
 `install --local`, like the other install/update/uninstall and `packages`
 paths, keeps the shared package registry (`~/.warp/packages.json`) in step:

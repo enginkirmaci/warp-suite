@@ -46,11 +46,11 @@ leaves dirty, diverged or non-`main` trees alone and reported.
 | Publish changed apps and plugins to the team | `warp-installer channel publish [name]` | the channel repository |
 | Withdraw an app or plugin from a channel | `warp-installer channel publish [name] --retire <package-id>` | the channel repository |
 | Publish local builds without sync | `warp-installer channel publish [name] --local` | the channel repository |
-| Install locally built payloads | `warp-installer install --local [--build]` | `~/.local`, `~/.warp/*.json` |
-| Install a combined bundle | `warp-installer install --bundle <dir>` | prefix, registry, bundle state |
-| Install or remove one package from any source | `warp-installer packages on <id>` / `packages off <id>` | prefix, registries, package state |
+| Install locally built payloads | `warp-installer install --local [--build] [--no-shortcut]` | `~/.local`, `~/.warp/*.json` |
+| Install a combined bundle | `warp-installer install --bundle <dir> [--no-shortcut]` | prefix, registry, bundle state |
+| Install or remove one package from any source | `warp-installer packages on <id> [--no-shortcut]` / `packages off <id>` | prefix, registries, package state |
 | List installed and available packages | `warp-installer packages list` | nothing |
-| Update a team machine, removing retired channel installs | `warp-installer update --channel <name>` | prefix, registry, channel state |
+| Update a team machine, removing retired channel installs | `warp-installer update --channel <name> [--no-shortcut]` | prefix, registry, channel state |
 | Remove what an engine installed | `warp-installer uninstall …` | prefix, registry, state |
 | Let apps launch each other in dev | `warp-installer register --bundle .build/target/release` | `~/.warp/apps.json` |
 | Inspect the configured state | `warp-installer status`, `warp-installer doctor` | nothing |
@@ -332,8 +332,8 @@ installed it and leaves other sources alone.
 
 The flags belong to their commands: `packages list` takes `--installed`,
 `--available`, `--kind` and `--channel`; `packages on` takes the package id,
-`--source`, `--channel`, `--dry-run` and `--yes` (`-y`); `packages off` takes
-only the package id, `--dry-run` and `--yes` (`-y`).
+`--source`, `--channel`, `--dry-run`, `--no-shortcut` and `--yes` (`-y`);
+`packages off` takes only the package id, `--dry-run` and `--yes` (`-y`).
 
 Sources and what `on` / `off` do:
 
@@ -388,6 +388,12 @@ working from a local folder.
   without asking; from a non-interactive session `--yes` is required while such
   processes run; a declined prompt aborts before any change. `--dry-run` never
   closes anything, and `packages list` never asks.
+- **Start Menu shortcuts.** On Windows, installing an app from any source
+  creates its Start Menu shortcut under the `warp-suite` programs folder and
+  records it in the installed files so uninstall removes it. Pass
+  `--no-shortcut` to `install`, `update` or `packages on` to skip creating
+  shortcuts for that run. An update installed with `--no-shortcut` drops the
+  shortcut recorded by the previous install.
 - **What `off` removes and keeps.** It removes the package's owned files (empty
   plugin folders are pruned; a folder holding unowned files stays), the app
   registry entry for an app, the channel-state entry, the bundle membership and

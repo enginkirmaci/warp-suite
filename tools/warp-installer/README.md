@@ -157,6 +157,11 @@ skipped instead of reported as `updated`. Plain `warp-installer build` still
 writes archives for channel and release use and requires clean checkouts unless
 `--allow-dirty` is passed.
 
+On Windows, installing an app creates its Start Menu shortcut and records it in
+the installed files so uninstall removes it. Pass `--no-shortcut` to `install`
+(local or bundle), `update` or `packages on` to skip creating shortcuts for
+that run.
+
 ## Packages
 
 ```sh

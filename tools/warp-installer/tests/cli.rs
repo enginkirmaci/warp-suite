@@ -687,6 +687,22 @@ fn install_local_build_flags_are_validated() {
     );
 }
 
+#[test]
+fn no_shortcut_flag_is_accepted_by_install_update_and_packages_on() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    for args in [
+        &["install", "--no-shortcut", "--help"][..],
+        &["update", "--no-shortcut", "--help"][..],
+        &["packages", "on", "app:demo", "--no-shortcut", "--help"][..],
+    ] {
+        let output = run(home, args);
+        let rendered = text(&output);
+        assert!(output.status.success(), "{rendered}");
+        assert!(rendered.contains("--no-shortcut"), "{rendered}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn install_local_asks_before_closing_a_running_app() {

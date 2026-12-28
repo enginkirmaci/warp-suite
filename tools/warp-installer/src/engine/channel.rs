@@ -17,7 +17,9 @@ use super::package;
 use super::plugins;
 use super::running::{self, ClosePrompt};
 use super::support::{self, host_platform, sha256_hex, write_text};
-use warpui_kit_platform::packages::{PackageId, PackageKind, PackageRecord, PackageSource};
+use warpui_kit_platform::packages::{
+    PackageId, PackageKind, PackageRecord, PackageSource, SourceKind,
+};
 use warpui_kit_platform::{paths, registry};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -2036,6 +2038,8 @@ pub struct UpdateOptions {
     pub only_missing: bool,
     pub adopt: bool,
     pub dry_run: bool,
+    /// Skip Windows Start Menu shortcuts for installed apps.
+    pub no_shortcut: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2310,6 +2314,9 @@ pub fn update(
             managed.as_ref(),
             &context.registry_path,
             &context.roots,
+            &install::InstallOptions {
+                no_shortcut: options.no_shortcut,
+            },
         ) {
             Ok(new_state) => {
                 state.apps.insert(app.clone(), new_state);
@@ -2434,10 +2441,16 @@ pub fn update(
                 }
                 Ok(None) => {}
             }
+            let plugin_options = super::packages::OnOptions {
+                source: Some(SourceKind::Channel),
+                channel: Some(snapshot.name.clone()),
+                dry_run: options.dry_run,
+                no_shortcut: options.no_shortcut,
+            };
             match super::packages::update_channel_plugin(
                 &id,
                 &snapshot,
-                options.dry_run,
+                &plugin_options,
                 &context.state_path,
                 &context.registry_path,
                 &context.roots,
