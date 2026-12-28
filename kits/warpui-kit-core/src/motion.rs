@@ -50,23 +50,20 @@ pub fn system_prefers_reduced() -> bool {
 /// What the desktop asks for. It runs a process, so it belongs at startup.
 #[cfg(windows)]
 pub fn system_prefers_reduced() -> bool {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Control Panel\Desktop\WindowMetrics",
-            "/v",
-            "MinAnimate",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .last()
-                == Some("0")
-        })
+    let mut command = std::process::Command::new("reg");
+    command.args([
+        "query",
+        r"HKCU\Control Panel\Desktop\WindowMetrics",
+        "/v",
+        "MinAnimate",
+    ]);
+    warpui_kit_platform::process::hide_console(&mut command);
+    command.output().is_ok_and(|output| {
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .last()
+            == Some("0")
+    })
 }
 
 /// What the desktop asks for. macOS isn't a target, so it stays quiet.

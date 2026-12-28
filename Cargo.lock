@@ -8404,7 +8404,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.167"
+version = "0.1.168"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8439,7 +8439,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent-core"
-version = "0.1.167"
+version = "0.1.168"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8460,7 +8460,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.245"
+version = "0.1.247"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8483,7 +8483,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.245"
+version = "0.1.247"
 dependencies = [
  "serde",
  "serde_json",
@@ -8512,7 +8512,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8533,7 +8533,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8559,7 +8559,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8590,7 +8590,7 @@ dependencies = [
 
 [[package]]
 name = "warp-snapit"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "serde",
@@ -8602,7 +8602,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station"
-version = "0.1.215"
+version = "0.1.216"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8629,7 +8629,7 @@ dependencies = [
 
 [[package]]
 name = "warp-station-core"
-version = "0.1.215"
+version = "0.1.216"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -540,12 +540,7 @@ fn spawn_host(companion: &Path) -> Result<(), AgentError> {
         // take the background host down with it.
         command.process_group(0);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::process::hide_console(&mut command);
     let mut attempts = 0;
     let mut child = loop {
         attempts += 1;

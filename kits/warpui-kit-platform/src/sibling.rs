@@ -294,18 +294,9 @@ fn is_version(token: &str) -> bool {
 }
 
 fn command(binary: &Path) -> Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = Command::new(binary);
-        command.creation_flags(CREATE_NO_WINDOW);
-        command
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new(binary)
-    }
+    let mut command = Command::new(binary);
+    crate::process::hide_console(&mut command);
+    command
 }
 
 /// Spawns a sibling detached: the window outlives the app that opened it.

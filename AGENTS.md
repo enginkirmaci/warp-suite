@@ -34,8 +34,10 @@ workflows in this repository.
 4. Reuse the shared kit crates instead of writing a second version of a shape.
 5. The working tree is often dirty. Never revert or reformat unrelated changes,
    and stage only the paths your task touched — never `git add -A`.
-6. Windows process spawns use `CREATE_NO_WINDOW` (`0x0800_0000`), so no console
-   flashes; packaged exes hide it with the `windows_subsystem` cfg instead.
+6. Windows process spawns route through `warpui-kit-platform`'s
+   `process::hide_console` (`CREATE_NO_WINDOW`, `0x0800_0000`), so no console
+   flashes and the apps share one definition; packaged exes hide it with the
+   `windows_subsystem` cfg instead.
 
 ## Workspace, pins, toolchain
 
