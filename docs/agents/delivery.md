@@ -362,7 +362,14 @@ local apps still refuse to mix; a local plugin install refuses a plugin id
 managed by a channel or suite bundle. Station binaries must carry a
 `warpui-kit-platform` version that allows `local-build` plugin records (older
 Station builds read such a `packages.json` as unreadable until rebuilt against
-it).
+it). A plugin-only run (`--plugin` without `--app`) is allowed while an
+installed bundle is present; a bare `install --local` (no selectors) installs
+apps too and therefore still refuses an installed app bundle. Without
+`--plugin` selectors, a plugin managed by a channel or bundle is skipped with
+its reason printed and the remaining plugins are still installed; with
+explicit `--plugin` it fails with the same reason. If some package builds fail
+during `install --local --build`, the packages that did build are installed and
+the failed builds are reported before exiting non-zero.
 
 - **Source selection.** With one available source, `on` selects it
   automatically. Multiple available sources are an ambiguity error listing

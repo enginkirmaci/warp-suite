@@ -992,48 +992,43 @@ pub fn install_local(
             summary.skipped.push(plugin.id.to_string());
             continue;
         }
-        if let Some(record) = effective_packages.installed(&plugin.id) {
+        let conflict_reason = if let Some(record) = effective_packages.installed(&plugin.id) {
             match &record.source {
-                PackageSource::Channel { channel } => {
-                    bail!(
-                        "{} is managed by channel `{channel}`; remove it first with \
-                         `warp-installer packages off {}`",
-                        plugin.id,
-                        plugin.id
-                    );
-                }
-                PackageSource::Suite { .. } => {
-                    bail!(
-                        "{} is managed by the installed suite bundle; uninstall or turn it off \
-                         first with `warp-installer packages off {}`",
-                        plugin.id,
-                        plugin.id
-                    );
-                }
-                PackageSource::LocalPlugin { .. } => {
-                    bail!(
-                        "{} is a registered local plugin source; remove it first with \
-                         `warp-installer packages off {}` before installing a local build",
-                        plugin.id,
-                        plugin.id
-                    );
-                }
-                PackageSource::LocalBuild { .. } => {}
+                PackageSource::Channel { channel } => Some(format!(
+                    "managed by channel `{channel}`; remove it first with `warp-installer packages off {}`",
+                    plugin.id
+                )),
+                PackageSource::Suite { .. } => Some(format!(
+                    "managed by the installed suite bundle; remove it first with `warp-installer packages off {}`",
+                    plugin.id
+                )),
+                PackageSource::LocalPlugin { .. } => Some(format!(
+                    "a registered local plugin source; remove it first with `warp-installer packages off {}` before installing a local build",
+                    plugin.id
+                )),
+                PackageSource::LocalBuild { .. } => None,
             }
-        }
-        if bundle_state.packages.contains(&plugin.id) {
-            bail!(
-                "{} belongs to the installed suite bundle; run `warp-installer uninstall --bundle` \
-                 before installing local builds",
+        } else if bundle_state.packages.contains(&plugin.id) {
+            Some(format!(
+                "belongs to the installed suite bundle; remove it first with `warp-installer packages off {}`",
                 plugin.id
-            );
-        }
-        if state.plugins.contains_key(plugin.id.name()) {
-            bail!(
-                "{} is managed by a channel; run `warp-installer packages off {}` first",
-                plugin.id,
+            ))
+        } else if state.plugins.contains_key(plugin.id.name()) {
+            Some(format!(
+                "managed by a channel; remove it first with `warp-installer packages off {}`",
                 plugin.id
-            );
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = conflict_reason {
+            let message = format!("{} is {reason}", plugin.id);
+            if explicit_plugins {
+                bail!("{message}");
+            }
+            println!("skip         {}: {reason}", plugin.id);
+            summary.skipped.push(plugin.id.to_string());
+            continue;
         }
         let payload_root = canonicalize(&payload_dir).unwrap_or_else(|_| payload_dir.clone());
         let spec = prepare_local_plugin_payload(&plugin.id, &payload_root, roots)?;

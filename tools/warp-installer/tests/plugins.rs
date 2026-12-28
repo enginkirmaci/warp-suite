@@ -4775,3 +4775,134 @@ fn install_local_builds_and_installs_plugins_and_packages_toggle_them() {
     assert!(on.status.success(), "{}", text(&on));
     assert!(focus_file.is_file(), "reinstall from local_sources failed");
 }
+
+#[test]
+fn plugin_local_install_works_with_a_bundle_and_skips_conflicted_plugins() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[plugins.focus-tool]\npath = \"plugins/focus-tool\"\nrequires = []\n",
+            "[plugins.other-tool]\npath = \"plugins/other-tool\"\nrequires = []\n"
+        ),
+    );
+    let platform = host_platform();
+    let suffix = if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux"
+    };
+    for (id, version) in [("focus-tool", "0.1.0"), ("other-tool", "0.2.0")] {
+        let src = root.join(format!("plugins/{id}"));
+        write(
+            &src.join("plugin.json"),
+            &json!({
+                "schema_version": 1,
+                "id": id,
+                "name": id,
+                "version": version,
+                "executable": { "linux": "run.sh", "windows": "run.exe" }
+            })
+            .to_string(),
+        );
+        write(&src.join("run.sh"), "#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        make_executable(&src.join("run.sh"));
+        write(&src.join("run.exe"), "exe");
+        let payload = root
+            .join("dist")
+            .join(platform)
+            .join("plugins")
+            .join(id)
+            .join(format!("{id}-{version}-{suffix}"));
+        write(
+            &payload.join("plugin.json"),
+            &fs::read_to_string(src.join("plugin.json")).unwrap(),
+        );
+        write(&payload.join("run.sh"), "#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        make_executable(&payload.join("run.sh"));
+        write(&payload.join("run.exe"), "exe");
+    }
+
+    // Simulate an installed combined bundle and a channel-managed plugin.
+    write(
+        &home.join(".warp/bundle-install.json"),
+        &json!({
+            "schema_version": 1,
+            "platform": platform,
+            "files": [],
+            "apps": { "warp-station": home.join(".local/bin/warp-station") },
+            "packages": [],
+            "bundle": root
+        })
+        .to_string(),
+    );
+    let other_dir = home.join(".warp/station/plugins/other-tool");
+    write(
+        &home.join(".warp/packages.json"),
+        &json!({
+            "schema_version": 1,
+            "packages": {
+                "plugin:other-tool": {
+                    "id": "plugin:other-tool",
+                    "kind": "plugin",
+                    "name": "other-tool",
+                    "version": "0.2.0",
+                    "platform": platform,
+                    "source": { "kind": "channel", "channel": "local-dev" },
+                    "installed": true,
+                    "files": [],
+                    "executable": null,
+                    "install_dir": other_dir,
+                    "requires": []
+                }
+            },
+            "local_sources": {}
+        })
+        .to_string(),
+    );
+
+    // Explicit plugin-only install succeeds even though a bundle is installed.
+    let one = run_in(
+        &home,
+        &root,
+        &[
+            "install",
+            "--local",
+            "--plugin",
+            "focus-tool",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert!(one.status.success(), "{}", text(&one));
+    let run_file = if cfg!(windows) { "run.exe" } else { "run.sh" };
+    assert!(
+        home.join(".warp/station/plugins/focus-tool")
+            .join(run_file)
+            .is_file()
+    );
+
+    // Bare (non-explicit) plugin selection without an app-bundle block skips
+    // the channel-managed plugin instead of aborting all plugin copies.
+    fs::remove_file(home.join(".warp/bundle-install.json")).expect("remove bundle state");
+    let off_focus = run_in(&home, &root, &["packages", "off", "plugin:focus-tool"]);
+    assert!(off_focus.status.success(), "{}", text(&off_focus));
+    let bare = run_in(&home, &root, &["install", "--local"]);
+    let bare_text = text(&bare);
+    assert!(bare.status.success(), "{bare_text}");
+    assert!(
+        bare_text.contains("skip") && bare_text.contains("plugin:other-tool"),
+        "{bare_text}"
+    );
+    assert!(bare_text.contains("1 skipped"), "{bare_text}");
+    assert!(
+        home.join(".warp/station/plugins/focus-tool")
+            .join(run_file)
+            .is_file()
+    );
+}

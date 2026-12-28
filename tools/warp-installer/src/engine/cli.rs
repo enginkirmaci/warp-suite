@@ -1089,35 +1089,84 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         if allow_dirty && !build_local {
             bail!("--allow-dirty requires --build");
         }
-        if install::bundle_state_installed(&install::load_bundle_state(
-            &install::bundle_state_file(),
-        )?) {
+        // A combined bundle owns app installation mode, not plugin packages:
+        // plugin-only local runs may proceed while an indexed or legacy
+        // bundle is installed (individual plugin conflicts are reported below).
+        let apps_in_scope = !apps.is_empty() || plugin_names.is_empty();
+        if apps_in_scope
+            && install::bundle_state_installed(&install::load_bundle_state(
+                &install::bundle_state_file(),
+            )?)
+        {
             bail!(
                 "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
-                 before installing local builds"
+                 before installing local app builds"
             );
         }
         let root = suite_root(root.as_deref())?;
         if build_local {
-            build_local_packages(&root, &apps, &plugin_names)?;
+            let report = build_local_packages(&root, &apps, &plugin_names)?;
+            if report.failed.is_empty() {
+                let summary = install::install_local(
+                    &root,
+                    &apps,
+                    &plugin_names,
+                    dry_run,
+                    registry_path,
+                    &install::InstallRoots::from_env(),
+                    &install::state_file(),
+                    &install_options,
+                    &mut close,
+                )?;
+                println!(
+                    "local install: {} installed, {} updated, {} skipped",
+                    summary.installed.len(),
+                    summary.updated.len(),
+                    summary.skipped.len()
+                );
+            } else {
+                // Install whatever built successfully instead of letting one
+                // failed app keep built plugins out of Station.
+                if !report.built_apps.is_empty() || !report.built_plugins.is_empty() {
+                    let summary = install::install_local(
+                        &root,
+                        &report.built_apps,
+                        &report.built_plugins,
+                        dry_run,
+                        registry_path,
+                        &install::InstallRoots::from_env(),
+                        &install::state_file(),
+                        &install_options,
+                        &mut close,
+                    )?;
+                    println!(
+                        "local install: {} installed, {} updated, {} skipped",
+                        summary.installed.len(),
+                        summary.updated.len(),
+                        summary.skipped.len()
+                    );
+                }
+                bail!("builds failed: {}", report.failed.join("; "));
+            }
+        } else {
+            let summary = install::install_local(
+                &root,
+                &apps,
+                &plugin_names,
+                dry_run,
+                registry_path,
+                &install::InstallRoots::from_env(),
+                &install::state_file(),
+                &install_options,
+                &mut close,
+            )?;
+            println!(
+                "local install: {} installed, {} updated, {} skipped",
+                summary.installed.len(),
+                summary.updated.len(),
+                summary.skipped.len()
+            );
         }
-        let summary = install::install_local(
-            &root,
-            &apps,
-            &plugin_names,
-            dry_run,
-            registry_path,
-            &install::InstallRoots::from_env(),
-            &install::state_file(),
-            &install_options,
-            &mut close,
-        )?;
-        println!(
-            "local install: {} installed, {} updated, {} skipped",
-            summary.installed.len(),
-            summary.updated.len(),
-            summary.skipped.len()
-        );
         return Ok(());
     }
     if !apps.is_empty()
@@ -1181,11 +1230,17 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     Ok(())
 }
 
+struct LocalBuildReport {
+    built_apps: Vec<String>,
+    built_plugins: Vec<String>,
+    failed: Vec<String>,
+}
+
 fn build_local_packages(
     root: &Path,
     apps: &[String],
     plugin_names: &[String],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<LocalBuildReport> {
     let suite = Suite::load(root)?;
     let platform = host_platform();
     let build_apps = !apps.is_empty() || plugin_names.is_empty();
@@ -1193,45 +1248,69 @@ fn build_local_packages(
     let options = BuildOptions {
         require_clean: false,
     };
-    let mut built = 0usize;
+    let mut report = LocalBuildReport {
+        built_apps: Vec::new(),
+        built_plugins: Vec::new(),
+        failed: Vec::new(),
+    };
     if build_apps {
         for app in suite.select(apps)? {
             if !app.supports(platform) {
                 if !apps.is_empty() {
-                    bail!("{} does not support {platform}", app.name);
+                    report
+                        .failed
+                        .push(format!("{0}: not supported on {platform}", app.name));
+                } else {
+                    println!("skip         {}: not built for {platform}", app.name);
                 }
-                println!("skip         {}: not built for {platform}", app.name);
                 continue;
             }
-            let info = build::build_suite_payload(&suite, app, &options)
-                .with_context(|| format!("build {}", app.name))?;
-            print_payload(&info);
-            built += 1;
+            match build::build_suite_payload(&suite, app, &options) {
+                Ok(info) => {
+                    print_payload(&info);
+                    report.built_apps.push(app.name.clone());
+                }
+                Err(error) => {
+                    let label = format!("{}: {error:#}", app.name);
+                    println!("error        {label}");
+                    report.failed.push(label);
+                }
+            }
         }
     }
     if build_plugins {
         for plugin in plugins::suite_plugins_for(&suite, plugin_names)? {
             if !plugin.manifest.supports(platform) {
                 if !plugin_names.is_empty() {
-                    bail!(
+                    let label = format!(
                         "plugin `{}` is not available on {platform} (platforms: {})",
                         plugin.id,
                         plugin.manifest.platforms.join(", ")
                     );
+                    println!("error        {label}");
+                    report.failed.push(label);
+                } else {
+                    println!("skip         {}: not built on {platform}", plugin.id);
                 }
-                println!("skip         {}: not built on {platform}", plugin.id);
                 continue;
             }
-            let info = build::build_suite_plugin(&suite, &plugin, &options)
-                .with_context(|| format!("build plugin {}", plugin.id))?;
-            print_plugin_package(&info);
-            built += 1;
+            match build::build_suite_plugin(&suite, &plugin, &options) {
+                Ok(info) => {
+                    print_plugin_package(&info);
+                    report.built_plugins.push(plugin.entry.clone());
+                }
+                Err(error) => {
+                    let label = format!("{}: {error:#}", plugin.id);
+                    println!("error        {label}");
+                    report.failed.push(label);
+                }
+            }
         }
     }
-    if built == 0 {
+    if report.failed.is_empty() && report.built_apps.is_empty() && report.built_plugins.is_empty() {
         bail!("no selected apps or plugins support {platform}");
     }
-    Ok(())
+    Ok(report)
 }
 
 fn status_command(args: &[String]) -> anyhow::Result<()> {
