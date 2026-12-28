@@ -55,10 +55,11 @@
 //! rejected, while `requires` references to `plugin:pomodoro` stay valid.
 //!
 //! [`PackageSource`] records the channel name or the path the package can be
-//! installed/reinstalled from. `local-build` installs only `app` packages and
-//! `local-plugin` only `plugin` packages; `channel` and `suite` serve both.
-//! `suite` records the extracted bundle directory, `local-build` the payload
-//! root, and `local-plugin` the user's source folder.
+//! installed/reinstalled from. `channel`, `suite` and `local-build` install
+//! both package kinds; `local-plugin` installs only `plugin` packages.
+//! `suite` records the extracted bundle directory, `local-build` a staged
+//! payload root under `dist/` (an app or a built plugin package), and
+//! `local-plugin` the user's source folder.
 //!
 //! # Public API
 //!
@@ -345,7 +346,8 @@ pub enum PackageSource {
     Channel { channel: String },
     /// An extracted combined suite bundle directory.
     Suite { bundle: PathBuf },
-    /// A suite checkout's local payload root, e.g. `dist/linux-x64/<app>`.
+    /// A suite checkout's staged payload root, e.g. `dist/linux-x64/<app>` or
+    /// `dist/linux-x64/plugins/<id>/<payload>` (apps or built plugins).
     LocalBuild { payload_root: PathBuf },
     /// A user's local plugin source folder.
     LocalPlugin { folder: PathBuf },
@@ -370,14 +372,14 @@ impl PackageSource {
 
     /// Whether this source can install a package of `kind`.
     ///
-    /// `channel` and `suite` install both kinds; `local-build` installs only
-    /// apps and `local-plugin` only plugins.
+    /// `channel`, `suite` and `local-build` install both kinds; `local-plugin`
+    /// installs only plugins (native library packages come from builds,
+    /// channels or bundles through `local-build` or those sources).
     pub fn supports(&self, kind: PackageKind) -> bool {
-        match self {
-            Self::Channel { .. } | Self::Suite { .. } => true,
-            Self::LocalBuild { .. } => kind == PackageKind::App,
-            Self::LocalPlugin { .. } => kind == PackageKind::Plugin,
-        }
+        matches!(
+            self,
+            Self::Channel { .. } | Self::Suite { .. } | Self::LocalBuild { .. }
+        ) || (kind == PackageKind::Plugin && matches!(self, Self::LocalPlugin { .. }))
     }
 
     /// Check that the source has the detail its kind needs (a channel name or
@@ -1204,10 +1206,9 @@ mod tests {
             payload_root: "payload".into(),
         };
         assert!(local_build.supports(PackageKind::App));
-        assert!(!local_build.supports(PackageKind::Plugin));
+        assert!(local_build.supports(PackageKind::Plugin));
         assert!(local_build.validate_for(PackageKind::App).is_ok());
-        let err = local_build.validate_for(PackageKind::Plugin).unwrap_err();
-        assert!(err.to_string().contains("local-build"), "{err}");
+        assert!(local_build.validate_for(PackageKind::Plugin).is_ok());
         assert!(local_build.is_local());
         assert_eq!(local_build.kind(), SourceKind::LocalBuild);
 
@@ -1672,7 +1673,11 @@ mod tests {
         );
         assert!(
             file.set_local_source(&plugin_id, local_build.clone())
-                .is_err()
+                .is_ok()
+        );
+        assert!(
+            file.set_local_source(&plugin_id, local_plugin.clone())
+                .is_ok()
         );
         assert!(
             file.set_local_source(

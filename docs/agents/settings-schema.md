@@ -150,12 +150,15 @@ is never rewritten or guessed around.
   removed by the Installer.
 - `source` is internally tagged with `kind`: `channel` (`channel` name), `suite`
   (`bundle` extracted directory), `local-build` (`payload_root`) or
-  `local-plugin` (`folder`). `channel` and `suite` install either kind;
-  `local-build` only apps; `local-plugin` only plugins. `plugin:pomodoro` is the
+  `local-plugin` (`folder`). `channel`, `suite` and `local-build` install either
+  kind; `local-plugin` only plugins. `local-build` `payload_root` is a staged
+  `dist/<platform>/<app>/` or `dist/<platform>/plugins/<id>/<payload>/`
+  directory. `plugin:pomodoro` is the
   first-party id and never has a `local-plugin` source; a local plugin manifest
   also cannot claim the reserved `pomodoro` id, and any local plugin manifest
-  declaring a native `library` is rejected (native plugins install only from a
-  channel or suite bundle).
+  declaring a native `library` is rejected from a `local-plugin` folder source
+  (native plugins install from a channel, suite bundle or `local-build`
+  payload).
 - `local_sources` is keyed by canonical id and retains the reinstallable local
   source after an installed record is removed; it holds `local-build` and
   `local-plugin` entries only. A local record must have a matching

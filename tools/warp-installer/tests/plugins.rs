@@ -4533,3 +4533,245 @@ fn a_plugin_for_another_platform_is_not_built_on_this_host() {
     assert!(message.contains(host_platform()), "{message}");
     assert!(!root.join("dist").exists(), "nothing was built");
 }
+
+fn run_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(binary());
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("LOCALAPPDATA")
+        .env_remove("APPDATA")
+        .env_remove("WARP_SUITE_PREFIX")
+        .env_remove("WARP_SUITE_BIN")
+        .env_remove("XDG_BIN_HOME")
+        .env_remove("XDG_DATA_HOME");
+    command.output().expect("run warp-installer")
+}
+
+#[test]
+fn install_local_builds_and_installs_plugins_and_packages_toggle_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let root = tmp.path().join("suite");
+    write_suite(
+        &root,
+        concat!(
+            "[plugins.focus-tool]\npath = \"plugins/focus-tool\"\nrequires = []\n",
+            "[plugins.native-tool]\npath = \"plugins/native-tool\"\nrequires = []\n"
+        ),
+    );
+
+    let focus_src = root.join("plugins/focus-tool");
+    write(
+        &focus_src.join("plugin.json"),
+        &json!({
+            "schema_version": 1,
+            "id": "focus-tool",
+            "name": "Focus Tool",
+            "version": "0.1.0",
+            "executable": {
+                "linux": "bin/focus-tool",
+                "windows": "focus-tool.exe"
+            }
+        })
+        .to_string(),
+    );
+    write(&focus_src.join("bin/focus-tool"), "#!/bin/sh\necho focus\n");
+    #[cfg(unix)]
+    make_executable(&focus_src.join("bin/focus-tool"));
+    write(&focus_src.join("focus-tool.exe"), "fake exe\n");
+
+    let native_src = root.join("plugins/native-tool");
+    write(
+        &native_src.join("plugin.json"),
+        &json!({
+            "schema_version": 1,
+            "id": "native-tool",
+            "name": "Native Tool",
+            "version": "1.0.0",
+            "abi_version": 1,
+            "library": {
+                "linux": "lib/native_tool.so",
+                "windows": "lib/native_tool.dll"
+            }
+        })
+        .to_string(),
+    );
+    write(&native_src.join("lib/native_tool.so"), "dummy so");
+    write(&native_src.join("lib/native_tool.dll"), "dummy dll");
+
+    // `--plugin` without `--local` is refused up front.
+    let bad_flag = run_in(&home, &root, &["install", "--plugin", "focus-tool"]);
+    assert!(!bad_flag.status.success());
+    assert!(
+        text(&bad_flag).contains("require --local"),
+        "{}",
+        text(&bad_flag)
+    );
+
+    // Before any build exists, an explicit plugin selector says how to build it.
+    let missing = run_in(
+        &home,
+        &root,
+        &[
+            "install",
+            "--local",
+            "--plugin",
+            "focus-tool",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    let missing_text = text(&missing);
+    assert!(!missing.status.success(), "{missing_text}");
+    assert!(
+        missing_text.contains("no local build")
+            && missing_text.contains("build --plugin focus-tool"),
+        "{missing_text}"
+    );
+
+    // Stage the native plugin payload directly (no cargo build needed) and
+    // build + install the process plugin with --build --plugin (which selects
+    // only plugins, so no app builds or app payloads are needed).
+    let native_payload_name = if cfg!(windows) {
+        "native-tool-1.0.0-windows-x64"
+    } else {
+        "native-tool-1.0.0-linux"
+    };
+    let native_payload = root
+        .join("dist")
+        .join(host_platform())
+        .join("plugins/native-tool")
+        .join(native_payload_name);
+    write(
+        &native_payload.join("plugin.json"),
+        &fs::read_to_string(native_src.join("plugin.json")).unwrap(),
+    );
+    write(
+        &native_payload.join("lib/native_tool.so"),
+        "native library bytes",
+    );
+    write(
+        &native_payload.join("lib/native_tool.dll"),
+        "native library bytes",
+    );
+
+    let build_install = run_in(
+        &home,
+        &root,
+        &[
+            "install",
+            "--local",
+            "--build",
+            "--plugin",
+            "focus-tool",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    let built_text = text(&build_install);
+    assert!(build_install.status.success(), "{built_text}");
+    assert!(built_text.contains("installed"), "{built_text}");
+
+    let focus_dir = home.join(".warp/station/plugins/focus-tool");
+    let native_dir = home.join(".warp/station/plugins/native-tool");
+    let focus_file = if cfg!(windows) {
+        focus_dir.join("focus-tool.exe")
+    } else {
+        focus_dir.join("bin/focus-tool")
+    };
+    assert!(focus_file.is_file(), "{built_text}");
+    assert!(
+        focus_dir.join("plugin.json").is_file(),
+        "--plugin focus-tool must not install the other plugin: {}",
+        native_dir.display()
+    );
+    assert!(
+        !native_dir.exists(),
+        "--plugin focus-tool must only install focus-tool"
+    );
+
+    let packages_path = home.join(".warp/packages.json");
+    let registry: Value =
+        serde_json::from_str(&fs::read_to_string(&packages_path).unwrap()).unwrap();
+    assert_eq!(
+        registry["packages"]["plugin:focus-tool"]["source"]["kind"],
+        "local-build"
+    );
+    let install_dir_str = registry["packages"]["plugin:focus-tool"]["install_dir"]
+        .as_str()
+        .expect("install_dir string");
+    assert_eq!(PathBuf::from(install_dir_str), focus_dir);
+
+    // Now install the staged native plugin payload without rebuilding.
+    let install_native = run_in(
+        &home,
+        &root,
+        &[
+            "install",
+            "--local",
+            "--plugin",
+            "native-tool",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert!(install_native.status.success(), "{}", text(&install_native));
+    assert!(native_dir.join("plugin.json").is_file());
+
+    // Re-running an unchanged local build skips it.
+    let repeat = run_in(
+        &home,
+        &root,
+        &[
+            "install",
+            "--local",
+            "--plugin",
+            "focus-tool",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    let repeat_text = text(&repeat);
+    assert!(repeat.status.success(), "{repeat_text}");
+    assert!(repeat_text.contains("1 skipped"), "{repeat_text}");
+
+    // `packages list` from the suite checkout offers local-build sources for both.
+    let list = run_in(&home, &root, &["packages", "list", "--kind", "plugin"]);
+    let list_text = text(&list);
+    assert!(list.status.success(), "{list_text}");
+    assert!(
+        list_text.contains("plugin:focus-tool") && list_text.contains("local-build:"),
+        "{list_text}"
+    );
+
+    // `packages off` removes owned files, keeps the plugin data and local_sources,
+    // and `packages on --source local-build` reinstalls from the recorded payload.
+    let off = run_in(&home, &home, &["packages", "off", "plugin:focus-tool"]);
+    assert!(off.status.success(), "{}", text(&off));
+    assert!(!focus_file.exists());
+    let registry: Value =
+        serde_json::from_str(&fs::read_to_string(&packages_path).unwrap()).unwrap();
+    assert!(registry["packages"].get("plugin:focus-tool").is_none());
+    assert_eq!(
+        registry["local_sources"]["plugin:focus-tool"]["kind"],
+        "local-build"
+    );
+
+    let on = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:focus-tool",
+            "--source",
+            "local-build",
+        ],
+    );
+    assert!(on.status.success(), "{}", text(&on));
+    assert!(focus_file.is_file(), "reinstall from local_sources failed");
+}

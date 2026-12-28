@@ -3321,7 +3321,7 @@ fn packages_toggle_reports_invalid_options_and_unknown_packages() {
     let plugin_source_text = text(&plugin_source);
     assert!(!plugin_source.status.success(), "{plugin_source_text}");
     assert!(
-        plugin_source_text.contains("cannot install plugin packages"),
+        plugin_source_text.contains("local-build"),
         "{plugin_source_text}"
     );
 

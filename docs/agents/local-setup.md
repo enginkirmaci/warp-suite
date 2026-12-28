@@ -137,6 +137,7 @@ warp-installer build --changed --dry-run              # report the same decision
 warp-installer build --standalone --root ../warp-notes  # app-repo release build
 warp-installer install --local --app warp-notes        # install a built app into ~/.local
 warp-installer install --local --build --app warp-notes  # build + install in one go (dirty allowed)
+warp-installer install --local --build --plugin pomodoro # build + install a plugin to ~/.warp/station/plugins
 warp-installer register --bundle .build/target/release   # local app-to-app launches
 warp-installer kit build                               # kit snapshot in dist/kits/
 warp-installer status

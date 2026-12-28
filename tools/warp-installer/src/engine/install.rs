@@ -611,23 +611,160 @@ struct KnownLocalPayload {
     payload_dir: PathBuf,
 }
 
-/// Install the current suite-local builds under `<root>/dist/<platform>/<app>/`.
-/// The local builds share the per-user installation and state with channel
+/// Staged plugin build payload directory under `dist/<platform>/plugins/<id>/`.
+pub(super) fn local_plugin_payload_dir(
+    root: &Path,
+    id: &str,
+    version: &str,
+    platform: &str,
+) -> anyhow::Result<PathBuf> {
+    let archive_name = package::archive_name(id, version, platform)?;
+    let payload_name = archive_name
+        .strip_suffix(".zip")
+        .or_else(|| archive_name.strip_suffix(".tar.gz"))
+        .unwrap_or(&archive_name);
+    Ok(super::build::plugin_dist_dir(root, id, platform).join(payload_name))
+}
+
+/// A validated plugin package payload staged by a local build, ready to copy
+/// into Station's plugin folder.
+pub(super) struct LocalPluginInstallSpec {
+    pub id: PackageId,
+    pub manifest: plugins::PluginManifest,
+    pub payload_root: PathBuf,
+    pub install_dir: PathBuf,
+    pub copies: Vec<(PathBuf, PathBuf)>,
+    pub files: Vec<PathBuf>,
+    pub executable: Option<PathBuf>,
+}
+
+pub(super) fn prepare_local_plugin_payload(
+    id: &PackageId,
+    payload_root: &Path,
+    roots: &InstallRoots,
+) -> anyhow::Result<LocalPluginInstallSpec> {
+    if id.kind() != PackageKind::Plugin {
+        bail!("`{id}` is not a plugin package");
+    }
+    let manifest = plugins::PluginManifest::from_package(payload_root).with_context(|| {
+        format!(
+            "validate plugin package `{id}` at {}",
+            payload_root.display()
+        )
+    })?;
+    if manifest.id != id.name() {
+        bail!(
+            "plugin package `{id}` contains a manifest for `plugin:{}`",
+            manifest.id
+        );
+    }
+    let platform = host_platform();
+    if !manifest.supports(platform) {
+        bail!(
+            "plugin `{id}` is not available on {platform} (platforms: {})",
+            manifest.platforms.join(", ")
+        );
+    }
+    let relative_files = plugins::package_files(payload_root)
+        .with_context(|| format!("list plugin package `{id}` at {}", payload_root.display()))?;
+    let install_dir = roots.station_plugins.join(id.name());
+    let mut copies = Vec::with_capacity(relative_files.len());
+    let mut files = Vec::with_capacity(relative_files.len());
+    for relative in relative_files {
+        let destination = install_dir.join(&relative);
+        copies.push((relative, destination.clone()));
+        files.push(destination);
+    }
+    files.sort();
+    let platform_key = if platform == "windows-x64" {
+        "windows"
+    } else {
+        "linux"
+    };
+    let executable = manifest
+        .executable_for(platform_key)
+        .map(|relative| install_dir.join(plugins::normalize_manifest_path(relative)));
+    Ok(LocalPluginInstallSpec {
+        id: id.clone(),
+        manifest,
+        payload_root: payload_root.to_path_buf(),
+        install_dir,
+        copies,
+        files,
+        executable,
+    })
+}
+
+pub(super) fn local_plugin_record(
+    id: &PackageId,
+    spec: &LocalPluginInstallSpec,
+    files: &[PathBuf],
+) -> anyhow::Result<PackageRecord> {
+    let mut record = PackageRecord::new(
+        id.clone(),
+        spec.manifest.name.clone(),
+        spec.manifest.version.clone(),
+        host_platform(),
+        PackageSource::LocalBuild {
+            payload_root: spec.payload_root.clone(),
+        },
+    );
+    record.files = files.to_vec();
+    record.executable = spec.executable.clone();
+    record.install_dir = Some(spec.install_dir.clone());
+    record.requires = spec.manifest.requires.clone();
+    record
+        .validate()
+        .with_context(|| format!("package record `{id}`"))?;
+    Ok(record)
+}
+
+/// Copy a prepared local plugin payload into its install directory and remove
+/// files an earlier payload owned that this one no longer carries.
+pub(super) fn write_local_plugin_payload(
+    spec: &LocalPluginInstallSpec,
+    previous_files: &[PathBuf],
+) -> anyhow::Result<Vec<PathBuf>> {
+    for (relative, destination) in &spec.copies {
+        copy_file(&spec.payload_root.join(relative), destination)?;
+    }
+    let mut written = spec.files.clone();
+    written.sort();
+    written.dedup();
+    for old in previous_files {
+        if !written.contains(old) {
+            let _ = remove_file_if_exists(old);
+        }
+    }
+    Ok(written)
+}
+
+struct PlannedLocalPlugin {
+    spec: LocalPluginInstallSpec,
+    previous_files: Vec<PathBuf>,
+    updating: bool,
+}
+
+/// Install the current suite-local builds under `<root>/dist/<platform>/<app>/`
+/// and plugin builds under `<root>/dist/<platform>/plugins/<id>/`.
+/// Local app builds share the per-user installation and state with channel
 /// installs; their state entries carry `channel = "local"` so they are visible
-/// to `status` and removable with `uninstall --app`.
+/// to `status` and removable with `uninstall --app`. Local plugin builds install
+/// into `station_plugins` and are recorded as `local-build` packages.
 ///
 /// Running suite apps and their CLI companions are closed (after asking,
 /// unless `close` already approves) before any file is replaced.
 #[expect(
     clippy::too_many_arguments,
     reason = "the local install path carries the suite root, selection, dry-run \
-              switch, registry and state paths, install roots, options and close \
-              prompt; grouping them into a struct would only move the positional \
-              list to every caller"
+              switch, app and plugin selectors, registry and state paths, install \
+              roots, options and close prompt; grouping them into a struct would \
+              only move the positional list to every caller"
 )]
 pub fn install_local(
     root: &Path,
     apps: &[String],
+    plugin_names: &[String],
     dry_run: bool,
     registry_path: &Path,
     roots: &InstallRoots,
@@ -638,7 +775,19 @@ pub fn install_local(
     let suite = Suite::load(root)?;
     let platform = host_platform();
     let explicit = !apps.is_empty();
-    let selected = suite.select(apps)?;
+    let explicit_plugins = !plugin_names.is_empty();
+    let select_apps = explicit || plugin_names.is_empty();
+    let select_plugins = explicit_plugins || apps.is_empty();
+    let selected = if select_apps {
+        suite.select(apps)?
+    } else {
+        Vec::new()
+    };
+    let selected_plugins = if select_plugins {
+        super::plugins::suite_plugins_for(&suite, plugin_names)?
+    } else {
+        Vec::new()
+    };
     let dist_root = root.join("dist").join(platform);
     let mut state = load_state(state_path)?;
     let before_state = state.clone();
@@ -652,7 +801,9 @@ pub fn install_local(
     let mut effective_packages = raw_packages.clone();
     super::packages::migrate_legacy_records(&mut effective_packages, &before_state)?;
     let bundle_state = load_bundle_state(&bundle_state_for(state_path))?;
-    if super::packages::bundle_mode_active(&effective_packages, &bundle_state) {
+    if !selected.is_empty()
+        && super::packages::bundle_mode_active(&effective_packages, &bundle_state)
+    {
         bail!(
             "a combined suite bundle is installed; run `warp-installer uninstall --bundle` \
              before installing local builds"
@@ -803,14 +954,141 @@ pub fn install_local(
         });
     }
 
-    if available == 0 {
+    let mut plugin_available = 0usize;
+    let mut planned_plugins: Vec<PlannedLocalPlugin> = Vec::new();
+    let mut known_plugin_records: Vec<PackageRecord> = Vec::new();
+    for plugin in &selected_plugins {
+        if !plugin.manifest.supports(platform) {
+            if explicit_plugins {
+                bail!(
+                    "plugin `{}` is not available on {platform} (platforms: {})",
+                    plugin.id,
+                    plugin.manifest.platforms.join(", ")
+                );
+            }
+            println!("skip         {}: not built for {platform}", plugin.id);
+            summary.skipped.push(plugin.id.to_string());
+            continue;
+        }
+        let version = &plugin.manifest.version;
+        let out_dir = super::build::plugin_dist_dir(root, plugin.id.name(), platform);
+        let payload_dir = local_plugin_payload_dir(root, plugin.id.name(), version, platform)?;
+        if !payload_dir.is_dir() {
+            if explicit_plugins {
+                bail!(
+                    "no local build for plugin `{}` at {}; run `warp-installer build --plugin {}` or \
+                     `warp-installer install --local --build --plugin {}` first",
+                    plugin.id,
+                    out_dir.display(),
+                    plugin.entry,
+                    plugin.entry
+                );
+            }
+            println!(
+                "skip         {}: no local build under {}",
+                plugin.id,
+                out_dir.display()
+            );
+            summary.skipped.push(plugin.id.to_string());
+            continue;
+        }
+        if let Some(record) = effective_packages.installed(&plugin.id) {
+            match &record.source {
+                PackageSource::Channel { channel } => {
+                    bail!(
+                        "{} is managed by channel `{channel}`; remove it first with \
+                         `warp-installer packages off {}`",
+                        plugin.id,
+                        plugin.id
+                    );
+                }
+                PackageSource::Suite { .. } => {
+                    bail!(
+                        "{} is managed by the installed suite bundle; uninstall or turn it off \
+                         first with `warp-installer packages off {}`",
+                        plugin.id,
+                        plugin.id
+                    );
+                }
+                PackageSource::LocalPlugin { .. } => {
+                    bail!(
+                        "{} is a registered local plugin source; remove it first with \
+                         `warp-installer packages off {}` before installing a local build",
+                        plugin.id,
+                        plugin.id
+                    );
+                }
+                PackageSource::LocalBuild { .. } => {}
+            }
+        }
+        if bundle_state.packages.contains(&plugin.id) {
+            bail!(
+                "{} belongs to the installed suite bundle; run `warp-installer uninstall --bundle` \
+                 before installing local builds",
+                plugin.id
+            );
+        }
+        if state.plugins.contains_key(plugin.id.name()) {
+            bail!(
+                "{} is managed by a channel; run `warp-installer packages off {}` first",
+                plugin.id,
+                plugin.id
+            );
+        }
+        let payload_root = canonicalize(&payload_dir).unwrap_or_else(|_| payload_dir.clone());
+        let spec = prepare_local_plugin_payload(&plugin.id, &payload_root, roots)?;
+        plugin_available += 1;
+        let previous_record = effective_packages.installed(&plugin.id).and_then(|record| {
+            matches!(record.source, PackageSource::LocalBuild { .. }).then(|| record.clone())
+        });
+        let previous_files = previous_record
+            .as_ref()
+            .map(|record| record.files.clone())
+            .unwrap_or_default();
+        let digest = digest_of_payload(&payload_root)?;
+        let unchanged = previous_record.is_some()
+            && spec.install_dir.is_dir()
+            && digest_of_payload(&spec.install_dir).ok().as_deref() == Some(digest.as_str());
+        if unchanged {
+            let record = local_plugin_record(&plugin.id, &spec, &spec.files)?;
+            known_plugin_records.push(record);
+            println!(
+                "skip         {}: already up to date at {} [local]",
+                plugin.id, version
+            );
+            summary.skipped.push(plugin.id.to_string());
+            continue;
+        }
+        let updating = previous_record.is_some();
+        if dry_run {
+            let action = if updating { "update" } else { "install" };
+            println!("would {action:<6} {}: {} [local]", plugin.id, version);
+            if updating {
+                summary.updated.push(plugin.id.to_string());
+            } else {
+                summary.installed.push(plugin.id.to_string());
+            }
+            continue;
+        }
+        for file in &spec.files {
+            targets.push(file.clone());
+        }
+        targets.extend(previous_files.iter().cloned());
+        planned_plugins.push(PlannedLocalPlugin {
+            spec,
+            previous_files,
+            updating,
+        });
+    }
+
+    if available + plugin_available == 0 {
         bail!(
-            "no local builds found for {platform} under {}; run `warp-installer build` or \
+            "no local builds found for {platform} under {} (or its plugins/ folder); run `warp-installer build` or \
              `warp-installer install --local --build` first",
             dist_root.display()
         );
     }
-    if !planned.is_empty() {
+    if !planned.is_empty() || !planned_plugins.is_empty() {
         running::close_running(&targets, close)?;
     }
     let mut state_changed = false;
@@ -860,6 +1138,20 @@ pub fn install_local(
             println!("installed    {}: {} [local]", step.app_name, step.version);
         }
     }
+    for step in planned_plugins {
+        let files = write_local_plugin_payload(&step.spec, &step.previous_files)
+            .with_context(|| format!("install plugin from {}", step.spec.payload_root.display()))?;
+        let record = local_plugin_record(&step.spec.id, &step.spec, &files)?;
+        known_plugin_records.push(record);
+        let version = &step.spec.manifest.version;
+        if step.updating {
+            summary.updated.push(step.spec.id.to_string());
+            println!("updated      {}: {} [local]", step.spec.id, version);
+        } else {
+            summary.installed.push(step.spec.id.to_string());
+            println!("installed    {}: {} [local]", step.spec.id, version);
+        }
+    }
     if !dry_run {
         let mut local_records = Vec::new();
         for (app_name, known) in &known_payloads {
@@ -891,6 +1183,7 @@ pub fn install_local(
                 .with_context(|| format!("package record `{id}`"))?;
             local_records.push(record);
         }
+        local_records.extend(known_plugin_records);
         super::packages::write_registry_transition(
             &package_registry,
             &raw_packages,
@@ -2967,6 +3260,7 @@ mod tests {
         let summary = install_local(
             &root,
             &["warp-demo".to_string()],
+            &[],
             false,
             &registry_path,
             &roots,
@@ -3035,6 +3329,7 @@ mod tests {
         let summary = install_local(
             &root,
             &["warp-demo".to_string()],
+            &[],
             false,
             &registry_path,
             &roots,
@@ -3060,6 +3355,7 @@ mod tests {
         let repeat = install_local(
             &root,
             &["warp-demo".to_string()],
+            &[],
             false,
             &registry_path,
             &roots,
@@ -3077,6 +3373,7 @@ mod tests {
         let changed = install_local(
             &root,
             &["warp-demo".to_string()],
+            &[],
             false,
             &registry_path,
             &roots,
@@ -3491,6 +3788,7 @@ mod tests {
         let error = install_local(
             &root,
             &["warp-demo-running".to_string()],
+            &[],
             false,
             &registry_path,
             &roots,
@@ -3514,6 +3812,7 @@ mod tests {
         let summary = install_local(
             &root,
             &["warp-demo-running".to_string()],
+            &[],
             false,
             &registry_path,
             &roots,

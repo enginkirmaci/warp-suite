@@ -46,7 +46,7 @@ leaves dirty, diverged or non-`main` trees alone and reported.
 | Publish changed apps and plugins to the team | `warp-installer channel publish [name]` | the channel repository |
 | Withdraw an app or plugin from a channel | `warp-installer channel publish [name] --retire <package-id>` | the channel repository |
 | Publish local builds without sync | `warp-installer channel publish [name] --local` | the channel repository |
-| Install locally built payloads | `warp-installer install --local [--build] [--no-shortcut]` | `~/.local`, `~/.warp/*.json` |
+| Install locally built payloads | `warp-installer install --local [--build] [--app NAME]... [--plugin NAME]... [--no-shortcut]` | `~/.local`, `~/.warp/*.json` (plugins under `~/.warp/station/plugins/`) |
 | Install a combined bundle | `warp-installer install --bundle <dir> [--no-shortcut]` | prefix, registry, bundle state |
 | Install or remove one package from any source | `warp-installer packages on <id> [--no-shortcut]` / `packages off <id>` | prefix, registries, package state |
 | List installed and available packages | `warp-installer packages list` | nothing |
@@ -341,14 +341,28 @@ Sources and what `on` / `off` do:
 |---|---|---|---|---|
 | `channel` | app, plugin | selected channel manifest (`--channel`, else default or sole channel) | fetch, verify and install the artifact | remove the installed copy |
 | `suite` | app, plugin | installed combined suite bundle's package index and recorded bundle directory | install that package from the index | remove only that package's owned files and membership |
-| `local-build` | app only | suite checkout's `dist/<platform>/<app>/` payload | install the payload | remove the installed copy |
+| `local-build` | app, plugin | suite checkout's staged payload (`dist/<platform>/<app>/` for apps, `dist/<platform>/plugins/<id>/` payload for plugins) | install the payload | remove the installed copy; local source stays recorded |
 | `local-plugin` | plugin only | folder recorded as a `local-plugin` source | reinstall from the folder | remove the installed copy; source record and data stay |
 
 None of the `packages` commands takes `--root`; suite-local builds are read from
 the current directory's warp-suite checkout. A `local-plugin` source rejects a
 native `library` manifest (the Station Add plugin flow rejects it too); native
-plugins install only from a channel or suite bundle, while process plugins keep
-working from a local folder.
+plugins install from a channel, suite bundle or a `local-build` payload
+(`warp-installer install --local --build --plugin <entry>` builds and installs
+it directly), while process plugins also work from a local `local-plugin`
+folder.
+
+`install --local` (with or without `--build`) takes `--app` and `--plugin`
+selectors with the same scope rules as `build`: no selector installs all
+supported apps and configured plugins; `--app` alone narrows to apps only and
+`--plugin` alone to plugins only. Local plugin installs copy the staged payload
+to `~/.warp/station/plugins/<id>/`, record a `local-build` package in
+`~/.warp/packages.json` and never change Station activation. App channels and
+local apps still refuse to mix; a local plugin install refuses a plugin id
+managed by a channel or suite bundle. Station binaries must carry a
+`warpui-kit-platform` version that allows `local-build` plugin records (older
+Station builds read such a `packages.json` as unreadable until rebuilt against
+it).
 
 - **Source selection.** With one available source, `on` selects it
   automatically. Multiple available sources are an ambiguity error listing

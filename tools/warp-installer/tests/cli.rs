@@ -872,7 +872,7 @@ fn help_lists_common_workflow_examples() {
         "warp-installer sync  # Fast-forward the suite and linked app checkouts on main.",
         "warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.",
         "warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.",
-        "warp-installer install --local --build  # Build and install all locally supported apps without archives.",
+        "warp-installer install --local --build  # Build and install all supported apps and configured plugins locally.",
         "warp-installer channel list  # Show configured channels, branches and allowed platforms.",
         "warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.",
         "warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.",

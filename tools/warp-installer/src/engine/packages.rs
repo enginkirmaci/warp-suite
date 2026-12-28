@@ -1025,9 +1025,38 @@ fn suite_source_error(
 }
 
 fn local_source_error(id: &PackageId) -> Option<anyhow::Error> {
+    let platform = host_platform();
+    if id.kind() == PackageKind::Plugin {
+        let Some(suite) = current_suite() else {
+            return Some(anyhow::anyhow!(
+                "no local-build source for `{id}` and the current directory is not a warp-suite checkout; run from a suite checkout or build with `warp-installer install --local --build`"
+            ));
+        };
+        let names = vec![id.name().to_string()];
+        let plugins = plugins::suite_plugins_for(&suite, &names).ok()?;
+        let plugin = plugins.first()?;
+        let payload = install::local_plugin_payload_dir(
+            &suite.root,
+            plugin.id.name(),
+            &plugin.manifest.version,
+            platform,
+        )
+        .ok();
+        if payload.as_ref().is_some_and(|path| path.is_dir()) {
+            return None;
+        }
+        let dist = super::build::plugin_dist_dir(&suite.root, plugin.id.name(), platform);
+        let location = payload.unwrap_or(dist);
+        return Some(anyhow::anyhow!(
+            "no local build for `{}` at {}; run `warp-installer build --plugin {}` or `warp-installer install --local --build --plugin {}` first",
+            id,
+            location.display(),
+            plugin.entry,
+            plugin.entry
+        ));
+    }
     let suite = current_suite()?;
     let app = find_suite_app(Some(&suite), id.name())?;
-    let platform = host_platform();
     let version = app.version().ok();
     let dist = suite.root.join("dist").join(platform).join(&app.name);
     let payload = version
@@ -1210,6 +1239,9 @@ enum PreparedInstall {
         plan: install::PlannedBundlePackage,
     },
     Local(LocalInstallSpec),
+    LocalPluginBuild {
+        spec: Box<install::LocalPluginInstallSpec>,
+    },
     LocalPlugin {
         payload: Box<PluginPayload>,
     },
@@ -1661,18 +1693,10 @@ fn install_with(
     update_installed: bool,
     channel_snapshot: Option<&ChannelSnapshot>,
 ) -> anyhow::Result<InstallOutcome> {
-    let source_supported = matches!(
-        (id.kind(), options.source),
-        (_, None)
-            | (
-                PackageKind::App,
-                Some(SourceKind::Channel | SourceKind::Suite | SourceKind::LocalBuild),
-            )
-            | (
-                PackageKind::Plugin,
-                Some(SourceKind::Channel | SourceKind::Suite | SourceKind::LocalPlugin),
-            )
-    );
+    let source_supported = match options.source {
+        None | Some(SourceKind::Channel | SourceKind::Suite | SourceKind::LocalBuild) => true,
+        Some(SourceKind::LocalPlugin) => id.kind() == PackageKind::Plugin,
+    };
     if !source_supported {
         let kind = options.source.expect("a source was requested");
         bail!(
@@ -1753,8 +1777,8 @@ fn install_with(
                 "`{id}` is part of the installed combined suite bundle, which has no package index (legacy bundle); per-package installs and removals are unavailable. Run `warp-installer uninstall --bundle` or install a package-indexed bundle"
             );
         }
-        if id.kind() == PackageKind::App
-            && matches!(options.source, Some(SourceKind::LocalBuild) | None)
+        if (matches!(options.source, Some(SourceKind::LocalBuild))
+            || (id.kind() == PackageKind::App && options.source.is_none()))
             && let Some(error) = local_source_error(id)
         {
             return Err(error);
@@ -1922,8 +1946,29 @@ fn install_with(
                 PreparedInstall::Suite { plan }
             }
             SourceKind::LocalBuild => {
-                let spec = prepare_local_install(&node.id, &node.source)?;
-                PreparedInstall::Local(spec)
+                if node.id.kind() == PackageKind::Plugin {
+                    let payload_root = node.source.path.clone().ok_or_else(|| {
+                        anyhow::anyhow!("local-build source for `{}` has no payload root", node.id)
+                    })?;
+                    if !payload_root.is_dir() {
+                        return Err(local_source_error(&node.id).unwrap_or_else(|| {
+                            anyhow::anyhow!(
+                                "no local build for `{}` at {}",
+                                node.id,
+                                payload_root.display()
+                            )
+                        }));
+                    }
+                    let payload_root = normalize_path(&payload_root);
+                    let spec =
+                        install::prepare_local_plugin_payload(&node.id, &payload_root, &roots)?;
+                    PreparedInstall::LocalPluginBuild {
+                        spec: Box::new(spec),
+                    }
+                } else {
+                    let spec = prepare_local_install(&node.id, &node.source)?;
+                    PreparedInstall::Local(spec)
+                }
             }
             SourceKind::LocalPlugin => {
                 let folder = node.source.path.clone().ok_or_else(|| {
@@ -1999,6 +2044,9 @@ fn install_with(
             }
             PreparedInstall::LocalPlugin { payload } => {
                 targets.extend(payload.files.iter().cloned());
+            }
+            PreparedInstall::LocalPluginBuild { spec } => {
+                targets.extend(spec.files.iter().cloned());
             }
             PreparedInstall::ChannelDeferred | PreparedInstall::ChannelPluginDeferred => {}
         }
@@ -2344,6 +2392,32 @@ fn install_with(
                         .with_context(|| format!("package record `{id}`"))?;
                     new_records.push(record);
                 }
+                PreparedInstall::LocalPluginBuild { spec } => {
+                    let mut planned_files = spec.files.clone();
+                    if let Some(previous) = &previous_root {
+                        planned_files.extend(previous.files.iter().cloned());
+                    }
+                    committed.push(RollbackInstall {
+                        app_id: id.name().to_string(),
+                        platform: platform.clone(),
+                        executable: None,
+                        plugin_dir: Some(spec.install_dir.clone()),
+                        files: capture_planned_snapshots(&planned_files)?,
+                    });
+                    let previous_files = previous_root
+                        .as_ref()
+                        .map(|record| record.files.clone())
+                        .unwrap_or_default();
+                    let files = install::write_local_plugin_payload(&spec, &previous_files)
+                        .with_context(|| {
+                            format!("install `{id}` from {}", spec.payload_root.display())
+                        })?;
+                    if let Some(last) = committed.last_mut() {
+                        extend_rollback_files(last, &files);
+                    }
+                    let record = install::local_plugin_record(&id, &spec, &files)?;
+                    new_records.push(record);
+                }
                 PreparedInstall::ChannelDeferred => {
                     bail!("internal error: channel install was not prepared");
                 }
@@ -2633,6 +2707,21 @@ fn validate_removal(
         PackageSource::LocalPlugin { .. } => {
             if record.kind != PackageKind::Plugin {
                 bail!("`{id}` is not a plugin package but its record uses a local-plugin source");
+            }
+            Ok(RemovalPlan {
+                delete_files,
+                app_registry_keys: Vec::new(),
+                channel_state_keys: Vec::new(),
+                channel_plugin_keys: Vec::new(),
+                bundle_membership: false,
+                bundle_app_keys: Vec::new(),
+            })
+        }
+        PackageSource::LocalBuild { .. } if record.kind == PackageKind::Plugin => {
+            if bundle_state.packages.contains(id) {
+                bail!(
+                    "package `{id}` is also registered in the installed suite bundle; run `warp-installer uninstall --bundle` before removing a local build"
+                );
             }
             Ok(RemovalPlan {
                 delete_files,
@@ -3798,6 +3887,55 @@ fn read_local_builds(platform: &str, issues: &mut Vec<SourceIssue>, offers: &mut
         };
         insert_offer(offers, id, source);
     }
+    // Built configured plugin packages staged under dist/<platform>/plugins/<id>/.
+    for entry in suite.config.plugins.keys() {
+        let names = [entry.clone()];
+        let Ok(loaded) = plugins::suite_plugins_for(&suite, &names) else {
+            // An unprovisioned or invalid plugin source must not hide other
+            // local builds from this read-only listing.
+            continue;
+        };
+        let Some(plugin) = loaded.into_iter().next() else {
+            continue;
+        };
+        if !plugin.manifest.supports(platform) {
+            continue;
+        }
+        let out_dir = super::build::plugin_dist_dir(&root, plugin.id.name(), platform);
+        let payload = install::local_plugin_payload_dir(
+            &root,
+            plugin.id.name(),
+            &plugin.manifest.version,
+            platform,
+        )
+        .ok()
+        .filter(|path| path.is_dir())
+        .or_else(|| find_payload_dir(&out_dir));
+        let Some(payload) = payload else {
+            continue;
+        };
+        let Ok(manifest) = plugins::PluginManifest::from_package(&payload) else {
+            continue;
+        };
+        if manifest.id != plugin.id.name() || !manifest.supports(platform) {
+            continue;
+        }
+        insert_offer(
+            offers,
+            plugin.id.clone(),
+            CatalogSource {
+                kind: SourceKind::LocalBuild,
+                channel: None,
+                path: Some(normalize_path(&payload)),
+                name: manifest.name,
+                version: manifest.version,
+                platform: platform.to_string(),
+                requires: manifest.requires,
+                available: true,
+                unavailable_reason: None,
+            },
+        );
+    }
 }
 
 fn read_known_local_sources(platform: &str, registry: &PackagesFile, offers: &mut Offers) {
@@ -3824,8 +3962,12 @@ fn read_known_local_sources(platform: &str, registry: &PackagesFile, offers: &mu
                 let package_platform = record
                     .map(|record| record.platform.clone())
                     .unwrap_or_else(|| platform.to_string());
-                let requires = record
-                    .map(|record| record.requires.clone())
+                let requires = (id.kind() == PackageKind::Plugin)
+                    .then(|| plugins::PluginManifest::from_package(&path).ok())
+                    .flatten()
+                    .map(|manifest| manifest.requires)
+                    .filter(|requires| !requires.is_empty())
+                    .or_else(|| record.map(|record| record.requires.clone()))
                     .unwrap_or_default();
                 CatalogSource {
                     kind: SourceKind::LocalBuild,
@@ -3904,6 +4046,15 @@ fn ensure_record_sources(
         {
             continue;
         }
+        let requires = match &record.source {
+            PackageSource::LocalBuild { payload_root } if record.kind == PackageKind::Plugin => {
+                let payload = normalize_path(payload_root);
+                plugins::PluginManifest::from_package(&payload)
+                    .map(|manifest| manifest.requires)
+                    .unwrap_or_else(|_| record.requires.clone())
+            }
+            _ => record.requires.clone(),
+        };
         let (available, unavailable_reason) = match &record.source {
             PackageSource::Channel { channel } => {
                 channel_source_availability(channel_state, channel, id, platform)
@@ -3949,7 +4100,7 @@ fn ensure_record_sources(
             name: record.name.clone(),
             version: record.version.clone(),
             platform: record.platform.clone(),
-            requires: record.requires.clone(),
+            requires,
             available,
             unavailable_reason,
         };

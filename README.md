@@ -407,11 +407,11 @@ python3 scripts/meta/version.py bump-kit --dry-run   # which crates changed sinc
 python3 scripts/meta/version.py bump-kit             # bump them plus the kit line, print the tag
 ```
 
-### Install locally built apps
+### Install locally built apps and plugins
 
 `warp-installer build` writes suite-local payloads under
-`dist/<platform>/<app>/`. Install what you just built into `~/.local` (and the
-app menu) with:
+`dist/<platform>/<app>/` and `dist/<platform>/plugins/<id>/`. Install what you
+just built into `~/.local` (and the app menu) or Station's plugin folder with:
 
 ```sh
 warp-installer build --app warp-notes --allow-dirty
@@ -422,11 +422,14 @@ warp-installer install --local
 
 # Build and install in one command (uncommitted dev trees allowed):
 warp-installer install --local --build --app warp-notes
+warp-installer install --local --build --plugin pomodoro
+# With no --app/--plugin selector, builds and installs all supported apps and configured plugins:
 warp-installer install --local --build
 
-# Or manage the staged payloads as packages:
+# Or manage the staged app or plugin payloads as packages:
 warp-installer packages list --available --kind app
 warp-installer packages on app:warp-notes --source local-build
+warp-installer packages on plugin:pomodoro --source local-build
 warp-installer packages off app:warp-notes
 ```
 
@@ -451,9 +454,9 @@ or `packages on` to skip creating shortcuts for that run.
 
 `install --local`, like the other install/update/uninstall and `packages`
 paths, keeps the shared package registry (`~/.warp/packages.json`) in step:
-staged suite-local payloads appear as `local-build` sources, `packages list`
-shows them, and `packages on app:<id> --source local-build` installs one
-without a rebuild (`packages off` removes it while keeping the recorded payload
+staged suite-local app and plugin payloads appear as `local-build` sources,
+`packages list` shows them, and `packages on app:<id>` or `packages on plugin:<id>`
+with `--source local-build` installs one without a rebuild (`packages off` removes it while keeping the recorded payload
 root). Schema and ownership are in
 [`docs/agents/settings-schema.md`](docs/agents/settings-schema.md#package-registry).
 
@@ -480,7 +483,7 @@ not picked up.
 `warp-installer` manages apps and plugin packages from one list. Canonical
 package ids are `app:<id>` and `plugin:<id>`; the sources are `channel`, `suite`
 (the installed combined bundle's package index), `local-build` (a suite-local
-payload under `dist/<platform>/<app>/`) and `local-plugin` (a local folder
+payload under `dist/<platform>/` for apps or built plugins) and `local-plugin` (a local folder
 recorded for a plugin). `packages list` merges every source into one read-only
 catalog; `packages on <id>` installs the package and its missing dependencies
 (preferring the requiring package's source, then the single available source);
@@ -507,9 +510,12 @@ namespace are separate from app artifacts; `suite assemble` puts plugins under
 `dist/<platform>/plugins/<id>/` and building the host platform on demand) and
 records their file ownership in `package-index.json`; `install --bundle` puts
 them under `~/.warp/station/plugins/<id>/` and preserves
-`~/.warp/station/plugin-data/<id>/` across `off` and uninstall. A local folder
-source (`local-plugin`, including Station's Add plugin flow) rejects native
-`library` manifests; process plugins keep that flow.
+`~/.warp/station/plugin-data/<id>/` across `off` and uninstall. Locally built
+plugin payloads install under `local-build` (`install --local --build --plugin
+<entry>` or `packages on plugin:<id> --source local-build`) and need a Station
+built with a `warpui-kit-platform` that accepts `local-build` plugin records. A
+local folder source (`local-plugin`, including Station's Add plugin flow)
+rejects native `library` manifests; process plugins keep that flow.
 
 Installer-installed apps and plugins are recorded in the shared
 `~/.warp/packages.json`; Warp Station's Add plugin flow is the one Station

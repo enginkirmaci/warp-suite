@@ -144,7 +144,8 @@ Windows job: Windows-supported packages) and hands those payloads to
 
 ```sh
 warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.
-warp-installer install --local --build  # Build and install every locally supported app without archives.
+warp-installer install --local --build --plugin pomodoro  # Build and install one configured plugin natively.
+warp-installer install --local --build  # Build and install all supported apps and configured plugins locally.
 warp-installer install --local --app warp-notes  # Install an already-built Warp Notes payload without rebuilding.
 ```
 
@@ -156,6 +157,16 @@ an install. Passing a payload whose digest matches the installed state is
 skipped instead of reported as `updated`. Plain `warp-installer build` still
 writes archives for channel and release use and requires clean checkouts unless
 `--allow-dirty` is passed.
+
+`--plugin NAME` selects configured plugins from `suite.toml` (with `build`
+semantics: no selector selects all apps and configured plugins, `--app` alone
+selects apps only, `--plugin` alone selects plugins only). Plugin builds write
+the payload under `dist/<platform>/plugins/<id>/`; installing a local plugin
+copies that payload into `~/.warp/station/plugins/<id>/` and records a
+`local-build` package in `packages.json`. `packages on plugin:<id> --source
+local-build` reinstalls one from a built or recorded local plugin payload, and
+`packages off plugin:<id>` removes its installed files while keeping the
+recorded local source.
 
 On Windows, installing an app creates its Start Menu shortcut natively through
 the Windows shell COM interfaces (no PowerShell is spawned) and records it in
@@ -181,13 +192,13 @@ warp-installer packages off app:warp-notes --yes  # Approve closing a running pr
 `packages` uses canonical ids `app:<slug>` and `plugin:<slug>` and one set of
 sources: `channel` (the selected channel manifest), `suite` (the installed
 combined suite bundle's package index and recorded bundle directory),
-`local-build` (a suite-local `dist/<platform>/<app>/` payload, apps only) and
+`local-build` (a suite-local payload under `dist/`, for apps or built plugins) and
 `local-plugin` (a plugin folder recorded as a local source, plugins only). None
 of the `packages` commands takes `--root`; suite-local builds are discovered
 from the current directory's warp-suite checkout. A `local-plugin` source
 rejects native `library` manifests (the Station Add plugin flow rejects them
-too); native plugins install only from a channel or suite bundle, while
-process plugins keep working from a local folder.
+too); native plugins install from a channel, suite bundle or `local-build`
+payload, while process plugins also keep working from a local folder.
 
 `packages list` is read-only (it may fetch the configured channel manifest) and
 merges every known source into one line per canonical id: state (`installed` /
@@ -207,8 +218,8 @@ installed copy when that channel installed it.
 dependencies first. With one available source it picks it automatically; when
 several offer the package it stops with an ambiguity error that lists them and
 asks for `--source channel|suite|local-build|local-plugin`. An explicit
-`--source` must suit the package kind (`local-build` only for apps,
-`local-plugin` only for plugins) and be available. `--channel NAME` selects the
+`--source` must suit the package kind (`local-plugin` only for plugins) and be
+available. `--channel NAME` selects the
 manifest a `channel` source resolves against and cannot be combined with an
 explicit non-channel `--source`. Missing dependencies are resolved from the
 requiring package's source when that source uniquely offers them, otherwise from

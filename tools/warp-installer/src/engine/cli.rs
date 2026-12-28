@@ -59,8 +59,9 @@ Publish
 Install
   install [--bundle DIR] [--no-shortcut] [--yes]
         install an extracted combined suite bundle for the current user
-  install --local [--root DIR] [--app NAME]... [--build] [--allow-dirty] [--dry-run] [--no-shortcut] [--yes]
-        install dist/<platform>/<app> builds; --build builds payloads; dirty trees allowed
+  install --local [--root DIR] [--app NAME]... [--plugin NAME]... [--build] [--allow-dirty] [--dry-run] [--no-shortcut] [--yes]
+        install local dist builds (apps and/or configured plugins); --build builds them first;
+        without selectors all apps and configured plugins are selected; dirty trees allowed
   update [--channel NAME] [--app NAME]... [--only-missing] [--adopt] [--dry-run] [--no-shortcut] [--yes]
         fetch only artifacts whose digest differs from the installed state and install them;
         channel plugin packages update too unless --app selects apps only; packages the
@@ -97,7 +98,8 @@ Examples:
   warp-installer sync  # Fast-forward the suite and linked app checkouts on main.
   warp-installer sync --app warp-notes --check  # Check Warp Notes for updates without modifying the checkout.
   warp-installer install --local --build --app warp-notes  # Build Warp Notes without an archive and install it locally.
-  warp-installer install --local --build  # Build and install all locally supported apps without archives.
+  warp-installer install --local --build  # Build and install all supported apps and configured plugins locally.
+  warp-installer install --local --build --plugin pomodoro  # Build and install one plugin package locally.
   warp-installer channel list  # Show configured channels, branches and allowed platforms.
   warp-installer channel set team <repo> --branch main --default --platform windows-x64  # Save team as a channel that accepts Windows publishes.
   warp-installer channel publish team --app warp-scribe  # Publish changed Warp Scribe artifacts to team.
@@ -1040,6 +1042,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     let mut bundle = None;
     let mut local = false;
     let mut apps = Vec::new();
+    let mut plugin_names = Vec::new();
     let mut root = None;
     let mut dry_run = false;
     let mut build_local = false;
@@ -1054,6 +1057,7 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
             }
             "--local" => local = true,
             "--app" => apps.push(value(args, &mut index, "--app")?.to_string()),
+            "--plugin" => plugin_names.push(value(args, &mut index, "--plugin")?.to_string()),
             "--root" => root = Some(PathBuf::from(value(args, &mut index, "--root")?)),
             "--dry-run" => dry_run = true,
             "--build" => build_local = true,
@@ -1095,11 +1099,12 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         }
         let root = suite_root(root.as_deref())?;
         if build_local {
-            build_local_apps(&root, &apps)?;
+            build_local_packages(&root, &apps, &plugin_names)?;
         }
         let summary = install::install_local(
             &root,
             &apps,
+            &plugin_names,
             dry_run,
             registry_path,
             &install::InstallRoots::from_env(),
@@ -1115,8 +1120,14 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
         );
         return Ok(());
     }
-    if !apps.is_empty() || root.is_some() || dry_run || build_local || allow_dirty {
-        bail!("--app, --root, --dry-run, --build and --allow-dirty require --local");
+    if !apps.is_empty()
+        || !plugin_names.is_empty()
+        || root.is_some()
+        || dry_run
+        || build_local
+        || allow_dirty
+    {
+        bail!("--app, --plugin, --root, --dry-run, --build and --allow-dirty require --local");
     }
     let channel_state = install::load_state(&install::state_file())?;
     let bundle = bundle.unwrap_or(std::env::current_dir().context("read current directory")?);
@@ -1170,30 +1181,55 @@ fn install_command(args: &[String], registry_path: &Path) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn build_local_apps(root: &Path, apps: &[String]) -> anyhow::Result<()> {
+fn build_local_packages(
+    root: &Path,
+    apps: &[String],
+    plugin_names: &[String],
+) -> anyhow::Result<()> {
     let suite = Suite::load(root)?;
     let platform = host_platform();
-    let explicit = !apps.is_empty();
-    let selected = suite.select(apps)?;
+    let build_apps = !apps.is_empty() || plugin_names.is_empty();
+    let build_plugins = !plugin_names.is_empty() || apps.is_empty();
     let options = BuildOptions {
         require_clean: false,
     };
     let mut built = 0usize;
-    for app in selected {
-        if !app.supports(platform) {
-            if explicit {
-                bail!("{} does not support {platform}", app.name);
+    if build_apps {
+        for app in suite.select(apps)? {
+            if !app.supports(platform) {
+                if !apps.is_empty() {
+                    bail!("{} does not support {platform}", app.name);
+                }
+                println!("skip         {}: not built for {platform}", app.name);
+                continue;
             }
-            println!("skip         {}: not built for {platform}", app.name);
-            continue;
+            let info = build::build_suite_payload(&suite, app, &options)
+                .with_context(|| format!("build {}", app.name))?;
+            print_payload(&info);
+            built += 1;
         }
-        let info = build::build_suite_payload(&suite, app, &options)
-            .with_context(|| format!("build {}", app.name))?;
-        print_payload(&info);
-        built += 1;
     }
-    if built == 0 && !explicit {
-        bail!("no apps support {platform}");
+    if build_plugins {
+        for plugin in plugins::suite_plugins_for(&suite, plugin_names)? {
+            if !plugin.manifest.supports(platform) {
+                if !plugin_names.is_empty() {
+                    bail!(
+                        "plugin `{}` is not available on {platform} (platforms: {})",
+                        plugin.id,
+                        plugin.manifest.platforms.join(", ")
+                    );
+                }
+                println!("skip         {}: not built on {platform}", plugin.id);
+                continue;
+            }
+            let info = build::build_suite_plugin(&suite, &plugin, &options)
+                .with_context(|| format!("build plugin {}", plugin.id))?;
+            print_plugin_package(&info);
+            built += 1;
+        }
+    }
+    if built == 0 {
+        bail!("no selected apps or plugins support {platform}");
     }
     Ok(())
 }
