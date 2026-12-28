@@ -365,43 +365,96 @@ fn process_image_path(pid: u32) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    let mut command = std::process::Command::new("tasklist");
-    command.args(["/FI", &filter, "/FO", "CSV", "/NH"]);
-    hide_console(&mut command);
-    match command.output() {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")),
-        Err(_) => false,
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` returns an owned handle or an error; the handle is
+    // closed before returning.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let mut exit_code = 0u32;
+    // SAFETY: the handle is valid for this call and `exit_code` is writable.
+    let alive = unsafe { GetExitCodeProcess(process, &mut exit_code) }.is_ok()
+        && exit_code == STILL_ACTIVE.0 as u32;
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { CloseHandle(process) };
+    alive
+}
+
+#[cfg(windows)]
+struct WindowSearch {
+    pid: u32,
+    found: bool,
+}
+
+/// Ask a process's top-level windows to close; processes without windows fall
+/// through to the forced pass.
+#[cfg(windows)]
+fn request_terminate(pid: u32) {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let mut search = WindowSearch { pid, found: false };
+    // SAFETY: `search` lives for the duration of the synchronous `EnumWindows`
+    // call, and the callback only mutates it during that call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(close_windows_for_pid),
+            LPARAM(&mut search as *mut WindowSearch as isize),
+        )
+    };
+    if !search.found {
+        // A console or windowless process has nothing to close gracefully;
+        // go straight to the forced pass rather than waiting out the timeout.
+        force_terminate(pid);
     }
 }
 
 #[cfg(windows)]
-fn request_terminate(pid: u32) {
-    let mut command = std::process::Command::new("taskkill");
-    command.args(["/PID", &pid.to_string()]);
-    command
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    hide_console(&mut command);
-    let _ = command.status();
+unsafe extern "system" fn close_windows_for_pid(
+    window: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::core::BOOL {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    // SAFETY: `lparam` points at the `WindowSearch` supplied by
+    // `request_terminate`, which outlives this synchronous enumeration.
+    let search = unsafe { &mut *(lparam.0 as *mut WindowSearch) };
+    let mut owner = 0u32;
+    // SAFETY: `window` was enumerated by Windows and `owner` is writable.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+    if owner == search.pid {
+        search.found = true;
+        // SAFETY: the window belongs to the target process; a failure to post
+        // only falls back to the forced pass after the graceful wait.
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+    windows::core::BOOL::from(true)
 }
 
 #[cfg(windows)]
 fn force_terminate(pid: u32) {
-    let mut command = std::process::Command::new("taskkill");
-    command.args(["/PID", &pid.to_string(), "/F"]);
-    command
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    hide_console(&mut command);
-    let _ = command.status();
-}
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
-#[cfg(windows)]
-fn hide_console(command: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
+    // SAFETY: `OpenProcess` returns an owned handle or an error; the handle is
+    // closed before returning.
+    if let Ok(process) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+        // SAFETY: the handle has PROCESS_TERMINATE access for this call.
+        let _ = unsafe { TerminateProcess(process, 1) };
+        // SAFETY: closes the handle opened above.
+        let _ = unsafe { CloseHandle(process) };
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

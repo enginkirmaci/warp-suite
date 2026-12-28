@@ -392,11 +392,11 @@ working from a local folder.
   creates its Start Menu shortcut under the `warp-suite` programs folder and
   records it in the installed files so uninstall removes it. The shortcut is
   written natively through the Windows shell COM interfaces; running-process
-  detection and HKCU Run autostart cleanup likewise use Windows APIs. No
-  installer command spawns PowerShell. Pass `--no-shortcut` to `install`,
-  `update` or `packages on` to skip creating shortcuts for that run. An update
-  installed with `--no-shortcut` drops the shortcut recorded by the previous
-  install.
+  detection, graceful and forced termination, and HKCU Run autostart cleanup
+  likewise use Windows APIs. No installer command spawns PowerShell,
+  `tasklist` or `taskkill`. Pass `--no-shortcut` to `install`, `update` or
+  `packages on` to skip creating shortcuts for that run. An update installed
+  with `--no-shortcut` drops the shortcut recorded by the previous install.
 - **What `off` removes and keeps.** It removes the package's owned files (empty
   plugin folders are pruned; a folder holding unowned files stays), the app
   registry entry for an app, the channel-state entry, the bundle membership and

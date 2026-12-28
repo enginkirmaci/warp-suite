@@ -161,8 +161,9 @@ On Windows, installing an app creates its Start Menu shortcut natively through
 the Windows shell COM interfaces (no PowerShell is spawned) and records it in
 the installed files so uninstall removes it. Pass `--no-shortcut` to `install`
 (local or bundle), `update` or `packages on` to skip creating shortcuts for
-that run. Running-process detection and HKCU Run autostart cleanup also use
-native Windows APIs, so no installer command spawns PowerShell.
+that run. Running-process detection, graceful and forced termination, and HKCU
+Run autostart cleanup also use native Windows APIs, so no installer command
+spawns PowerShell, `tasklist` or `taskkill`.
 
 ## Packages
 
@@ -270,7 +271,8 @@ anything, they look for suite apps and their CLI companions (`warp-agent-cli`,
 from those files, or from a dev build of the same binary.
 Each process is printed and the engine asks
 `Close these running suite apps/CLIs and continue? [Y/n]`. Answering no aborts
-before any file or state is changed; Enter or yes closes the processes — SIGTERM then SIGKILL on Linux, `taskkill` then `taskkill /F` on
+before any file or state is changed; Enter or yes closes the processes — SIGTERM
+then SIGKILL on Linux, WM_CLOSE to top-level windows then TerminateProcess on
 Windows — waits for them to exit and then continues. `--yes` (`-y`) approves
 closing without asking, which is also the only way to proceed from a
 non-interactive session (a script or an agent) while such processes run.
