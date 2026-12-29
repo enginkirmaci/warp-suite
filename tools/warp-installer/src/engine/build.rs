@@ -173,11 +173,47 @@ fn cargo_metadata(root: &Path, locked: bool) -> anyhow::Result<Metadata> {
         .arg("1");
     if locked {
         command.arg("--locked");
+    } else {
+        apply_local_kit_redirect(&mut command, root);
     }
     command.current_dir(root);
     let output = support::output_of(command, "cargo metadata")?;
     let output = support::require_success(output, "cargo metadata")?;
     serde_json::from_slice(&output.stdout).context("parse cargo metadata JSON")
+}
+
+const KIT_GIT_URL: &str = "https://github.com/enginkirmaci/warp-suite";
+
+fn local_git_url(root: &Path) -> String {
+    let canonical = support::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let text = canonical.to_string_lossy().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
+}
+
+/// Redirect git fetches for the kit repository to this local suite checkout.
+///
+/// Cargo resolves a dependency's git tag ref (so it can load the source) before
+/// the root `[patch]` table swaps `warpui-kit-*` for `kits/` paths. Without
+/// this, a suite-local build (`install --local --build`, `build`) fetches
+/// `https://github.com/enginkirmaci/warp-suite` from the network even though the
+/// kits compile from local paths, and fails offline or behind broken TLS.
+/// `url.<local>.insteadOf` keeps the canonical source URL (so `[patch]` and
+/// `Cargo.lock` still match) while git reads refs and tags from local disk.
+fn apply_local_kit_redirect(command: &mut Command, suite_root: &Path) {
+    let index = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    command.env("GIT_CONFIG_COUNT", (index + 1).to_string());
+    command.env(
+        format!("GIT_CONFIG_KEY_{index}"),
+        format!("url.{}.insteadOf", local_git_url(suite_root)),
+    );
+    command.env(format!("GIT_CONFIG_VALUE_{index}"), KIT_GIT_URL);
 }
 
 fn cargo_package(root: &Path, package: &str, locked: bool) -> anyhow::Result<(CargoInfo, PathBuf)> {
@@ -696,6 +732,7 @@ fn build_payload(input: BuildInput<'_>, cargo: CargoInfo) -> anyhow::Result<Buil
         }
     }
     if !input.standalone {
+        apply_local_kit_redirect(&mut command, &input.cargo_root);
         for arg in cargo_patch_args(&input.source_dir, &input.manifest)? {
             command.arg(arg);
         }
@@ -1616,5 +1653,33 @@ mod tests {
                 .expect("manifest");
         let error = cargo_patch_args(dir.path(), &manifest).expect_err("missing path");
         assert!(error.to_string().contains("no Cargo.toml at"), "{error}");
+    }
+
+    #[test]
+    fn local_kit_redirect_points_git_fetch_at_local_checkout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut command = Command::new("cargo");
+        apply_local_kit_redirect(&mut command, dir.path());
+        let envs: std::collections::HashMap<String, String> = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+        let key = format!("url.{}.insteadOf", local_git_url(dir.path()));
+        assert!(key.starts_with("url.file://"), "{key}");
+        assert!(!key.contains('\\'), "{key}");
+        assert_eq!(
+            envs.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some(key.as_str())
+        );
+        assert_eq!(
+            envs.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some(KIT_GIT_URL)
+        );
     }
 }

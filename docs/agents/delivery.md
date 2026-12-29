@@ -64,6 +64,13 @@ warp-installer register --bundle .build/target/release
 warp-installer install --local --build --app warp-notes
 ```
 
+Suite-local builds (`build` and `install --local --build`) compile kits from
+`kits/` via the root `[patch]` table and redirect git fetches of the kit
+repository URL to the local suite checkout (`insteadOf`), so Cargo's tag-ref
+lookup never contacts GitHub. Standalone builds keep resolving the pinned git
+tag normally. A kit tag that an app pins must exist as a tag in the local
+warp-suite checkout for a fresh lockfile resolve.
+
 Release-shaped work:
 
 ```sh
