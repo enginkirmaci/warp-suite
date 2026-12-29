@@ -8460,7 +8460,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.250"
+version = "0.1.252"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8483,7 +8483,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.250"
+version = "0.1.252"
 dependencies = [
  "serde",
  "serde_json",
@@ -8513,7 +8513,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.83"
+version = "0.1.87"
 dependencies = [
  "anyhow",
  "chrono",

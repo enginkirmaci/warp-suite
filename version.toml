@@ -9,7 +9,7 @@
 # PATCH; the other two move only with the thing they describe. The suite line
 # is mirrored into `suite.toml [suite].version` by `scripts/meta/version.py`;
 # `version.py check` fails when the two drift.
-version = "0.2.281"
+version = "0.2.282"
 
 [kit]
 # The kit line's release version: the `kits-v<version>` tag. It moves when a
