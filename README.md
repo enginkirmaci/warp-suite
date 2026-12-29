@@ -680,8 +680,13 @@ together. When one changes, update the other side in the **same** commit.
   second attach gets `gui-already-attached` and the live GUI gets `focus`.
   Closing the GUI detaches it without stopping the runtime.
   The runtime owns harnesses/children, sessions, runs, settings, model caches,
-  durable state and auto-allow; `~/.warp/agent/ui.json` is the GUI's only
-  owned state. `settings`/`settings-set` route settings edits through the
+  durable state and auto-allow; `~/.warp/agent/ui.json` and the GUI's
+  append-only `prompt_history.jsonl` are the GUI's only owned state. Run files
+  under `~/.warp/agent/runs/` are the single source of truth for runs and
+  idempotency keys; `runtime.json` keeps only workspaces, sessions, ownership
+  and managed children. A pinned session is never pruned; run-record retention
+  only removes orphaned terminal runs whose session has left the runtime
+  index. `settings`/`settings-set` route settings edits through the
   runtime; invalid input is `invalid:` and changes nothing. `new-chat`/
   `run-prompt` take a folder or `general` for the built-in General workspace
   (the AI wands' workspace; a wand prompt carries its own diff/file tree and
@@ -725,8 +730,10 @@ together. When one changes, update the other side in the **same** commit.
   check. `ContextRef` and `ActionEffect` live in the kit; each app owns the
   apply policy (a read-only result or one undoable edit; irreversible or
   data-leaving actions still gate). The runner writes no app content and logs
-  no prompt, context or answer; Agent's durable run record persists the prompt
-  and result under `~/.warp/agent/runs/`, so clients disclose that. No
+  no prompt, context or answer; Agent's durable run record persists the result
+  under `~/.warp/agent/runs/` and the prompt body while the turn may still be
+  recovered (an accepted active run keeps its text but not attachment bytes; a
+  terminal run drops the prompt body), so clients disclose that. No
   protocol change or new settings; Warp Notes' explicit "Rewrite selection
   with Agent" and Warp Flow's explicit "Explain this failure" are the clients.
   Flow's engine, host driver and CLI keep their no-`run-prompt` rule; only the

@@ -24,6 +24,10 @@ current-schema rules that must not drift.
 - `KeyMap<V>` is a transparent map whose keys are user data (session ids,
   folder paths, monitor names). Its keys are never rewritten.
 - File names are lowercase and have no `.cache` suffix.
+- Append-only `.jsonl` logs (currently warp-agent's `prompt_history.jsonl`) are
+  line-oriented histories, not configuration documents: they carry no
+  `schema_version` object, are read line by line and are bounded by their own
+  owner.
 
 ## Files
 
@@ -35,9 +39,10 @@ current-schema rules that must not drift.
 | `~/.warp/station/cache/flow.json` | warp-station | regenerable per-branch flow record |
 | `~/.warp/agent/settings.json` | warp-agent runtime host | versioned settings (single writer; GUI edits through the door) |
 | `~/.warp/agent/ui.json` | warp-agent GUI | versioned window/session presentation state |
+| `~/.warp/agent/prompt_history.jsonl` | warp-agent GUI | append-only composer prompt history (one JSON string per line; bounded) |
 | `~/.warp/agent/cache/models.json` | warp-agent runtime host | regenerable model catalog |
-| `~/.warp/agent/runtime.json` | warp-agent runtime host | versioned workspace/session/run index and ownership |
-| `~/.warp/agent/runs/*.json` | warp-agent runtime host | durable runtime-owned run records |
+| `~/.warp/agent/runtime.json` | warp-agent runtime host | versioned workspace/session index, ownership and managed children (no derived run index/idempotency) |
+| `~/.warp/agent/runs/*.json` | warp-agent runtime host | durable runtime-owned run records; source of truth for runs and idempotency keys |
 | `~/.warp/agent/ipc.port`, `ipc.token` | warp-agent runtime host | private (`0600`) loopback door endpoint |
 | `~/.warp/notes/settings.json` | warp-notes | versioned window state |
 | `~/.warp/station/plugin-data/pomodoro/settings.json` | plugin:pomodoro | versioned plugin settings |
@@ -555,14 +560,28 @@ passes answer again.
 `workspaces[]`, `active_workspace`, `model`, `variant`, `agent`, `folder`,
 `sidebar_width`, `sidebar_visible`, `drafts`
 (`KeyMap<String>`), `mcp_disabled_workspaces` (`Vec<String>`),
-`harness_by_session` (`KeyMap<"opencode"|"opencode-v2"|"dsh">`),
-`deleted_sessions`.
+`harness_by_session` (`KeyMap<"opencode"|"opencode-v2"|"dsh">`).
+
+The composer's ↑ prompt history is not in `ui.json`: it lives in
+`~/.warp/agent/prompt_history.jsonl`, one JSON string per line, appended on
+every send (never a `ui.json` rewrite). It is bounded to the newest 100
+entries, 8192 characters per entry (longer prompts are skipped, not truncated)
+and 131072 characters total. A legacy `ui.json` `prompt_history` array and the
+dead `deleted_sessions` key are migrated/removed once on load of a
+current-schema document. On load, drafts for sessions no longer referenced by
+any workspace are dropped, and `harness_by_session` is pruned to sessions still
+referenced by workspaces, composer choices, pins or the surviving drafts.
+Pinned session ids are never dropped by these load prunes, and run-record
+retention only touches orphaned terminal runs whose session has left the
+runtime index, so a pinned/live session persists indefinitely until explicitly
+deleted.
 
 `workspaces[]`: `path`, `sessions`, `active_session`, `open_sessions`,
 `collapsed`. Session ids and folder paths inside the maps are opaque.
 
-`ui.json` is the only warp-agent file the GUI writes; runtime state, settings,
-model caches and runs come from the CLI-owned runtime over the door.
+`ui.json` and `prompt_history.jsonl` are the only warp-agent files the GUI
+writes; runtime state, settings, model caches and runs come from the
+CLI-owned runtime over the door.
 
 A `workspaces[]` entry may be a worktree folder (`<repo>/.worktrees/<slug>`):
 warp-agent keeps that row out of the sidebar and renders its chats under the
