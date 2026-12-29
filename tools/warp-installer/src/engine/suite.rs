@@ -27,18 +27,28 @@ pub struct AssembleOptions {
     pub helper_windows: Option<PathBuf>,
 }
 
-fn find_artifact(dir: &Path, suffix: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
+fn find_artifact(dir: &Path, suffix: &str) -> anyhow::Result<Option<PathBuf>> {
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read {}", dir.display()))?
         .flatten()
         .map(|entry| entry.path())
-        .find(|path| {
+        .filter(|path| {
             path.is_file()
                 && path
                     .file_name()
                     .map(|name| name.to_string_lossy().ends_with(suffix))
                     .unwrap_or(false)
         })
+        .collect();
+    matches.sort();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => bail!(
+            "multiple artifacts matching *{suffix} in {}; keep only the pinned release artifact",
+            dir.display()
+        ),
+    }
 }
 
 /// Merge the pinned app release payloads into one Linux tarball and one
@@ -75,10 +85,17 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
     let windows_root = options.out.join("windows");
     let windows_bundle = windows_root.join(&bundle_name_windows);
     let helper_root = options.out.join("helper");
+    // Check every required download directory before removing any earlier output.
+    for app in &suite.apps {
+        let artifact_dir = options.artifacts.join(&app.name);
+        if !artifact_dir.is_dir() {
+            bail!("missing downloaded release: {}", artifact_dir.display());
+        }
+    }
     let _ = fs::remove_dir_all(&linux_bundle);
     let _ = fs::remove_file(linux_root.join(format!("{bundle_name_linux}.tar.gz")));
-    let _ = fs::remove_dir_all(&windows_root);
-    let _ = fs::remove_dir_all(&helper_root);
+    let _ = fs::remove_dir_all(&windows_bundle);
+    let _ = fs::remove_file(windows_root.join(format!("{bundle_name_windows}.zip")));
     fs::create_dir_all(linux_bundle.join("bin"))?;
     fs::create_dir_all(linux_bundle.join("applications"))?;
     fs::create_dir_all(linux_bundle.join("icons"))?;
@@ -94,7 +111,7 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
         if !artifact_dir.is_dir() {
             bail!("missing downloaded release: {}", artifact_dir.display());
         }
-        let linux_tar = find_artifact(&artifact_dir, "-linux.tar.gz");
+        let linux_tar = find_artifact(&artifact_dir, "-linux.tar.gz")?;
         if let Some(tarball) = linux_tar {
             linux_seen = true;
             let unpack = tmp.path().join(format!("{}-linux", app.name));
@@ -117,7 +134,7 @@ pub fn assemble(root: &Path, options: &AssembleOptions) -> anyhow::Result<()> {
                 }
             }
         }
-        let windows_zip = find_artifact(&artifact_dir, "-windows-x64.zip");
+        let windows_zip = find_artifact(&artifact_dir, "-windows-x64.zip")?;
         if let Some(zip) = windows_zip {
             windows_seen = true;
             let destination = windows_bundle.join("apps").join(&app.name);
@@ -525,7 +542,7 @@ fn stage_native_bundle_plugin(
 
     let id = plugin.id.name();
     let destination_root = bundle.join("plugins").join(id);
-    let files = plugins::package_files(&payload_dir)?;
+    let files = plugins::staged_package_files(&payload_dir)?;
     let mut owned = Vec::with_capacity(files.len());
     for relative in &files {
         let relative = slash_relative_path(relative);
@@ -593,7 +610,7 @@ fn verify_native_plugin_payload(
         plugins::normalize_manifest_path(library),
     ];
     expected.sort();
-    let mut actual = plugins::package_files(payload_dir)?
+    let mut actual = plugins::staged_package_files(payload_dir)?
         .iter()
         .map(|file| slash_relative_path(file))
         .collect::<Vec<_>>();

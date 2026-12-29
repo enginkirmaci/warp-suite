@@ -9,8 +9,12 @@ for apps and plugin packages (`packages list/on/off`); the guides below cover
 the build and publish side first and the package lifecycle after.
 
 The exit status is the contract: `0` means every selected step succeeded, any
-other value prints `warp-installer: <cause>` on stderr. `--help` is grouped by
-workflow, and `warp-installer --version` names the engine build.
+other value prints `warp-installer: <cause>` on stderr. One deliberate
+exception: `channel publish` exits `0` when a selected package is `unavailable`
+(for example a dirty or non-`main` checkout), keeping its previous artifact and
+recording `source_available: false`; build failures (`failed`) still exit
+non-zero. `--help` is grouped by workflow, and `warp-installer --version` names
+the engine build.
 
 ## Know which checkout you are in
 

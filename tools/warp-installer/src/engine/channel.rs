@@ -1252,7 +1252,12 @@ pub fn publish(
 
     for app in selected {
         if !app.supports(platform) {
-            summary.skipped.push(app.name.clone());
+            if options.apps.is_empty() {
+                summary.skipped.push(app.name.clone());
+            } else {
+                println!("error        {}: not available on {platform}", app.name);
+                summary.failed.push(app.name.clone());
+            }
             continue;
         }
         let id = PackageId::app(&app.name)
@@ -1517,7 +1522,12 @@ fn publish_local(
 
     for app in selected {
         if !app.supports(platform) {
-            summary.skipped.push(app.name.clone());
+            if explicit {
+                println!("error        {}: not available on {platform}", app.name);
+                summary.failed.push(app.name.clone());
+            } else {
+                summary.skipped.push(app.name.clone());
+            }
             continue;
         }
         let id = PackageId::app(&app.name)

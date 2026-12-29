@@ -479,7 +479,14 @@ fn same_source(left: &CatalogSource, right: &CatalogSource) -> bool {
                     .zip(right.path.as_deref())
                     .is_some_and(|(left, right)| same_normalized_path(left, right))
         }
-        SourceKind::LocalBuild => left.kind == SourceKind::LocalBuild,
+        SourceKind::LocalBuild => {
+            left.kind == SourceKind::LocalBuild
+                && left
+                    .path
+                    .as_deref()
+                    .zip(right.path.as_deref())
+                    .is_some_and(|(left, right)| same_normalized_path(left, right))
+        }
         SourceKind::LocalPlugin => left.kind == SourceKind::LocalPlugin,
     }
 }
@@ -519,8 +526,11 @@ fn resolve_source_for(
                 .copied()
                 .filter(|source| source.available)
                 .collect();
+            if available.is_empty() {
+                ensure_source_available(matching[0])?;
+            }
             if available.len() != 1 {
-                return Err(ambiguity_error(&package.id, matching.into_iter()));
+                return Err(ambiguity_error(&package.id, available.into_iter()));
             }
             return Ok(available[0].clone());
         }
@@ -1115,6 +1125,15 @@ fn prepare_plugin_payload(
     let relative_files = plugins::package_files(source_dir)
         .with_context(|| format!("list plugin package `{id}` at {}", source_dir.display()))?;
     let install_dir = roots.station_plugins.join(id.name());
+    let source_path = normalize_path(source_dir);
+    let install_path = normalize_path(&install_dir);
+    if source_path.starts_with(&install_path) || install_path.starts_with(&source_path) {
+        bail!(
+            "plugin source directory {} overlaps its install directory {}",
+            source_path.display(),
+            install_path.display()
+        );
+    }
     let mut copies = Vec::with_capacity(relative_files.len());
     let mut files = Vec::with_capacity(relative_files.len());
     for relative in relative_files {
@@ -2393,8 +2412,10 @@ fn install_with(
                     new_records.push(record);
                 }
                 PreparedInstall::LocalPluginBuild { spec } => {
+                    let updating_this =
+                        update_installed && &id == root_id && previous_root.is_some();
                     let mut planned_files = spec.files.clone();
-                    if let Some(previous) = &previous_root {
+                    if updating_this && let Some(previous) = &previous_root {
                         planned_files.extend(previous.files.iter().cloned());
                     }
                     committed.push(RollbackInstall {
@@ -2404,10 +2425,14 @@ fn install_with(
                         plugin_dir: Some(spec.install_dir.clone()),
                         files: capture_planned_snapshots(&planned_files)?,
                     });
-                    let previous_files = previous_root
-                        .as_ref()
-                        .map(|record| record.files.clone())
-                        .unwrap_or_default();
+                    let previous_files = if updating_this {
+                        previous_root
+                            .as_ref()
+                            .map(|record| record.files.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let files = install::write_local_plugin_payload(&spec, &previous_files)
                         .with_context(|| {
                             format!("install `{id}` from {}", spec.payload_root.display())
@@ -3064,6 +3089,9 @@ fn off_with(
         }
         if removal.bundle_membership {
             bundle_state.packages.retain(|package| package != id);
+            let deleted: std::collections::BTreeSet<&PathBuf> =
+                removal.delete_files.iter().collect();
+            bundle_state.files.retain(|file| !deleted.contains(file));
             for key in &removal.bundle_app_keys {
                 bundle_state.apps.remove(key);
             }
@@ -4253,6 +4281,14 @@ fn read_local_plugin_package(
             "local plugin package {} contains a manifest for `plugin:{}`, not `{id}`",
             folder.display(),
             manifest.id
+        );
+    }
+    let platform = host_platform();
+    if !manifest.supports(platform) {
+        bail!(
+            "plugin `{}` is not available on {platform} (platforms: {})",
+            manifest.id,
+            manifest.platforms.join(", ")
         );
     }
     plugins::validate_package_members(folder, &manifest)

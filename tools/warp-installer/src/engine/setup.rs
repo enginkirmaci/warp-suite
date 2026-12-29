@@ -26,7 +26,9 @@ pub fn setup(root: &Path, options: &SetupOptions) -> anyhow::Result<()> {
     let suite = Suite::load(root)?;
     let plugin_pins = plugins::repo_pins(&suite)?;
     let root = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let source = canonicalize(&options.source).unwrap_or_else(|_| options.source.clone());
+    let source = canonicalize(&options.source).unwrap_or_else(|_| {
+        std::path::absolute(&options.source).unwrap_or_else(|_| options.source.clone())
+    });
     let shared_target = shared_target(&root);
     let mut errors = 0_u32;
 
@@ -229,6 +231,10 @@ fn shared_target(root: &Path) -> PathBuf {
 
 /// Make `apps/<name>` a directory link to the checkout.
 fn link_checkout(link: &Path, target: &Path, options: &SetupOptions) -> anyhow::Result<bool> {
+    let resolved_target = canonicalize(target)
+        .or_else(|_| std::path::absolute(target))
+        .unwrap_or_else(|_| target.to_path_buf());
+    let target = resolved_target.as_path();
     match std::fs::symlink_metadata(link) {
         Ok(metadata) => {
             if git::link_points_to(link, target) {
@@ -652,5 +658,45 @@ mod tests {
             "verbatim path in {kit_config}"
         );
         setup(&root, &options).expect("second setup");
+    }
+
+    #[test]
+    fn link_checkout_resolves_relative_targets_from_cwd() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("checkout-dir");
+        fs::create_dir_all(&target).expect("target dir");
+        let cwd = std::env::current_dir().expect("cwd");
+        let canonical_target = canonicalize(&target).expect("canonical target");
+        let canonical_cwd = canonicalize(&cwd).expect("canonical cwd");
+
+        // Build a relative path from cwd to target without changing process cwd.
+        let base_components: Vec<_> = canonical_cwd.components().collect();
+        let target_components: Vec<_> = canonical_target.components().collect();
+        let common = base_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in common..base_components.len() {
+            relative.push("..");
+        }
+        for component in &target_components[common..] {
+            relative.push(component.as_os_str());
+        }
+
+        let link = tmp.path().join("link");
+        let options = SetupOptions {
+            source: cwd,
+            check: false,
+            dry_run: false,
+            clone_missing: true,
+            replace_target: false,
+        };
+        link_checkout(&link, &relative, &options).expect("link relative target");
+        assert!(
+            git::link_points_to(&link, &target),
+            "link resolves to target"
+        );
     }
 }

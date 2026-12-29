@@ -10,7 +10,6 @@ use anyhow::{Context, anyhow, bail};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use warpui_kit_platform::registry::{self, AppsFile, SUITE_APPS};
 
 pub mod engine;
@@ -36,20 +35,18 @@ or invalid entries and leaves valid ones alone. set records explicit paths
 and is meant for installers and deployment scripts.
 ";
 
-const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-// The locked section is a small read-modify-write; a lock older than this is
-// a crashed helper, not a slow one.
-const LOCK_STALE_AFTER: Duration = Duration::from_secs(2);
-
 /// Serialize the read-modify-write helpers. The registry's atomic replace
-/// protects readers; this lock protects two helpers from each other.
+/// protects readers; this OS file lock protects two helpers from each other.
+/// The sidecar file is never deleted, and the OS releases the lock when the
+/// holder exits or drops the handle, so a crashed helper cannot leave a lock
+/// behind and a slow live holder's lock is never stolen.
 pub(crate) struct RegistryLock {
-    path: PathBuf,
+    file: std::fs::File,
 }
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
@@ -64,40 +61,16 @@ pub(crate) fn lock_registry(registry_path: &Path) -> anyhow::Result<RegistryLock
     {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let deadline = Instant::now() + LOCK_TIMEOUT;
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(_) => return Ok(RegistryLock { path: lock_path }),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_is_stale(&lock_path) {
-                    let _ = std::fs::remove_file(&lock_path);
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    bail!(
-                        "the app registry is locked by another warp-installer process ({})",
-                        lock_path.display()
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("create lock {}", lock_path.display()));
-            }
-        }
-    }
-}
-
-fn lock_is_stale(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > LOCK_STALE_AFTER)
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    Ok(RegistryLock { file })
 }
 
 /// Run the helper against the user's registry.
@@ -541,5 +514,45 @@ mod tests {
             file.path("warp-notes"),
             Some(notes_bundle.join("warp-notes"))
         );
+    }
+
+    #[test]
+    fn registry_lock_is_os_backed_and_survives_existing_sidecar_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry_path = dir.path().join("apps.json");
+        let lock_path = registry_path.with_file_name("apps.json.lock");
+        // Pre-existing sidecar files (e.g. left by an earlier run) never block acquisition.
+        std::fs::write(&lock_path, b"").expect("seed lock file");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let holder_path = registry_path.clone();
+            let holder = scope.spawn(move || {
+                let _guard = lock_registry(&holder_path).expect("first lock");
+                held_tx.send(()).expect("signal held");
+                release_rx.recv().expect("wait release");
+            });
+            held_rx.recv().expect("wait lock held");
+            // A second open handle cannot take the OS lock while the first holds it.
+            let contender = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .expect("open sidecar");
+            assert!(
+                contender.try_lock().is_err(),
+                "live holder's lock must not be acquirable by another handle"
+            );
+            drop(contender);
+            release_tx.send(()).expect("signal release");
+            holder.join().expect("holder thread");
+        });
+
+        // Drop must release the lock without deleting the sidecar file from under others.
+        assert!(lock_path.is_file(), "sidecar lock file is left in place");
+        let reacquired = lock_registry(&registry_path).expect("reacquire after release");
+        assert!(lock_path.is_file(), "live lock file is never unlinked");
+        drop(reacquired);
     }
 }

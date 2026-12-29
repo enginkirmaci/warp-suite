@@ -5868,6 +5868,96 @@ fn whole_bundle_plugin_off_keeps_the_app_and_bundle_membership_consistent() {
 }
 
 #[test]
+fn bundle_uninstall_keeps_plugin_files_reinstalled_from_another_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bundle = write_installable_bundle_with_plugins(
+        tmp.path(),
+        &[BundleApp {
+            id: "warp-snapit",
+            name: "Warp SnapIt",
+            version: "0.2.50",
+            requires: &[],
+        }],
+        &[BundlePlugin {
+            id: "focus-tool",
+            name: "Focus Tool",
+            version: "1.0.0",
+            requires: &[],
+            executable: Some("bin/focus-tool"),
+        }],
+    );
+    let install = install_bundle(&home, &bundle);
+    assert!(install.status.success(), "{}", text(&install));
+
+    let off = run_in(&home, &home, &["packages", "off", "plugin:focus-tool"]);
+    assert!(off.status.success(), "{}", text(&off));
+    let plugin_dir = home.join(".warp/station/plugins/focus-tool");
+    assert!(!plugin_dir.join("plugin.json").exists());
+
+    let local_source = tmp.path().join("local-focus-source");
+    write_file(
+        &local_source.join("plugin.json"),
+        &plugin_manifest(
+            "focus-tool",
+            "Focus Tool",
+            "1.0.0",
+            &[],
+            Some("bin/focus-tool"),
+        )
+        .to_string(),
+    );
+    let local_exe = local_source.join("bin/focus-tool");
+    write_file(&local_exe, "local focus binary");
+    set_executable(&local_exe);
+
+    let mut packages = read_json(&home.join(".warp/packages.json"));
+    packages["local_sources"]["plugin:focus-tool"] =
+        json!({ "kind": "local-plugin", "folder": local_source });
+    write_file(
+        &home.join(".warp/packages.json"),
+        &serde_json::to_string_pretty(&packages).expect("json"),
+    );
+    let on = run_in(
+        &home,
+        &home,
+        &[
+            "packages",
+            "on",
+            "plugin:focus-tool",
+            "--source",
+            "local-plugin",
+        ],
+    );
+    assert!(on.status.success(), "{}", text(&on));
+    assert!(plugin_dir.join("plugin.json").is_file());
+
+    // Reinsert a stale bundle file entry to exercise ownership protection too.
+    let state_path = home.join(".warp/bundle-install.json");
+    let mut state = read_json(&state_path);
+    let stale_file = plugin_dir.join("plugin.json");
+    state["files"]
+        .as_array_mut()
+        .expect("bundle files")
+        .push(json!(stale_file));
+    write_file(
+        &state_path,
+        &serde_json::to_string_pretty(&state).expect("json"),
+    );
+
+    let uninstall = run_in(&home, &home, &["uninstall", "--bundle", "--yes"]);
+    assert!(uninstall.status.success(), "{}", text(&uninstall));
+    assert!(!home.join(".local/bin/warp-snapit").exists());
+    assert!(
+        plugin_dir.join("plugin.json").is_file() && plugin_dir.join("bin/focus-tool").is_file(),
+        "uninstall --bundle must not delete a plugin now owned by another source"
+    );
+    let packages = read_json(&home.join(".warp/packages.json"));
+    assert!(packages["packages"].get("plugin:focus-tool").is_some());
+}
+
+#[test]
 fn retired_channel_packages_are_listed_unavailable_and_refuse_install() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");

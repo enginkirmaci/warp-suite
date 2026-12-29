@@ -665,7 +665,13 @@ pub(super) fn prepare_local_plugin_payload(
             manifest.platforms.join(", ")
         );
     }
-    let relative_files = plugins::package_files(payload_root)
+    plugins::validate_staged_package_members(payload_root, &manifest, true).with_context(|| {
+        format!(
+            "validate plugin package `{id}` at {}",
+            payload_root.display()
+        )
+    })?;
+    let relative_files = plugins::staged_package_files(payload_root)
         .with_context(|| format!("list plugin package `{id}` at {}", payload_root.display()))?;
     let install_dir = roots.station_plugins.join(id.name());
     let mut copies = Vec::with_capacity(relative_files.len());
@@ -1094,6 +1100,7 @@ pub fn install_local(
     if state_changed {
         save_state(state_path, &state)?;
     }
+    let mut registry_baseline = raw_packages.clone();
     for step in planned {
         let payload = PayloadInfo {
             app_id: &step.app_name,
@@ -1125,6 +1132,11 @@ pub fn install_local(
         installed.mode = "local".to_string();
         state.apps.insert(step.app_name.clone(), installed);
         save_state(state_path, &state)?;
+        if let Some(record) =
+            local_app_record(&known_payloads, &effective_packages, &state, &step.app_name)?
+        {
+            write_step_record(&package_registry, &mut registry_baseline, &state, &record)?;
+        }
         if step.updating {
             summary.updated.push(step.app_name.clone());
             println!("updated      {}: {} [local]", step.app_name, step.version);
@@ -1137,6 +1149,7 @@ pub fn install_local(
         let files = write_local_plugin_payload(&step.spec, &step.previous_files)
             .with_context(|| format!("install plugin from {}", step.spec.payload_root.display()))?;
         let record = local_plugin_record(&step.spec.id, &step.spec, &files)?;
+        write_step_record(&package_registry, &mut registry_baseline, &state, &record)?;
         known_plugin_records.push(record);
         let version = &step.spec.manifest.version;
         if step.updating {
@@ -1149,45 +1162,78 @@ pub fn install_local(
     }
     if !dry_run {
         let mut local_records = Vec::new();
-        for (app_name, known) in &known_payloads {
-            let Some(installed) = state.apps.get(app_name) else {
-                continue;
-            };
-            if installed.channel != "local" {
-                continue;
+        for app_name in known_payloads.keys() {
+            if let Some(record) =
+                local_app_record(&known_payloads, &effective_packages, &state, app_name)?
+            {
+                local_records.push(record);
             }
-            let id = PackageId::app(&known.app_id)
-                .with_context(|| format!("app `{}` is not a valid package id", known.app_id))?;
-            let mut record = PackageRecord::new(
-                id.clone(),
-                known.display_name.clone(),
-                installed.version.clone(),
-                installed.platform.clone(),
-                PackageSource::LocalBuild {
-                    payload_root: known.payload_dir.clone(),
-                },
-            );
-            record.files = installed.files.clone();
-            record.executable = Some(installed.executable.clone());
-            record.requires = effective_packages
-                .record(&id)
-                .map(|record| record.requires.clone())
-                .unwrap_or_default();
-            record
-                .validate()
-                .with_context(|| format!("package record `{id}`"))?;
-            local_records.push(record);
         }
         local_records.extend(known_plugin_records);
         super::packages::write_registry_transition(
             &package_registry,
-            &raw_packages,
-            &before_state,
+            &registry_baseline,
+            &state,
             &local_records,
             &[],
         )?;
     }
     Ok(summary)
+}
+
+fn local_app_record(
+    known_payloads: &BTreeMap<String, KnownLocalPayload>,
+    effective_packages: &PackagesFile,
+    state: &ChannelState,
+    app_name: &str,
+) -> anyhow::Result<Option<PackageRecord>> {
+    let Some(known) = known_payloads.get(app_name) else {
+        return Ok(None);
+    };
+    let Some(installed) = state.apps.get(app_name) else {
+        return Ok(None);
+    };
+    if installed.channel != "local" {
+        return Ok(None);
+    }
+    let id = PackageId::app(&known.app_id)
+        .with_context(|| format!("app `{}` is not a valid package id", app_name))?;
+    let mut record = PackageRecord::new(
+        id.clone(),
+        known.display_name.clone(),
+        installed.version.clone(),
+        installed.platform.clone(),
+        PackageSource::LocalBuild {
+            payload_root: known.payload_dir.clone(),
+        },
+    );
+    record.files = installed.files.clone();
+    record.executable = Some(installed.executable.clone());
+    record.requires = effective_packages
+        .record(&id)
+        .map(|record| record.requires.clone())
+        .unwrap_or_default();
+    record
+        .validate()
+        .with_context(|| format!("package record `{id}`"))?;
+    Ok(Some(record))
+}
+
+fn write_step_record(
+    package_registry: &PackageRegistry,
+    baseline: &mut PackagesFile,
+    state: &ChannelState,
+    record: &PackageRecord,
+) -> anyhow::Result<()> {
+    super::packages::write_registry_transition(
+        package_registry,
+        baseline,
+        state,
+        std::slice::from_ref(record),
+        &[],
+    )?;
+    baseline.insert(record.clone())?;
+    Ok(())
 }
 
 fn install_windows(
@@ -1963,7 +2009,18 @@ pub fn install_bundle(
     }
     running::close_running(&targets, close)?;
     if let Some(previous) = &previous {
-        remove_bundle_state_files(previous, &previous_package_files, registry_path)?;
+        let previous_swept = if is_legacy_bundle_state(previous) {
+            Vec::new()
+        } else {
+            suite_records_to_sweep(packages, previous)?
+        };
+        remove_bundle_state_files(
+            previous,
+            &previous_package_files,
+            registry_path,
+            packages,
+            &previous_swept,
+        )?;
     }
     let (mut state, shortcuts) = match kind {
         BundleKind::Linux => (
@@ -2993,10 +3050,27 @@ fn remove_bundle_state_files(
     state: &BundleInstallState,
     package_files: &[PathBuf],
     registry_path: &Path,
+    packages: &PackageRegistry,
+    swept: &[PackageRecord],
 ) -> anyhow::Result<usize> {
     let mut files = BTreeSet::new();
     files.extend(state.files.iter().cloned());
     files.extend(package_files.iter().cloned());
+    // Files may have been removed with `packages off` and then reinstalled from
+    // a channel or local build at the same paths. Never delete files currently
+    // owned by a package outside the records this bundle sweep removes. Legacy
+    // bundles never read the package registry.
+    if !is_legacy_bundle_state(state) {
+        let swept_ids: BTreeSet<&PackageId> = swept.iter().map(|record| &record.id).collect();
+        let current_packages = packages.load()?;
+        let protected: BTreeSet<&PathBuf> = current_packages
+            .packages
+            .values()
+            .filter(|record| !swept_ids.contains(&record.id))
+            .flat_map(|record| record.files.iter().chain(record.executable.iter()))
+            .collect();
+        files.retain(|file| !protected.contains(file));
+    }
     let current = std::env::current_exe().ok();
     let mut removed = 0;
     let mut failures = Vec::new();
@@ -3026,11 +3100,7 @@ fn remove_bundle_state_files(
             remove_autostart_values(executable);
         }
         for (app, executable) in &state.apps {
-            if let Some(parent) = executable.parent()
-                && parent.file_name().is_some_and(|name| name == app.as_str())
-            {
-                let _ = fs::remove_dir_all(parent);
-            }
+            prune_empty_app_dir(executable, app);
         }
     }
     let _lock = lock_registry(registry_path)?;
@@ -3083,7 +3153,8 @@ fn uninstall_bundle_files(
         }
     }
     let package_files: Vec<PathBuf> = package_files.into_iter().collect();
-    let removed = remove_bundle_state_files(&state, &package_files, registry_path)?;
+    let removed =
+        remove_bundle_state_files(&state, &package_files, registry_path, packages, records)?;
     for record in records {
         if record.kind == PackageKind::Plugin
             && let Some(install_dir) = &record.install_dir

@@ -196,7 +196,7 @@ impl Suite {
         let mut apps = Vec::with_capacity(config.apps.len());
         for (name, pin) in &config.apps {
             let dir = root.join("apps").join(name);
-            let (manifest, version) = load_app_checkout(&dir);
+            let (manifest, version) = load_app_checkout(&dir)?;
             apps.push(App {
                 name: name.clone(),
                 pin: pin.clone(),
@@ -254,7 +254,7 @@ pub struct Standalone {
 
 impl Standalone {
     pub fn load(root: &Path) -> anyhow::Result<Self> {
-        let (manifest, version) = load_app_checkout(root);
+        let (manifest, version) = load_app_checkout(root)?;
         let version = version.ok_or_else(|| {
             anyhow::anyhow!(
                 "{} is not an app checkout with app.toml and version.toml",
@@ -305,14 +305,21 @@ impl Standalone {
     }
 }
 
-fn load_app_checkout(dir: &Path) -> (AppConfig, Option<String>) {
-    let manifest = std::fs::read_to_string(dir.join("app.toml"))
-        .ok()
-        .and_then(|text| toml::from_str::<AppFile>(&text).ok())
-        .map(|file| file.app)
-        .unwrap_or_default();
+fn load_app_checkout(dir: &Path) -> anyhow::Result<(AppConfig, Option<String>)> {
+    let app_toml = dir.join("app.toml");
+    let manifest = match std::fs::read_to_string(&app_toml) {
+        Ok(text) => {
+            toml::from_str::<AppFile>(&text)
+                .with_context(|| format!("parse {}", app_toml.display()))?
+                .app
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", app_toml.display()));
+        }
+    };
     let version = facts::read_version(dir).ok();
-    (manifest, version)
+    Ok((manifest, version))
 }
 
 fn title_case(value: &str) -> String {
@@ -405,6 +412,25 @@ mod tests {
             "{error}"
         );
         assert_eq!(suite.select(&[]).expect("all").len(), 1);
+    }
+
+    #[test]
+    fn malformed_app_toml_is_reported_instead_of_defaulting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            &dir.path().join("suite.toml"),
+            "[suite]\nversion = \"0.1.0\"\n[apps.demo]\nrepo = \"x/demo\"\ntag = \"v0.1.0\"\n",
+        );
+        write(
+            &dir.path().join("apps/demo/app.toml"),
+            "[app]\nlinux_skip = \"yes\"\nwindows_skip = true\n",
+        );
+        let error = Suite::load(dir.path()).expect_err("type error must fail");
+        assert!(error.to_string().contains("app.toml"), "{error:#}");
+
+        // A missing app.toml still means defaults.
+        fs::remove_file(dir.path().join("apps/demo/app.toml")).expect("remove app.toml");
+        assert!(Suite::load(dir.path()).is_ok());
     }
 
     #[test]

@@ -97,10 +97,10 @@ impl SyncOutcome {
     }
 }
 
-fn commit_count(dir: &Path, spec: &str) -> u32 {
-    git_text_opt(dir, &["rev-list", "--count", spec])
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+fn commit_count(dir: &Path, spec: &str) -> Option<u32> {
+    git_text_opt(dir, &["rev-list", "--count", spec])?
+        .parse()
+        .ok()
 }
 
 /// Fetch `origin` and fast-forward `main`. Uncommitted tracked changes, a
@@ -136,8 +136,15 @@ pub fn sync_checkout(dir: &Path, check: bool, dry_run: bool) -> SyncOutcome {
         return SyncOutcome::new(SyncStatus::Error, format!("fetch failed: {error:#}"));
     }
     let before = short_head(dir).unwrap_or_else(|| "?".to_string());
-    let ahead = commit_count(dir, "origin/main..HEAD");
-    let behind = commit_count(dir, "HEAD..origin/main");
+    let (Some(ahead), Some(behind)) = (
+        commit_count(dir, "origin/main..HEAD"),
+        commit_count(dir, "HEAD..origin/main"),
+    ) else {
+        return SyncOutcome::new(
+            SyncStatus::Error,
+            "could not compare with origin/main (fetch did not provide origin/main)".to_string(),
+        );
+    };
     if check {
         if behind == 0 {
             return SyncOutcome::new(SyncStatus::UpToDate, format!("{before} up to date"));
@@ -162,7 +169,16 @@ pub fn sync_checkout(dir: &Path, check: bool, dry_run: bool) -> SyncOutcome {
             format!("{ahead} ahead, {behind} behind origin/main"),
         );
     }
-    if let Err(error) = git_checked(dir, &["merge", "--ff-only", "origin/main"]) {
+    if let Err(error) = git_checked(
+        dir,
+        &[
+            "-c",
+            "merge.autoStash=false",
+            "merge",
+            "--ff-only",
+            "origin/main",
+        ],
+    ) {
         return SyncOutcome::new(SyncStatus::Error, format!("merge failed: {error:#}"));
     }
     let after = short_head(dir).unwrap_or_else(|| "?".to_string());
@@ -446,6 +462,41 @@ mod tests {
         let outcome = sync_checkout(&repo, false, false);
         assert_eq!(outcome.status, SyncStatus::Skipped);
         assert!(outcome.detail.contains("uncommitted"));
+    }
+
+    #[test]
+    fn sync_reports_error_when_origin_main_does_not_exist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin.git");
+        init_repo(&origin);
+        commit(&origin, "file", "master branch only");
+        git_checked(&origin, &["branch", "-M", "master"]).expect("rename branch master");
+
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        commit(&repo, "file", "local main");
+        let origin_str = origin.to_str().expect("utf8 origin");
+        git_checked(&repo, &["remote", "add", "origin", origin_str]).expect("add origin");
+        // Fetch only master so origin/main never materializes.
+        git_checked(
+            &repo,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/master:refs/remotes/origin/master",
+            ],
+        )
+        .expect("narrow fetch refspec");
+
+        for check in [true, false] {
+            let outcome = sync_checkout(&repo, check, false);
+            assert_eq!(
+                outcome.status,
+                SyncStatus::Error,
+                "missing origin/main must be an error (check={check}): {}",
+                outcome.detail
+            );
+        }
     }
 
     #[test]

@@ -132,6 +132,15 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 /// Copy one regular file, creating parents and preserving Unix mode bits.
 pub fn copy_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    if src == dest
+        || canonicalize(src)
+            .ok()
+            .zip(canonicalize(dest).ok())
+            .is_some_and(|(source, target)| source == target)
+    {
+        // Copying a file onto itself truncates it to zero bytes with fs::copy.
+        return Ok(());
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }

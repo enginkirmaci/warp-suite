@@ -648,6 +648,17 @@ pub fn package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// List the regular files of an already-staged plugin payload (under `dist/`
+/// or an extracted archive). Unlike [`package_files`], this never asks git for
+/// tracked files: a staged payload sits inside a checkout's ignored `dist/`
+/// directory, where `is-inside-work-tree` is true but `git ls-files` is empty.
+pub fn staged_package_files(package_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = directory_package_files(package_dir)?;
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 fn is_git_checkout(package_dir: &Path) -> bool {
     git::is_repo(package_dir)
 }
@@ -786,6 +797,27 @@ fn validate_package_members_inner(
     let files = package_files(package_dir)?;
     let listed: BTreeSet<String> = files.iter().map(|file| slash_relative(file)).collect();
     let tracked = is_git_checkout(package_dir);
+    validate_listed_members(&listed, tracked, manifest, require_library)
+}
+
+/// Check that a staged payload carries its manifest and its current-platform
+/// executable and library on disk (no git tracking involved).
+pub(crate) fn validate_staged_package_members(
+    package_dir: &Path,
+    manifest: &PluginManifest,
+    require_library: bool,
+) -> anyhow::Result<()> {
+    let files = staged_package_files(package_dir)?;
+    let listed: BTreeSet<String> = files.iter().map(|file| slash_relative(file)).collect();
+    validate_listed_members(&listed, false, manifest, require_library)
+}
+
+fn validate_listed_members(
+    listed: &BTreeSet<String>,
+    tracked: bool,
+    manifest: &PluginManifest,
+    require_library: bool,
+) -> anyhow::Result<()> {
     if !listed.contains(PLUGIN_MANIFEST_FILE) {
         if tracked {
             bail!("plugin.json is not tracked in the git package; add and commit it");

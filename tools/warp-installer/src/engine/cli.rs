@@ -411,7 +411,12 @@ fn build_command(args: &[String]) -> anyhow::Result<()> {
     let mut failed_apps = Vec::new();
     for app in selected_apps {
         if !app.supports(platform) {
-            println!("skip         {}: not built on {platform}", app.name);
+            if apps.is_empty() {
+                println!("skip         {}: not built on {platform}", app.name);
+            } else {
+                println!("error        {}: not available on {platform}", app.name);
+                failed_apps.push(app.name.clone());
+            }
             continue;
         }
         if changed {
@@ -595,9 +600,33 @@ fn channel_command(args: &[String]) -> anyhow::Result<()> {
     };
     let rest = &args[1..];
     match sub {
+        "list"
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+        {
+            println!("{}", usage());
+            Ok(())
+        }
         "list" => channel_list(rest),
         "set" => channel_set(rest),
+        "default"
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+        {
+            println!("{}", usage());
+            Ok(())
+        }
         "default" => channel_default(rest),
+        "publish"
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+        {
+            println!("{}", usage());
+            Ok(())
+        }
         "publish" => channel_publish(rest),
         "help" | "--help" | "-h" => {
             println!("{}", usage());
@@ -690,9 +719,10 @@ fn channel_set(rest: &[String]) -> anyhow::Result<()> {
 }
 
 fn channel_default(rest: &[String]) -> anyhow::Result<()> {
-    let Some(name) = rest.first() else {
-        bail!("channel default needs a name");
-    };
+    if rest.len() != 1 {
+        bail!("channel default takes exactly one channel name");
+    }
+    let name = &rest[0];
     let path = channel_config_path();
     let mut config = channel::load_channels(&path)?;
     if !config.channels.contains_key(name) {
@@ -1017,23 +1047,23 @@ fn uninstall_command(args: &[String], registry_path: &Path) -> anyhow::Result<()
             packages::legacy_package_id(name, local)
         })
         .collect::<anyhow::Result<_>>()?;
-    for name in names {
+    let mut registry_baseline = raw_packages.clone();
+    for (name, removed_id) in names.into_iter().zip(removed_ids.iter().cloned()) {
         let Some(installed) = state.apps.get(&name).cloned() else {
             continue;
         };
         let removed = install::uninstall(&name, &installed, registry_path, &mut close)?;
         state.apps.remove(&name);
         install::save_state(&state_path, &state)?;
-        println!("uninstalled  {name} ({removed} files)");
-    }
-    if !removed_ids.is_empty() {
         packages::write_registry_transition(
             &package_registry,
-            &raw_packages,
-            &before_state,
+            &registry_baseline,
+            &state,
             &[],
-            &removed_ids,
+            std::slice::from_ref(&removed_id),
         )?;
+        registry_baseline.remove(&removed_id);
+        println!("uninstalled  {name} ({removed} files)");
     }
     Ok(())
 }
