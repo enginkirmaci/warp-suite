@@ -40,29 +40,40 @@ pub fn title_height() -> Pixels {
 /// The box alone, so a caller can seat slots around the text: the search
 /// field's icon and its `Ctrl K` chip, or a compact 26-high tag field.
 ///
-/// `focus` is the handle of the widget that will live inside: the box tracks
-/// it, so the border turns `accent-ink` while that widget holds focus (the
-/// style is resolved when the box paints, so it moves without a re-render),
+/// `focus` is the handle of the widget that lives inside, and the box reads it
+/// only to paint its edge: it turns `accent-ink` while that widget holds focus,
 /// and a press anywhere in the box — including its padding — focuses the
 /// widget, as the prototype's `<label class="field">` does.
+///
+/// The box must **not** track that handle. One focus handle owns one
+/// accessibility node, and that node belongs to the widget inside
+/// (gpui-component's editor registers it as the `TextInput` with the label,
+/// placeholder and value). A box that tracked the same handle became the
+/// focused element — it has an id but no role — so GPUI logged
+/// `focused element ... has no accessibility node` on every frame with
+/// accessibility on, and a screen reader announced the whole window instead of
+/// the field the person was typing in. The pressed-in padding and caret
+/// placement keep working through the press handler; the edge follows
+/// `is_focused`, which is read when the box is built and repainted by the
+/// focus change itself.
 pub fn boxed(
     id: impl Into<ElementId>,
     focus: &FocusHandle,
-    _window: &Window,
+    window: &Window,
     height: Pixels,
 ) -> Stateful<Div> {
-    let handle = focus.clone();
     let press_handle = focus.clone();
     let id = id.into();
     // the id doubles as the debug selector, so a probe reaches the box by the
     // name the app gave it
     let selector = shell::selector_for(&id);
+    let focused = focus.is_focused(window);
     div()
         .id(id)
         .debug_selector(move || selector.clone())
-        .track_focus(&handle)
         // the design's `.field:focus-within { border-color: var(--accent-ink) }`
-        .focus(|style| style.border_color(palette::accent_ink()))
+        .when(focused, |box_| box_.border_color(palette::accent_ink()))
+        .when(!focused, |box_| box_.border_color(palette::hairline()))
         .flex()
         .flex_row()
         .items_center()
@@ -74,7 +85,6 @@ pub fn boxed(
         .rounded(px(6.))
         .bg(palette::well())
         .border_1()
-        .border_color(palette::hairline())
         // the value is `text` whatever the row it sits in paints; the widget's
         // placeholder keeps the kit's `text-3`
         .text_color(palette::text())

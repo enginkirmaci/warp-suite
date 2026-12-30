@@ -181,7 +181,14 @@ The steps are role names, so code written for the old 8 to 11.5 ladder compiles
 and simply draws larger; a hand-sized control around such text needs its height
 checked.
 
-**Fields go through `warpui_kit_core::field`.** `field::text` and `mono` build
+**Fields go through `warpui_kit_core::field`.** The box is the field's
+*surface*; it never owns focus. gpui-component's editor inside registers the
+`TextInput` accessibility node (role, label, placeholder, value) and tracks the
+state's focus handle, so a wrapper that tracks the same handle becomes a
+second, role-less candidate and the one GPUI reports as focused: a screen
+reader then announces the whole window instead of the field. `field::boxed`
+reads `is_focused` only to paint `accent-ink` and keeps its press-to-focus for
+the padding; the focus handle belongs to the widget. `field::text` and `mono` build
 the complete box and seat the kit input at `field_size()` (the body step);
 `area` and `mono_area` build the multi-line box on the XSmall control with body
 or mono text. `field_size_at(px)` is for another step. A raw `Input` takes
