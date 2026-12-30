@@ -651,7 +651,12 @@ together. When one changes, update the other side in the **same** commit.
   owner is refused (never used or replaced). Commands are `ping`, `status`,
   `models`, `run-prompt`, `run`, `runs`, `cancel`, `subscribe`/`unsubscribe`,
   `harness`, `asks`, `settings`/`settings-set`, `shutdown`, `gui-attach`,
-  `gui-reply` and the GUI-only `open-workspace`/`new-chat`. `run-prompt`
+  `gui-reply` and the GUI-only `open-workspace`/`new-chat`. One message `info`
+  object describes a message on every path — the `harness transcript` answer's
+  `messages[].message` and the live `harness-event` `type: "message"` frame
+  carry the same `id`, `role`, `time`, `providerID`, `modelID`, optional
+  `variant`, `tokens`, `cost` and `error` (additive fields only; a message
+  without an effort tier or tokens omits them). `run-prompt`
   answers immediately with a durable `{run, state}`; it also accepts optional
   `attachments` (`[{filename, mime, data}]`, base64 `data`, bounded by the
   door's 8 MB frame; `prompt` may be empty only with attachments) for files
