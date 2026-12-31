@@ -116,7 +116,11 @@ debug = "line-tables-only"
 
 # One release profile for the whole suite (cargo reads these only from the
 # workspace root; per-member [profile.*] tables are ignored).
+# codegen-units = 16 keeps Thin LTO on while letting LLVM parallelize codegen
+# and LTO backend modules across cores for faster local release installs
+# (`install --local --build`). Standalone app-repo builds use each app repo's
+# own [profile.release].
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true
