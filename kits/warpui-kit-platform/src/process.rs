@@ -2,7 +2,7 @@
 //!
 //! Every release app is a Windows GUI-subsystem executable, so it has no
 //! console to hand down. Windows opens a fresh console window for every
-//! console-subsystem child (git, gh, cmd, dsh, opencode, …) spawned without
+//! console-subsystem child (git, gh, cmd, opencode, …) spawned without
 //! `CREATE_NO_WINDOW`; one unguarded background read flashes a command window.
 //! [`hide_console`] is the one definition every caller routes through, so the
 //! apps and the kit cannot drift on the flag.

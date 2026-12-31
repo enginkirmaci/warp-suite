@@ -40,7 +40,7 @@ split Changes diff.
 
 ![Warp Station](docs/screenshots/warp-station.png)
 
-**Warp Agent** — a DeepSeek Harness chat answering from the open repository.
+**Warp Agent** — an agent chat answering from the open repository.
 
 ![Warp Agent](docs/screenshots/warp-agent.png)
 

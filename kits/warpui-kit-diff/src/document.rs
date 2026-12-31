@@ -587,8 +587,8 @@ pub struct HunkText<'a> {
 /// Build a unified patch from hunks a tool reports as text pairs.
 ///
 /// Some backends carry an applied change as the before/after text of each hunk
-/// instead of patch text (dsh's `write`, `edit` and `apply_patch` results do),
-/// so a chat that only renders patches would show nothing for them. Re-diffing
+/// instead of patch text, so a chat that only renders patches would show
+/// nothing for them. Re-diffing
 /// each pair into the unified form [`DiffDocument::parse`] reads keeps one
 /// renderer for git patches and tool hunks alike.
 ///

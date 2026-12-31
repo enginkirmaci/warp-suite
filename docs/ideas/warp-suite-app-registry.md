@@ -34,7 +34,7 @@ Portable is the unresolved edge. With the registry absolute and apps read-only, 
 - App self-registration or app-written files — violates the single-writer constraint and recreates concurrency and staleness bugs.
 - Package-local manifest fallback — would make the central registry non-authoritative; revisit only if portable self-containment becomes a hard requirement.
 - Runtime launcher or daemon for every launch — extra process and dependency for little gain; the helper is for setup and repair.
-- External tool paths (VS Code, terminal, dsh, opencode, rg, gh) — remain per-app settings.
+- External tool paths (VS Code, terminal, opencode, rg, gh) — remain per-app settings.
 - GUI first-run wizard — installer plus invisible ensure cover the job without adding a step.
 - Migrating old custom executable paths — explicitly rejected; registration is the new contract.
 - Automatic uninstall cleanup — `doctor` detects stale entries; revisit if it becomes noisy.

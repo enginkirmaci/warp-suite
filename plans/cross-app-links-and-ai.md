@@ -417,7 +417,7 @@ when its directory is known.
 - Flow: record the session's working directory (and the harness already in
   the record) in Flow's session file/`Run` (additive; scheduler remains sole
   writer); Flow door exposes the fields needed by `open-chat`. Only then does
-  "Open session in Agent" become reliable for both opencode and dsh worktrees.
+  "Open session in Agent" become reliable across opencode worktrees.
 - Docs: Agent door protocol/fields; cross-app contract for hand-off
   (`new-chat prefill`, no auto-send, Tasks vs repo workspace, defaults
   inheritance); ADR for the Agent hand-off decision (see Contracts).

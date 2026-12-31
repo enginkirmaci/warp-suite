@@ -423,7 +423,7 @@ fold the contracts into the suite. Each slice ends with its gates.
   Run the two draft prompts through `warp-agent-cli run` (or an Agent chat) on
   5 real notes and 5 real blocked runs; judge usefulness and adjust the
   prompts before building UI. No product code. If the output is not worth the
-  key, stop and revisit the MVP. The agent ran one real-Agent (`dsh`) call per
+  key, stop and revisit the MVP. The agent ran one real-Agent (`opencode`) call per
   prompt on synthetic selection and blocked-gate context; both returned
   correct, constraint-following output. The owner's private-content pass
   remains optional.

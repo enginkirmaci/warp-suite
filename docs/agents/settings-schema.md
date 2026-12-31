@@ -371,18 +371,18 @@ runtime source:
 ## Naming
 
 - Keys and string enum values are `snake_case`.
-- One-word brands: `github`, `vscode`, `opencode`, `deepseek`, `snapit`,
+- One-word brands: `github`, `vscode`, `opencode`, `snapit`,
   `azure_devops`, `mcp`, `nuget`.
 - No abbreviations: `server_idle_stop_minutes`,
   `mcp_disabled_workspaces`, `text_size`, `show_tooltips`.
 - `tab` values are the app's display labels (`"Changes"`, `"History"`), not
   enum ids.
 - `RepoSortMode` stays numeric; harness ids stay the stable wire strings
-  `"opencode"`, `"opencode-v2"` and `"dsh"` (display labels are separate).
+  `"opencode"` and `"opencode-v2"` (display labels are separate).
 
 ## warp-station settings
 
-Top level: `schema_version`, `repos`, `opencode`, `deepseek`, `warp_agent`,
+Top level: `schema_version`, `repos`, `opencode`, `warp_agent`,
 `warp_notes`, `plugins`, `general`, `changes`, `files`, `workflow`,
 `notifications`, `palette`, `layout`, plus optional legacy sections
 `pomodoro`, `nuget_local`, `clipboard_password`, `snapit` and `keep_awake`.
@@ -401,7 +401,7 @@ file.
   (`*.git`), `solution_file_pattern` (`*.sln,*.slnx`), `platform_folder_name`
   (`platform`), `vscode_executable` (`code`), `vscode_profile` (""),
   `terminal_executable` (`wt`), `ide_executable` (""), `opencode_executable`
-  (`opencode`), `deepseek_executable` (`dsh`), `enable_terminal` (true),
+  (`opencode`), `enable_terminal` (true),
   `enable_vscode` (true), `enable_visual_studio` (true), `enable_github`
   (true), `github_executable` (`gh`), `enable_azure_devops` (true),
   `azure_devops_pat` (""), `azure_devops_url` (""), `excluded_folders` (null),
@@ -451,7 +451,6 @@ file.
   `keep-awake` plugin seeds its own `enabled` from this on first activation and
   clears it here.
 - `opencode`: `enable_opencode` (false), `default_model` ("").
-- `deepseek`: `enable_deepseek` (false).
 - `warp_agent`: `enable_warp_agent` (true), `harness` (`opencode`),
   `variant` (null). The warp-agent path comes from `~/.warp/apps.json`.
 - `warp_notes`: `enable_warp_notes` (true). The warp-notes path comes from
@@ -543,11 +542,11 @@ passes answer again.
 `workday_start_hour`, `text_size`, `show_tooltips`, `reduce_motion`,
 `mcp_disabled`.
 
-- The harness map is the live setting. `opencode` and `dsh` start enabled,
+- The harness map is the live setting. `opencode` starts enabled,
   `opencode-v2` starts disabled; executables default per registry descriptor.
-- At least one usable backend (`opencode`/`dsh`) stays enabled; the default
-  harness falls back to the first enabled one. A newer reader adds a missing
-  registry entry instead of failing the whole file.
+- At least one usable backend (`opencode`/`opencode-v2`) stays enabled; the
+  default harness falls back to the first enabled one. A newer reader adds a
+  missing registry entry instead of failing the whole file.
 - No v2 URL or password is stored here: the adapter reads the CLI registration
   file at start and after a 401.
 - The CLI-hosted runtime is the single writer of this file; the GUI's settings
@@ -560,7 +559,7 @@ passes answer again.
 `workspaces[]`, `active_workspace`, `model`, `variant`, `agent`, `folder`,
 `sidebar_width`, `sidebar_visible`, `drafts`
 (`KeyMap<String>`), `mcp_disabled_workspaces` (`Vec<String>`),
-`harness_by_session` (`KeyMap<"opencode"|"opencode-v2"|"dsh">`).
+`harness_by_session` (`KeyMap<"opencode"|"opencode-v2">`).
 
 The composer's ↑ prompt history is not in `ui.json`: it lives in
 `~/.warp/agent/prompt_history.jsonl`, one JSON string per line, appended on

@@ -19,7 +19,7 @@ use gpui::{AnyElement, ElementId, FontWeight, SharedString, Window, div, px};
 
 /// One option of a [`segmented`] control. `key` is what the caller gets back
 /// and what its element id is built from, so a probe can name the button
-/// (`group-depth-2`, `auto-fetch-30`, `warp-harness-dsh`).
+/// (`group-depth-2`, `auto-fetch-30`, `warp-harness-opencode`).
 #[derive(Clone)]
 pub struct Choice {
     pub key: SharedString,
@@ -302,8 +302,7 @@ pub fn segmented_sized(
 }
 
 /// A group heading inside a settings page: the prototype's `subhead()`, a
-/// `section` step (16/600) with air above it (`OpenCode`, `DeepSeek`, `Prompt
-/// templates`).
+/// `section` step (16/600) with air above it (`OpenCode`, `Prompt templates`).
 pub fn subhead(title: impl Into<SharedString>) -> AnyElement {
     div()
         .pt_5()

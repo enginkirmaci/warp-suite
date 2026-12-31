@@ -19,7 +19,7 @@ consumer rules are in [`docs/agents/domain.md`](docs/agents/domain.md).
 | **ramp** | The current palette, read through the kit helpers. The only source of colours and accents; app code holds no colour, font family or font size literal. |
 | **door** | A token-authenticated loopback NDJSON interface an app publishes (`ipc.port` + `ipc.token` under `~/.warp/<app>/`) so its siblings can drive it. warp-agent's and warp-flow's doors are contracts. |
 | **native plugin** | A trusted first-party plugin package installed from a channel or suite bundle whose manifest declares `library` + `abi_version`; the host loads its platform library into its own process from a private cache copy. |
-| **harness** | A coding-agent runtime the app can run a chat on, named by a stable wire id (`opencode`, `opencode-v2`, `dsh`). The app reaches it through an adapter, never through its own protocol. |
+| **harness** | A coding-agent runtime the app can run a chat on, named by a stable wire id (`opencode`, `opencode-v2`). The app reaches it through an adapter, never through its own protocol. |
 | **adapter** | The app-side implementation for one harness protocol: process lifecycle, transport and translation into the app's event stream. |
 | **connection** | How the app reaches a harness: it spawns and owns a process (*managed*), or attaches to a service someone else runs (*attached*). |
 | **probe** | A headless UI integration test at `tests/<name>_probe.rs` that builds the real views through the `lib.rs` boundary. |

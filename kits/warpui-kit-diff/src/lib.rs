@@ -54,8 +54,8 @@
 //! double-numbering.
 //!
 //! [`patch_from_hunks`] is the entry for a backend that reports an applied
-//! change as before/after text per hunk instead of patch text (dsh's `write`
-//! and `edit` results do): it re-diffs each pair into the unified form the
+//! change as before/after text per hunk instead of patch text: it re-diffs
+//! each pair into the unified form the
 //! parser above reads, so the same renderer draws git patches and tool hunks.
 //!
 //! Both renderers pin the code family and the caller's `font_detail` size on
