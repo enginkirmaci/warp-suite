@@ -659,8 +659,14 @@ together. When one changes, update the other side in the **same** commit.
   without an effort tier or tokens omits them). `run-prompt`
   answers immediately with a durable `{run, state}`; it also accepts optional
   `attachments` (`[{filename, mime, data}]`, base64 `data`, bounded by the
-  door's 8 MB frame; `prompt` may be empty only with attachments) for files
-  sent with a chat prompt. A client idempotency key dedupes, and
+  door's 8 MB frame; `prompt` may be empty only with attachments or an
+  explicit command/skill) for files sent with a chat prompt. `run-prompt` also
+  takes optional `command` (`{"name", "text"}` or a name string) or `skill`
+  (a skill **id** string plus optional `skill_text`) for composer slash
+  commands/skills so those turns run as tracked, runtime-owned runs instead of
+  untracked `harness run_command` calls (`command` and `skill` together are
+  `invalid:`; omitting both keeps plain-prompt behavior). A client
+  idempotency key dedupes, and
   `run`/`runs`/`cancel` and run subscriptions use stable durable
   ids. Run snapshots/summaries never carry prompts or transcripts, and a
   result survives reconnect and host restart. `status` carries
