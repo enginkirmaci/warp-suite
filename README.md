@@ -651,7 +651,7 @@ together. When one changes, update the other side in the **same** commit.
   owner is refused (never used or replaced). Commands are `ping`, `status`,
   `models`, `run-prompt`, `run`, `runs`, `cancel`, `subscribe`/`unsubscribe`,
   `harness`, `asks`, `settings`/`settings-set`, `shutdown`, `gui-attach`,
-  `gui-reply` and the GUI-only `open-workspace`/`new-chat`. One message `info`
+  `gui-reply` and the GUI-only `open-workspace`/`new-chat`/`open-session`. One message `info`
   object describes a message on every path — the `harness transcript` answer's
   `messages[].message` and the live `harness-event` `type: "message"` frame
   carry the same `id`, `role`, `time`, `providerID`, `modelID`, optional
@@ -672,7 +672,8 @@ together. When one changes, update the other side in the **same** commit.
   result survives reconnect and host restart. `status` carries
   workspaces/sessions (with `parent`, `origin`, `created_ms`, `updated_ms` and
   `ownership`), enabled harnesses, `gui_attached`, the run summary, `asks` and
-  the auto-allow policy; status pushes refresh it. `asks` and `ask` pushes
+  the auto-allow policy; status pushes refresh it. `status.workspaces` omits
+  workspace folders that no longer exist on disk. `asks` and `ask` pushes
   (`asked`/`updated`/`resolved`/`reply-failed`) expose pending permissions and
   questions without transcript content; replies stay in the harness namespace
   (`reply_permission`/`reply_form`). A hidden background session stays out of
@@ -684,10 +685,17 @@ together. When one changes, update the other side in the **same** commit.
   the parent's ownership and `harness send_prompt` turns are client-owned.
   External/unmanaged sessions are never auto-continued, auto-answered or
   auto-deleted, and `run-prompt` into an external session is `invalid:`.
-  `open-workspace`/`new-chat` require an attached GUI: without one they answer
+  `open-workspace`/`new-chat`/`open-session` require an attached GUI: without one they answer
   `gui-required:`, with one the host sends a correlated `gui-call` push and the
   GUI answers with `gui-reply`; a mid-call disconnect is `gui-disconnected:`
-  and a timeout `unavailable: gui call timed out`. `gui-attach` is exclusive; a
+  and a timeout `unavailable: gui call timed out`. `open-session` (required
+  `session`, optional `harness`/`workspace`/`title`) opens an existing session
+  as a live GUI tile without changing its ownership (an external session stays
+  external, is not adopted, and stays out of the sidebar and saved open-session
+  restore while its live harness events render in the tile, with no GUI
+  auto-retry or queue drain); warp-flow uses it
+  only when its Settings **Debug mode** (`debug_mode` in
+  `~/.warp/flow/settings.json`, default `false`) is on. `gui-attach` is exclusive; a
   second attach gets `gui-already-attached` and the live GUI gets `focus`.
   Closing the GUI detaches it without stopping the runtime.
   The runtime owns harnesses/children, sessions, runs, settings, model caches,
