@@ -390,8 +390,8 @@ pub fn build(
     }
 }
 
-/// Column widths of table `block`: every cell's text plus padding, scaled
-/// down together when the table is wider than the column.
+/// Column widths of table `block`: every cell's text plus padding, fitted to
+/// the column by [`fit_columns`] when the table is wider than it.
 fn table_columns(
     views: &[Rc<LineView>],
     block: usize,
@@ -418,15 +418,35 @@ fn table_columns(
         }
     }
     let padding = pad * widths.len() as f32;
-    let total: f32 = widths.iter().sum();
     let room = column_width - padding - widths.len() as f32 - 1.;
-    if total > room && total > 0. {
-        let scale = (room / total).max(0.1);
-        for width in &mut widths {
-            *width = (*width * scale).floor();
-        }
-    }
+    fit_columns(&mut widths, room, style.em);
     widths.iter().map(|width| width + pad).collect()
+}
+
+/// Fit natural column widths into `room`: a column narrower than an equal
+/// share keeps its full width, and the wider ones split what is left.
+///
+/// Scaling every column by one factor would also narrow a column of single
+/// words, and a word has nowhere to wrap but inside itself.
+fn fit_columns(widths: &mut [f32], room: f32, least: f32) {
+    if widths.iter().sum::<f32>() <= room {
+        return;
+    }
+    let mut ascending: Vec<f32> = widths.to_vec();
+    ascending.sort_by(f32::total_cmp);
+    let mut left = room;
+    let mut cap = least;
+    for (ix, width) in ascending.iter().enumerate() {
+        let share = left / (ascending.len() - ix) as f32;
+        if *width > share {
+            cap = share.floor().max(least);
+            break;
+        }
+        left -= width;
+    }
+    for width in widths {
+        *width = width.min(cap);
+    }
 }
 
 fn table_row(
@@ -705,4 +725,33 @@ pub fn object_at(doc: &LiveDocument, offset: usize) -> Option<&InlineObject> {
     line.objects
         .iter()
         .find(|object| object.range.start <= offset && offset <= object.range.end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_columns;
+
+    fn fitted(widths: &[f32], room: f32) -> Vec<f32> {
+        let mut widths = widths.to_vec();
+        fit_columns(&mut widths, room, 10.);
+        widths
+    }
+
+    #[test]
+    fn a_table_that_fits_keeps_its_natural_widths() {
+        assert_eq!(fitted(&[50., 80.], 130.), [50., 80.]);
+    }
+
+    #[test]
+    fn a_narrow_column_keeps_its_words_whole_beside_a_wide_one() {
+        assert_eq!(fitted(&[40., 60., 900.], 400.), [40., 60., 300.]);
+        // Two wide columns split what the narrow one leaves.
+        assert_eq!(fitted(&[500., 40., 900.], 440.), [200., 40., 200.]);
+    }
+
+    #[test]
+    fn columns_never_fit_below_the_least_width() {
+        assert_eq!(fitted(&[90., 90.], 10.), [10., 10.]);
+        assert_eq!(fitted(&[90.], -5.), [10.]);
+    }
 }
